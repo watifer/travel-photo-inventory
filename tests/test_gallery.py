@@ -327,6 +327,18 @@ class GalleryWebTests(unittest.TestCase):
                 self.assertEqual(saved["decision"], "keep")
                 self.assertEqual(saved["note"], "saved")
 
+                zone_id = store.zones[0]["zone_id"]
+                request = urllib.request.Request(
+                    url + "/api/zone/" + zone_id,
+                    data=json.dumps({"label": "Przystanek testowy"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Gallery-Token": token, "Origin": url},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    label_payload = json.loads(response.read())["data"]
+                returned_zone = next(zone for zone in label_payload["zones"] if zone["zone_id"] == zone_id)
+                self.assertEqual(returned_zone["label"], "Przystanek testowy")
+
                 with urllib.request.urlopen(url + "/api/data", timeout=5) as response:
                     payload = json.loads(response.read())
                 self.assertEqual(payload["summary"]["photo_count"], 4)
