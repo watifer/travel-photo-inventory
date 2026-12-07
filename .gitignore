@@ -27,6 +27,9 @@ reports/
 outputs/
 *_inventory.json
 *_summary.html
+*_candidates.csv
+*_candidates.html
+*_candidates_thumbnails/
 
 # Sekrety
 .env
