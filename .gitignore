@@ -20,7 +20,8 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Lokalne zdjęcia i wyniki
+# Lokalne dane galerii (dokładny GPS, lokalne ścieżki, decyzje i miniatury) oraz wyniki
+data/local_gallery/
 data/
 photos/
 reports/

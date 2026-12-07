@@ -44,6 +44,26 @@ Testy (syntetyczne obrazy tworzone w katalogu tymczasowym; bez prywatnych zdję�
 python -m unittest discover -s tests -v
 ```
 
+## Lokalna galeria GEO i czasu
+
+Interaktywny przegląd 800 (lub innej liczby) zdjęć uruchomisz poleceniem z katalogu projektu:
+
+```powershell
+python -m photo_inventory gallery `
+  --source "D:\ścieżka\do\lokalnie\dostępnych\zdjęć" `
+  --trip-id "oman-2026"
+```
+
+`--trip-id` jest własnym identyfikatorem projektu, nie nazwą ani stałą ścieżką folderu. Galeria otwiera się w przeglądarce, a serwer nasłuchuje wyłącznie na `127.0.0.1`. Nie używa zewnętrznych map, fontów, bibliotek JavaScript ani API. Zakończ działanie serwera przez `Ctrl+C`.
+
+Galeria tworzy prywatny stan i miniatury w ignorowanym przez Git `data/local_gallery/<trip-id>/`. Lokalny JSON zawiera między innymi GPS, daty EXIF, ścieżkę źródła, etykiety, decyzje i notatki; miniatury są pochodnymi bez EXIF. Przed zapisem program sprawdza, czy plik stanu, pliki tymczasowe i miniatury będą ignorowane przez Git; odmówi startu, jeśli katalog w repozytorium nie jest bezpieczny. Własny katalog można podać przez `--state-dir`; powinien leżeć poza repozytorium albo być ignorowany. Nie dodawaj lokalnych danych wymuszeniem do Git. Zdjęcia źródłowe są tylko do odczytu: galeria ich nie przenosi, nie usuwa ani nie zmienia. Oznaczenie `reject` jest odwracalną decyzją w lokalnym stanie, nie operacją na pliku.
+
+Strefy są grupowane przestrzennie wzorem Haversine w standardowej bibliotece Pythona. Domyślny promień strefy to 400 m (zmieniany suwakiem); promień filtra odległości od wybranej strefy zaczyna się od 500 m. Grupowanie używa stałych punktów odniesienia, bez łańcuchowego scalania dalekich punktów. Ta sama lokalizacja może mieć osobne bloki wizyt w różnych porach i dniach, ale zachowuje wspólną strefę. Powracająca strefa otrzymuje wyłącznie sugestię możliwej bazy — nazwa, np. „Hotel”, jest ręczna.
+
+Filtry obejmują dzień EXIF, strefę, decyzję i wyszukiwanie ścieżki; można też pokazać tylko wybraną strefę, ją ukryć albo ukryć zdjęcia w określonym promieniu od strefy odniesienia. Pliki bez poprawnego GPS lub daty pozostają widoczne w grupach „Bez GPS” / „Bez daty EXIF”; nie są po cichu odrzucane. Dzień pochodzi z EXIF. Program nie wylicza strefy czasowej. Decyzje `keep`, `maybe`, `reject`, notatki i etykiety stref są zapisywane w tle lokalnie.
+
+Odczyt metadanych wymaga dostępu do plików, a miniatury są tworzone dopiero podczas przewijania galerii. Jeżeli folder Google Drive jest w trybie strumieniowania, samo otwarcie zdjęcia może spowodować pobranie go przez dostawcę systemu. Do pilota używaj plików już dostępnych offline; program nie korzysta z API Google Drive.
+
 ## Wyniki i format
 
 Dla identyfikatora `2026-jesien` powstają poza źródłem:
