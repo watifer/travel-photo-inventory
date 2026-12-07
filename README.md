@@ -63,6 +63,34 @@ Podsumowanie raportuje liczbę znalezionych i odczytanych plików, rozszerzenia 
 - Inwentaryzacja odczytuje nagłówek i metadane, nie renderuje ani nie zapisuje pikseli. Nie jest pełnym testem integralności każdego strumienia obrazu; uszkodzenie występujące dopiero przy pełnym dekodowaniu może nie zostać wykryte. W GIF raportowane są wymiary obrazu, a nie analiza wszystkich klatek. Formaty RAW (np. DNG/CR2/NEF) i pliki inne niż obrazki nie są inwentaryzowane.
 - Orientacja „portrait/landscape/square” wynika z wymiarów po zastosowaniu EXIF Orientation logicznie w pamięci; oryginalne wymiary są zachowane w raporcie.
 
-## Python 3.14 / Windows
+## Etap 2: raport kandydatów do ręcznej selekcji
 
-Kod używa wyłącznie standardowej biblioteki Pythona oraz Pillow. Wymaganie `Pillow>=12` wynika z oficjalnego wsparcia Pythona 3.14; Pillow publikuje koła Windows dla CPythona 3.14. `pillow-heif` pozostaje opcjonalny. Źródła: [wsparcie Python 3.14 w Pillow 12](https://pillow.readthedocs.io/en/latest/releasenotes/12.0.0.html), [macierz platform Pillow](https://pillow.readthedocs.io/en/stable/installation/platform-support.html), [koła pillow-heif](https://pypi.org/project/pillow-heif/1.8.1/). Testy w tym środowisku uruchomiono na Pythonie 3.13.18/Linux, a nie na Windows/Pythonie 3.14; plik `.github/workflows/tests.yml` konfiguruje testy dla Windows/Python 3.14 po uruchomieniu CI w repozytorium.
+Etap 2 jest osobnym, lokalnym przepływem. Nie zastępuje ani nie zmienia polecenia Etapu 1. Tworzy pliki poza źródłem; folder wyjściowy równy źródłu lub znajdujący się w nim jest odrzucany. W PowerShell:
+
+```powershell
+python -m photo_inventory candidates `
+  --source "D:\Photos\trip" `
+  --output "D:\PhotoReports" `
+  --name "trip-review"
+```
+
+`--name` jest opcjonalne i domyślnie wynosi `photo_candidates`; nie może zawierać separatorów ścieżki. Powstają:
+
+- `<name>.html` — samodzielny raport do przeglądania, z miniaturami w `<name>_thumbnails/`; HTML, CSS i obrazy są lokalne, bez skryptów, CDN ani żądań sieciowych.
+- `<name>.csv` — kolejka ręcznej oceny. Kolumny: `photo_id`, `content_sha256`, `relative_path`, `file_name`, `date`, `decision`, `note`, `status`. Nowe wiersze mają `decision=undecided`; dozwolone wartości to dokładnie `undecided`, `keep`, `reject`. `reject` jest tylko etykietą i nigdy nie usuwa, nie przenosi ani nie ukrywa oryginału.
+
+### Identyfikatory, duplikaty i ponowne uruchomienie
+
+`content_sha256` to SHA-256 bajtów oryginalnego pliku, liczony strumieniowo blokami 1 MiB. Wyłącznie identyczny hash oznacza dokładny duplikat; zawartość nie jest utożsamiana na podstawie nazwy, wymiarów ani podobieństwa. Każda ścieżka ma oddzielny wiersz. `photo_id` to `ph-` plus SHA-256 UTF-8 znormalizowanej ścieżki względnej POSIX (separatory `/`, segmenty Unicode NFC), separatora NUL, oryginalnej ścieżki względnej POSIX jako rozróżniacza, separatora NUL i `content_sha256`. Oryginalna pisownia ścieżki jest zawsze uwzględniona, aby różne ścieżki normalizujące się do tego samego tekstu miały różne ID niezależnie od pozostałych plików w skanie. Identyczne bajty w różnych ścieżkach mają zatem różne klucze decyzji. ID jest stabilne dla tej samej ścieżki i treści; zmiana ścieżki lub treści tworzy nowe ID.
+
+Przy kolejnym uruchomieniu decyzja i notatka są zachowywane wyłącznie dla tego samego `photo_id`. Nowe pliki dostają `undecided`. Dawne wiersze pozostają w CSV ze statusem `stale`, gdy plik zniknął albo zmieniła się ścieżka lub treść; decyzje nie są automatycznie przenoszone. Status `current` oznacza plik widoczny i możliwy do podglądu, a `preview_unavailable` — wykryty plik bez utworzonej miniatury. Błędny CSV, brak wymaganych kolumn, powtórzone ID lub decyzja spoza dozwolonego zbioru przerywa uruchomienie przed zmianą pliku ręcznych ocen. Po edycji CSV można ponownie uruchomić polecenie, aby odświeżyć widok HTML.
+
+### Metadane, flagi i prywatność Etapu 2
+
+Data jest wyświetlana wyłącznie z dostępnego pola daty EXIF. Brak daty pozostaje brakiem; nie są używane daty systemowe, zgadywane strefy czasowe ani inne uzupełnienia. Czytelne flagi informują o braku daty, niedostępnym podglądzie i nieaktualnym wierszu. To sygnały techniczne do przeglądu, nie ocena jakości. Etap 2 nie analizuje twarzy, zamkniętych oczu, podobieństwa kadrów ani ostrości.
+
+W HTML i CSV nie ma GPS ani pól GPS; Etap 2 nie kopiuje surowego JSON Etapu 1, który może zawierać GPS. Wyniki zawierają ścieżki względne i nazwę pliku, nigdy pełną ścieżkę źródła. Miniatury zapisuje wyłącznie w folderze wyjściowym jako nowe pliki JPEG bez kopiowania metadanych EXIF. Oryginały są czytane, ale nie są modyfikowane. Aplikacja nie wykonuje żądań sieciowych i nie wysyła zdjęć ani metadanych. Jeśli folder jest dostawcą strumieniowego dysku chmurowego, sam system może pobierać dane przy odczycie; dla pełnego offline użyj lokalnie dostępnego źródła.
+
+## Python 3.14 / Windows i CI
+
+Projekt wymaga Pythona 3.11 lub nowszego i Pillow `>=12,<14`; `pillow-heif` pozostaje opcjonalny. Workflow `.github/workflows/tests.yml` instaluje projekt i uruchamia wszystkie testy na `windows-latest` z Pythonem 3.14. Jest to konfiguracja CI, a nie dowód wykonania na danym commicie: wynik Windows/Python 3.14 należy potwierdzić w GitHub Actions po uruchomieniu workflow. Lokalne testy opisuj zgodnie z faktycznym wynikiem i wersją Pythona użytego do ich uruchomienia. Testy tworzą wyłącznie syntetyczne obrazy w katalogach tymczasowych.
