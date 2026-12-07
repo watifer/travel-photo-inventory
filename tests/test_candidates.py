@@ -636,32 +636,157 @@ class CandidateReportTests(unittest.TestCase):
             base = Path(temp)
             source, output = base / "source", base / "out"
             source.mkdir()
-            output.mkdir()
             self._save(source / "a.png")
-            csv_path = output / "photo_candidates.csv"
-            invalid_payloads = (
+            csv_path, html_path = run_candidates(source, output)
+            rows = self._rows(csv_path)
+            rows[0]["decision"] = "keep"
+            rows[0]["note"] = "zachowaj decyzję"
+            self._write_rows(csv_path, rows)
+            run_candidates(source, output)
+            saved_html = html_path.read_bytes()
+            pid = rows[0]["photo_id"]
+            digest = rows[0]["content_sha256"]
+
+            invalid_cases = (
                 (
-                    "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group\n"
-                    "ph-1,abc,a.png,a.png,,keep,'=tekst,current,\n"
-                ).encode("utf-8"),
+                    "legacy_with_extra_column",
+                    "nieobsługiwane dodatkowe kolumny",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,extra_col\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,x\n"
+                    ).encode("utf-8"),
+                ),
                 (
-                    "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
-                    "ph-1,abc,a.png,a.png,,keep,'=tekst,current,,\n"
-                ).encode("utf-8"),
+                    "legacy_with_trailing_empty_column",
+                    "nieobsługiwane dodatkowe kolumny",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,\n"
+                    ).encode("utf-8"),
+                ),
                 (
-                    "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
-                    "ph-1,abc,a.png,a.png,,keep,'=tekst,current,,candidates-v99\n"
-                ).encode("utf-8"),
+                    "v2_missing_duplicate_group",
+                    "niekompletny schemat CSV",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,schema_version\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,{CSV_SCHEMA_VERSION}\n"
+                    ).encode("utf-8"),
+                ),
                 (
-                    "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
-                    "ph-1,abc,a.png,a.png,,keep,'=tekst,current,,=1+1\n"
-                ).encode("utf-8"),
+                    "duplicate_group_without_schema_version",
+                    "niekompletny schemat CSV",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "v2_with_extra_column",
+                    "nieobsługiwane dodatkowe kolumny",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version,unknown\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,,{CSV_SCHEMA_VERSION},extra\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "duplicate_header_column",
+                    "zduplikowane kolumny",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,note\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,dup\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "missing_required_column",
+                    "brak wymaganych kolumn",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,status,duplicate_group,schema_version\n"
+                        f"{pid},{digest},a.png,a.png,,keep,current,,{CSV_SCHEMA_VERSION}\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "empty_file",
+                    "brak nagłówka CSV",
+                    b"",
+                ),
+                (
+                    "empty_schema_version",
+                    "nieobsługiwana wersja formatu CSV",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,,\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "unsupported_schema_version",
+                    "nieobsługiwana wersja formatu CSV",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,,candidates-v99\n"
+                    ).encode("utf-8"),
+                ),
+                (
+                    "formula_schema_version",
+                    "nieobsługiwana wersja formatu CSV",
+                    (
+                        "photo_id,content_sha256,relative_path,file_name,date,decision,note,status,duplicate_group,schema_version\n"
+                        f"{pid},{digest},a.png,a.png,,keep,'=tekst,current,,=1+1\n"
+                    ).encode("utf-8"),
+                ),
             )
-            for payload in invalid_payloads:
-                csv_path.write_bytes(payload)
-                with self.assertRaises(ValueError):
-                    run_candidates(source, output)
-                self.assertEqual(csv_path.read_bytes(), payload)
+            for label, expected_msg, payload in invalid_cases:
+                with self.subTest(case=label):
+                    csv_path.write_bytes(payload)
+                    with self.assertRaisesRegex(ValueError, expected_msg):
+                        run_candidates(source, output)
+                    self.assertEqual(csv_path.read_bytes(), payload)
+                    self.assertEqual(html_path.read_bytes(), saved_html)
+
+            # Reordered valid candidates-v2 columns preserve decisions and notes cleanly.
+            reordered_v2_fields = tuple(reversed(FIELDS))
+            with csv_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=reordered_v2_fields, lineterminator="\n")
+                writer.writeheader()
+                writer.writerow({
+                    "photo_id": pid,
+                    "content_sha256": digest,
+                    "relative_path": "a.png",
+                    "file_name": "a.png",
+                    "date": "",
+                    "decision": "keep",
+                    "note": "''=zachowana",
+                    "status": "current",
+                    "duplicate_group": "",
+                    "schema_version": CSV_SCHEMA_VERSION,
+                })
+            run_candidates(source, output)
+            reloaded = self._rows(csv_path)
+            self.assertEqual(reloaded[0]["decision"], "keep")
+            self.assertEqual(reloaded[0]["note"], "''=zachowana")
+            self.assertEqual(_csv_unescape_cell(reloaded[0]["note"]), "'=zachowana")
+            self.assertEqual(reloaded[0]["schema_version"], CSV_SCHEMA_VERSION)
+
+            # Reordered valid legacy 8-column CSV preserves literal '=tekst without losing apostrophe.
+            reordered_legacy_fields = tuple(reversed(REQUIRED_FIELDS))
+            with csv_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=reordered_legacy_fields, lineterminator="\n")
+                writer.writeheader()
+                writer.writerow({
+                    "photo_id": pid,
+                    "content_sha256": digest,
+                    "relative_path": "a.png",
+                    "file_name": "a.png",
+                    "date": "",
+                    "decision": "reject",
+                    "note": "'=tekst",
+                    "status": "current",
+                })
+            run_candidates(source, output)
+            migrated = self._rows(csv_path)
+            self.assertEqual(migrated[0]["decision"], "reject")
+            self.assertEqual(migrated[0]["note"], "''=tekst")
+            self.assertEqual(_csv_unescape_cell(migrated[0]["note"]), "'=tekst")
+            self.assertIn('<p class="note">&#x27;=tekst</p>', html_path.read_text(encoding="utf-8"))
 
     def test_csv_formula_neutralization_and_lossless_round_trip(self) -> None:
         samples = (

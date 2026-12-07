@@ -25,6 +25,8 @@ REQUIRED_FIELDS = (
     "decision", "note", "status",
 )
 FIELDS = (*REQUIRED_FIELDS, "duplicate_group", "schema_version")
+LEGACY_FIELD_SET = frozenset(REQUIRED_FIELDS)
+V2_FIELD_SET = frozenset(FIELDS)
 CSV_TEXT_FIELDS = frozenset({"relative_path", "file_name", "date", "note"})
 FORMULA_TRIGGERS = ("=", "+", "-", "@")
 FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -167,15 +169,28 @@ def _read_existing_csv(path: Path) -> dict[str, dict[str, str]]:
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle, strict=True)
-            if (
-                reader.fieldnames is None
-                or len(reader.fieldnames) != len(set(reader.fieldnames))
-                or not set(REQUIRED_FIELDS).issubset(reader.fieldnames)
-            ):
-                raise ValueError("brak wymaganych kolumn")
-            has_schema_version = "schema_version" in reader.fieldnames
-            if not has_schema_version and "duplicate_group" in reader.fieldnames:
-                raise ValueError("niejednoznaczny format CSV: kolumna duplicate_group bez schema_version")
+            fieldnames = reader.fieldnames
+            if fieldnames is None:
+                raise ValueError("brak nagłówka CSV")
+            field_set = set(fieldnames)
+            if len(fieldnames) != len(field_set):
+                raise ValueError("zduplikowane kolumny w nagłówku CSV")
+            if field_set == V2_FIELD_SET:
+                has_schema_version = True
+            elif field_set == LEGACY_FIELD_SET:
+                has_schema_version = False
+            else:
+                missing_legacy = sorted(LEGACY_FIELD_SET - field_set)
+                if missing_legacy:
+                    raise ValueError(f"brak wymaganych kolumn: {', '.join(missing_legacy)}")
+                extra_columns = sorted(field_set - V2_FIELD_SET)
+                if extra_columns:
+                    rendered = ", ".join(repr(column) for column in extra_columns)
+                    raise ValueError(f"nieobsługiwane dodatkowe kolumny: {rendered}")
+                missing_v2 = sorted(V2_FIELD_SET - field_set)
+                raise ValueError(
+                    f"niekompletny schemat CSV (brakujące kolumny dla {CSV_SCHEMA_VERSION}: {', '.join(missing_v2)})"
+                )
             existing: dict[str, dict[str, str]] = {}
             for line_number, row in enumerate(reader, start=2):
                 if None in row or any(row.get(field) is None for field in reader.fieldnames):
