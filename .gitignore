@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+reports/
+
+# Nie dodawaj prywatnych zdjęć ani plików testowych do repozytorium.
+*.jpg
+*.jpeg
+*.jpe
+*.jfif
+*.png
+*.tif
+*.tiff
+*.webp
+*.avif
+*.bmp
+*.gif
+*.heic
+*.heif
