@@ -528,10 +528,15 @@ class GalleryStore:
         zone = next((item for item in self.zones if item["zone_id"] == zone_id), None)
         if zone is None:
             raise KeyError("Nie znaleziono aktywnej strefy.")
+        normalized_label = label.strip()
         for record in self.records:
             if record.get("zone_id") == zone_id:
-                record["zone_label"] = label.strip()
+                record["zone_label"] = normalized_label
                 record["zone_label_conflict"] = []
+        # The API returns payload() immediately after saving. Update this cached
+        # aggregate too, or the UI redraws the just-saved label as an empty field.
+        zone["label"] = normalized_label
+        zone["label_conflict"] = []
         self._save_state()
 
     def update_settings(
