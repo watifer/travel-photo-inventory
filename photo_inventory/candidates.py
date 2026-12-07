@@ -1,0 +1,468 @@
+"""Offline candidate contact sheet and persistent manual-review CSV.
+
+This module deliberately emits a small sanitized projection of Stage 1 metadata:
+GPS and source-root paths are never serialized.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import html
+import os
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageOps
+
+from . import core
+
+DECISIONS = frozenset({"undecided", "keep", "reject"})
+CSV_SCHEMA_VERSION = "candidates-v2"
+REQUIRED_FIELDS = (
+    "photo_id", "content_sha256", "relative_path", "file_name", "date",
+    "decision", "note", "status",
+)
+FIELDS = (*REQUIRED_FIELDS, "duplicate_group", "schema_version")
+LEGACY_FIELD_SET = frozenset(REQUIRED_FIELDS)
+V2_FIELD_SET = frozenset(FIELDS)
+CSV_TEXT_FIELDS = frozenset({"relative_path", "file_name", "date", "note"})
+FORMULA_TRIGGERS = ("=", "+", "-", "@")
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _within(path: Path, parent: Path) -> bool:
+    try:
+        return os.path.commonpath((os.path.normcase(str(path)), os.path.normcase(str(parent)))) == os.path.normcase(str(parent))
+    except ValueError:
+        return False
+
+
+def _find_git_root(path: Path) -> Path | None:
+    """Return the enclosing Git repository root if path is inside one."""
+    for candidate in (path, *path.parents):
+        marker = candidate / ".git"
+        try:
+            if marker.exists() or marker.is_symlink():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _ensure_outside_git_repo(
+    raw_path: str | os.PathLike[str],
+    resolved_path: Path,
+    *,
+    label: str = "Folder wyjściowy",
+) -> None:
+    logical_path = Path(os.path.abspath(os.fspath(Path(raw_path).expanduser())))
+    for candidate in (resolved_path, logical_path):
+        repo_root = _find_git_root(candidate)
+        if repo_root is not None:
+            raise ValueError(
+                f"{label} musi znajdować się poza repozytorium Git ({repo_root}), "
+                "aby zapobiec przypadkowemu dodaniu raportów i miniatur do repozytorium."
+            )
+
+
+def _is_formula_like(value: str) -> bool:
+    if not value:
+        return False
+    if value[0] in FORMULA_PREFIXES:
+        return True
+    stripped = value.lstrip()
+    return bool(stripped) and stripped[0] in FORMULA_TRIGGERS
+
+
+def _csv_escape_cell(value: str) -> str:
+    """Neutralize spreadsheet formula triggers with a reversible leading apostrophe."""
+    if _is_formula_like(value.lstrip("'")):
+        return "'" + value
+    return value
+
+
+def _csv_unescape_cell(value: str) -> str:
+    """Reverse _csv_escape_cell so paths and notes round-trip without extra quotes."""
+    if value.startswith("'") and _is_formula_like(value[1:].lstrip("'")):
+        return value[1:]
+    return value
+
+
+def _serialize_csv_row(row: dict[str, str]) -> dict[str, str]:
+    serialized = {
+        field: _csv_escape_cell(row[field]) if field in CSV_TEXT_FIELDS else row[field]
+        for field in FIELDS
+    }
+    serialized["schema_version"] = CSV_SCHEMA_VERSION
+    return serialized
+
+
+def _copies_label(count: int) -> str:
+    mod100 = count % 100
+    mod10 = count % 10
+    if count == 1:
+        return "1 kopia"
+    if 2 <= mod10 <= 4 and not 12 <= mod100 <= 14:
+        return f"{count} kopie"
+    return f"{count} kopii"
+
+
+def _assign_duplicate_groups(rows: list[dict[str, str]]) -> dict[str, list[dict[str, str]]]:
+    """Assign stable group IDs to active (non-stale) rows sharing content_sha256."""
+    by_hash: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        row["duplicate_group"] = ""
+        if row["status"] == "stale":
+            continue
+        digest = row["content_sha256"]
+        if not digest:
+            continue
+        by_hash.setdefault(digest, []).append(row)
+
+    dup_hashes = sorted(
+        (digest for digest, members in by_hash.items() if len(members) > 1),
+        key=lambda digest: (
+            by_hash[digest][0]["relative_path"].casefold(),
+            by_hash[digest][0]["relative_path"],
+            digest,
+        ),
+    )
+    prefix_len = 12
+    while len({digest[:prefix_len] for digest in dup_hashes}) < len(dup_hashes) and prefix_len < 64:
+        prefix_len += 4
+
+    groups: dict[str, list[dict[str, str]]] = {}
+    for digest in dup_hashes:
+        group_id = f"dup-{digest[:prefix_len]}"
+        members = by_hash[digest]
+        for row in members:
+            row["duplicate_group"] = group_id
+        groups[group_id] = members
+    return groups
+
+
+def _canonical_relative(relative_path: str) -> str:
+    # Paths in reports always use '/', and Unicode-equivalent spellings use NFC.
+    return "/".join(unicodedata.normalize("NFC", part) for part in relative_path.replace("\\", "/").split("/"))
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _photo_id(relative_path: str, content_sha256: str) -> str:
+    # Include the exact POSIX spelling as a stable tie-breaker for distinct
+    # paths that normalize to the same NFC string (independent of scan set).
+    material = (_canonical_relative(relative_path) + "\0" + relative_path + "\0" + content_sha256).encode("utf-8")
+    return "ph-" + hashlib.sha256(material).hexdigest()
+
+
+def _read_existing_csv(path: Path) -> dict[str, dict[str, str]]:
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle, strict=True)
+            fieldnames = reader.fieldnames
+            if fieldnames is None:
+                raise ValueError("brak nagłówka CSV")
+            field_set = set(fieldnames)
+            if len(fieldnames) != len(field_set):
+                raise ValueError("zduplikowane kolumny w nagłówku CSV")
+            if field_set == V2_FIELD_SET:
+                has_schema_version = True
+            elif field_set == LEGACY_FIELD_SET:
+                has_schema_version = False
+            else:
+                missing_legacy = sorted(LEGACY_FIELD_SET - field_set)
+                if missing_legacy:
+                    raise ValueError(f"brak wymaganych kolumn: {', '.join(missing_legacy)}")
+                extra_columns = sorted(field_set - V2_FIELD_SET)
+                if extra_columns:
+                    rendered = ", ".join(repr(column) for column in extra_columns)
+                    raise ValueError(f"nieobsługiwane dodatkowe kolumny: {rendered}")
+                missing_v2 = sorted(V2_FIELD_SET - field_set)
+                raise ValueError(
+                    f"niekompletny schemat CSV (brakujące kolumny dla {CSV_SCHEMA_VERSION}: {', '.join(missing_v2)})"
+                )
+            existing: dict[str, dict[str, str]] = {}
+            for line_number, row in enumerate(reader, start=2):
+                if None in row or any(row.get(field) is None for field in reader.fieldnames):
+                    raise ValueError(f"nieprawidłowa liczba pól w wierszu {line_number}")
+                if has_schema_version and row["schema_version"] != CSV_SCHEMA_VERSION:
+                    raise ValueError(
+                        f"nieobsługiwana wersja formatu CSV w wierszu {line_number}: {row['schema_version']!r}"
+                    )
+                photo_id = row["photo_id"]
+                if not photo_id or photo_id in existing or _is_formula_like(photo_id):
+                    raise ValueError(f"pusty, niebezpieczny lub powtórzony photo_id w wierszu {line_number}")
+                if _is_formula_like(row["content_sha256"]):
+                    raise ValueError(f"nieprawidłowy content_sha256 w wierszu {line_number}")
+                if row["decision"] not in DECISIONS:
+                    raise ValueError(f"nieprawidłowa decyzja w wierszu {line_number}: {row['decision']!r}")
+                parsed = {
+                    field: (
+                        _csv_unescape_cell(row[field])
+                        if has_schema_version and field in CSV_TEXT_FIELDS
+                        else row[field]
+                    )
+                    for field in REQUIRED_FIELDS
+                }
+                parsed["duplicate_group"] = ""
+                parsed["schema_version"] = CSV_SCHEMA_VERSION
+                existing[photo_id] = parsed
+        return existing
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        raise ValueError(f"Nie można bezpiecznie odczytać istniejącego CSV {path.name}: {exc}. Plik nie został nadpisany.") from exc
+
+
+def _atomic_text(path: Path, writer: Any) -> None:
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            writer(handle)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _save_thumbnail(source: Path, target: Path, heif_ready: bool) -> bool:
+    try:
+        if source.suffix.casefold() in core.HEIF_EXTENSIONS and not heif_ready:
+            return False
+        with Image.open(source) as original:
+            image = ImageOps.exif_transpose(original)
+            image.thumbnail((360, 260), Image.Resampling.LANCZOS)
+            fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+            os.close(fd)
+            temp = Path(temp_name)
+            try:
+                # RGB conversion avoids carrying source metadata or GPS into the preview.
+                if image.mode not in ("RGB", "L"):
+                    image = image.convert("RGB")
+                image.save(temp, format="JPEG", quality=82, optimize=True)
+                os.replace(temp, target)
+            finally:
+                temp.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def _esc(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _render_html(
+    rows: list[dict[str, str]],
+    thumbnail_map: dict[str, str],
+    duplicate_groups: dict[str, list[dict[str, str]]] | None = None,
+) -> str:
+    groups = duplicate_groups or {}
+    dup_file_count = sum(len(members) for members in groups.values())
+    stale_count = sum(1 for row in rows if row["status"] == "stale")
+    active_count = len(rows) - stale_count
+    dup_summary = (
+        f"Grupy dokładnych duplikatów: {len(groups)} (pliki: {dup_file_count})"
+        if groups
+        else "Dokładne duplikaty: brak"
+    )
+
+    duplicates_section = ""
+    if groups:
+        group_blocks: list[str] = []
+        for group_id, members in groups.items():
+            digest = members[0]["content_sha256"]
+            items_html = "".join(
+                f'<li><a href="#{_esc(member["photo_id"])}">{_esc(member["relative_path"])}</a> '
+                f'<span class="dup-meta">(decyzja: {_esc(member["decision"])}, <code>{_esc(member["photo_id"])}</code>)</span></li>'
+                for member in members
+            )
+            group_blocks.append(
+                f'<div class="dup-group" id="group-{_esc(group_id)}">'
+                f'<p class="dup-heading"><strong>{_esc(group_id)}</strong> — {_esc(_copies_label(len(members)))} '
+                f'<code>SHA-256: {_esc(digest)}</code></p>'
+                f'<ul>{items_html}</ul></div>'
+            )
+        duplicates_section = (
+            '<section class="duplicates" aria-label="Dokładne duplikaty">'
+            '<h2>Dokładne duplikaty (identyczny SHA-256)</h2>'
+            '<p class="dup-intro">Każda ścieżka zachowuje osobny wiersz i osobny <code>photo_id</code>. '
+            'Oznaczenie duplikatu jest wyłącznie informacją techniczną i nie ustawia automatycznie '
+            '<code>keep</code> ani <code>reject</code>.</p>'
+            + "\n".join(group_blocks)
+            + "</section>"
+        )
+
+    cards: list[str] = []
+    for row in rows:
+        thumb = thumbnail_map.get(row["photo_id"])
+        preview = f'<img loading="lazy" src="{_esc(thumb)}" alt="Miniatura: {_esc(row["file_name"])}">' if thumb else '<div class="no-preview">Podgląd niedostępny</div>'
+        flags = ["Brak daty EXIF" if not row["date"] else "Data EXIF dostępna"]
+        if row["status"] == "stale":
+            flags.append("NIEAKTUALNE — plik nie występuje pod tą samą ścieżką i zawartością")
+        elif row["status"] == "preview_unavailable":
+            flags.append("Miniatura niedostępna / obraz nieodczytany")
+        dup_group = row.get("duplicate_group", "")
+        dup_badge = ""
+        article_class = "photo"
+        dup_attr = ""
+        if dup_group:
+            article_class = "photo is-duplicate"
+            dup_attr = f' data-duplicate-group="{_esc(dup_group)}"'
+            dup_count = len(groups.get(dup_group, ()))
+            count_note = f", {_copies_label(dup_count)}" if dup_count else ""
+            dup_badge = (
+                f'<p class="dup-badge"><a href="#group-{_esc(dup_group)}">'
+                f'Dokładny duplikat · {_esc(dup_group)}{_esc(count_note)} (identyczny SHA-256)</a></p>'
+            )
+        cards.append(
+            f'<article class="{article_class}" id="{_esc(row["photo_id"])}"{dup_attr}>' + preview + '<div class="details">'
+            + dup_badge
+            + f'<h2>{_esc(row["file_name"])}</h2>'
+            + f'<p class="path">{_esc(row["relative_path"])}</p>'
+            + f'<p><strong>Data EXIF:</strong> {_esc(row["date"] or "brak")}</p>'
+            + f'<p class="flags">{_esc(" · ".join(flags))}</p>'
+            + f'<p><strong>Decyzja:</strong> {_esc(row["decision"])}</p>'
+            + f'<p class="note">{_esc(row["note"])}</p>'
+            + f'<code>{_esc(row["photo_id"])}</code></div></article>'
+        )
+    content = "\n".join(cards) or '<p>Brak zdjęć do przeglądu.</p>'
+    return f'''<!doctype html>
+<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kandydaci do ręcznej selekcji</title><style>
+*{{box-sizing:border-box}}body{{margin:0;background:#f4f6f8;color:#182230;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{max-width:1200px;margin:auto;padding:24px}}h1{{font-size:1.7rem}}.intro,.summary{{color:#46566a}}.summary{{font-weight:600;margin-top:0}}
+.duplicates{{background:#eef5fb;border:1px solid #b8d4ec;border-radius:12px;padding:16px;margin:18px 0 22px}}
+.duplicates h2{{font-size:1.15rem;margin:0 0 6px;color:#123d60}}.dup-intro{{margin:0 0 12px;color:#334e68;font-size:.94rem}}
+.dup-group{{background:#fff;border:1px solid #c7dcef;border-radius:8px;padding:10px 12px;margin-top:10px;overflow-wrap:anywhere}}
+.dup-heading{{margin:0 0 6px}}.dup-group ul{{margin:0;padding-left:20px}}.dup-meta{{color:#46566a;font-size:.88rem}}
+a{{color:#124e7d}}.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}}
+.photo{{background:white;border:1px solid #d5dde5;border-radius:12px;overflow:hidden}}.photo.is-duplicate{{border-left:4px solid #1b5e91}}
+img{{display:block;width:100%;height:240px;object-fit:contain;background:#e9edf1}}.no-preview{{height:240px;display:grid;place-items:center;background:#e9edf1;color:#46566a}}
+.details{{padding:14px;overflow-wrap:anywhere}}h2{{font-size:1.05rem;margin:0 0 4px}}p{{margin:7px 0}}.path,code{{color:#46566a;font-size:.88rem}}.flags{{color:#7a4d00;font-weight:600}}.note{{white-space:pre-wrap}}
+.dup-badge{{margin:0 0 8px}}.dup-badge a{{display:inline-block;background:#e1effa;color:#0f3f66;border:1px solid #a9cbe8;border-radius:999px;padding:2px 10px;font-size:.84rem;font-weight:600;text-decoration:none}}
+</style></head><body><main><h1>Kandydaci do ręcznej selekcji</h1>
+<p class="intro">Lokalny raport offline. To wyłącznie pomoc w przeglądzie: flagi nie oceniają jakości, a decyzje podejmuje użytkownik w CSV. Reject nie usuwa ani nie ukrywa oryginału.</p>
+<p class="summary">{_esc(f"Pozycje: {len(rows)} · Aktywne: {active_count} · Nieaktualne: {stale_count} · {dup_summary}")}</p>
+{duplicates_section}
+<div class="grid">{content}</div></main></body></html>'''
+
+
+def run_candidates(source_dir: str | os.PathLike[str], output_dir: str | os.PathLike[str], report_name: str = "photo_candidates") -> tuple[Path, Path]:
+    """Create offline HTML and persistent CSV review queue outside source and Git repos."""
+    if (
+        not report_name
+        or not report_name.strip()
+        or any(c in report_name for c in "/\\\0:")
+        or report_name in {".", ".."}
+    ):
+        raise ValueError("Nazwa raportu musi być niepusta i nie może zawierać separatorów ścieżki ani znaków ':' / NUL.")
+    try:
+        source_root = Path(source_dir).expanduser().resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"Nie można odnaleźć folderu źródłowego: {exc}") from exc
+    if not source_root.is_dir():
+        raise ValueError("Źródło musi być katalogiem.")
+    output_root = Path(output_dir).expanduser().resolve(strict=False)
+    if _within(output_root, source_root):
+        raise ValueError("Folder wyjściowy musi znajdować się poza folderem źródłowym.")
+    _ensure_outside_git_repo(output_dir, output_root)
+    if output_root.exists() and not output_root.is_dir():
+        raise ValueError("Folder wyjściowy wskazuje na plik.")
+
+    csv_path = output_root / f"{report_name}.csv"
+    html_path = output_root / f"{report_name}.html"
+    old_rows = _read_existing_csv(csv_path)
+
+    errors: list[dict[str, str]] = []
+    paths = core._discover_images(source_root, errors)
+    if errors:
+        details = "; ".join(
+            f"{item.get('relative_path', '.')}: {item.get('error', '')}" if isinstance(item, dict) else str(item)
+            for item in errors[:5]
+        )
+        extra = f" (i {len(errors) - 5} więcej)" if len(errors) > 5 else ""
+        raise OSError(
+            f"Przerwano z powodu niekompletnego skanowania źródła (liczba błędów: {len(errors)}): "
+            f"{details}{extra}. Raporty CSV i HTML nie zostały utworzone ani zmienione."
+        )
+
+    heif_ready, heif_note = core._enable_heif()
+    found: list[dict[str, Any]] = []
+    for path in paths:
+        relative = path.relative_to(source_root).as_posix()
+        content_hash = _hash_file(path)
+        found.append({"path": path, "relative_path": relative, "content_sha256": content_hash,
+                      "record": core._inspect_photo(path, source_root, heif_ready, heif_note)})
+
+    # Original relative spelling is always included as a stable tie-breaker
+    # for paths that normalize to the same NFC string.
+    for item in found:
+        item["photo_id"] = _photo_id(item["relative_path"], item["content_sha256"])
+
+    # Refuse an improbable ID collision rather than merging review decisions.
+    ids = [item["photo_id"] for item in found]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Wykryto kolizję photo_id; nie zapisano raportu.")
+
+    thumbnails = output_root / f"{report_name}_thumbnails"
+    if thumbnails.exists() or thumbnails.is_symlink():
+        resolved_thumbnails = thumbnails.resolve(strict=False)
+        if _within(resolved_thumbnails, source_root):
+            raise ValueError("Katalog miniatur wskazuje do folderu źródłowego.")
+        _ensure_outside_git_repo(thumbnails, resolved_thumbnails, label="Katalog miniatur")
+    output_root.mkdir(parents=True, exist_ok=True)
+    thumbnails.mkdir(exist_ok=True)
+    resolved_thumbnails = thumbnails.resolve(strict=False)
+    if _within(resolved_thumbnails, source_root):
+        raise ValueError("Katalog miniatur musi znajdować się poza folderem źródłowym.")
+    _ensure_outside_git_repo(thumbnails, resolved_thumbnails, label="Katalog miniatur")
+
+    rows_by_id = {photo_id: dict(row) for photo_id, row in old_rows.items()}
+    thumbnail_map: dict[str, str] = {}
+    for item in found:
+        photo_id = item["photo_id"]
+        record = item["record"]
+        prior = old_rows.get(photo_id, {})
+        thumb_name = f"{photo_id}.jpg"
+        thumb_ok = _save_thumbnail(item["path"], thumbnails / thumb_name, heif_ready)
+        row = {
+            "photo_id": photo_id,
+            "content_sha256": item["content_sha256"],
+            "relative_path": item["relative_path"],
+            "file_name": item["path"].name,
+            "date": record["exif_datetime"]["value"] or "",
+            "decision": prior.get("decision", "undecided"),
+            "note": prior.get("note", ""),
+            "status": "current" if thumb_ok else "preview_unavailable",
+            "duplicate_group": "",
+            "schema_version": CSV_SCHEMA_VERSION,
+        }
+        rows_by_id[photo_id] = row
+        if thumb_ok:
+            thumbnail_map[photo_id] = f"{thumbnails.name}/{thumb_name}"
+
+    current_ids = set(ids)
+    for photo_id, row in rows_by_id.items():
+        if photo_id not in current_ids:
+            row["status"] = "stale"
+    rows = sorted(rows_by_id.values(), key=lambda row: (row["relative_path"].casefold(), row["relative_path"], row["photo_id"]))
+    duplicate_groups = _assign_duplicate_groups(rows)
+
+    def write_csv(handle: Any) -> None:
+        writer = csv.DictWriter(handle, fieldnames=FIELDS, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(_serialize_csv_row(row) for row in rows)
+
+    # CSV was fully validated before any existing review data can be replaced.
+    _atomic_text(csv_path, write_csv)
+    _atomic_text(html_path, lambda handle: handle.write(_render_html(rows, thumbnail_map, duplicate_groups)))
+    return csv_path, html_path

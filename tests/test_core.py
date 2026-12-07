@@ -222,6 +222,33 @@ class InventoryTests(unittest.TestCase):
                 run_inventory(root, "safety-test", nested_output)
             self.assertFalse(nested_output.exists())
 
+    def test_link_or_junction_check_error_is_recorded_without_traversing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "source"
+            output = Path(temporary) / "reports"
+            blocked = root / "unreadable_meta"
+            blocked.mkdir(parents=True)
+            self._save_image(root / "ok.png", "PNG")
+            self._save_image(blocked / "secret.png", "PNG")
+
+            real_is_symlink = Path.is_symlink
+            resolved_blocked = blocked.resolve()
+
+            def fail_blocked(path_obj: Path) -> bool:
+                if path_obj == resolved_blocked:
+                    raise PermissionError(13, "lstat denied", str(path_obj))
+                return real_is_symlink(path_obj)
+
+            with patch.object(Path, "is_symlink", fail_blocked):
+                report, _, html_path = run_inventory(root, "link-error-test", output)
+
+            self.assertEqual([p["relative_path"] for p in report["photos"]], ["ok.png"])
+            self.assertEqual(report["summary"]["directory_read_errors"], 1)
+            self.assertEqual(report["scan_errors"][0]["relative_path"], "unreadable_meta")
+            self.assertIn("sprawdzenie typu wpisu", report["scan_errors"][0]["error"])
+            self.assertIn("PermissionError", report["scan_errors"][0]["error"])
+            self.assertIn("unreadable_meta", html_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
