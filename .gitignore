@@ -1,9 +1,3 @@
-.venv/
-__pycache__/
-*.py[cod]
-*.egg-info/
-reports/
-
 # Nie dodawaj prywatnych zdjęć ani plików testowych do repozytorium.
 *.jpg
 *.jpeg
@@ -18,3 +12,26 @@ reports/
 *.gif
 *.heic
 *.heif
+
+# Lokalne środowisko i pliki Pythona
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Lokalne zdjęcia i wyniki
+data/
+photos/
+reports/
+outputs/
+*_inventory.json
+*_summary.html
+
+# Sekrety
+.env
+.env.*
+!.env.example
+
+# Windows
+Thumbs.db
