@@ -27,7 +27,11 @@ def main(argv: list[str] | None = None) -> int:
             description="Tworzy lokalny raport HTML i CSV do ręcznej selekcji zdjęć.",
         )
         parser.add_argument("--source", required=True, help="Lokalny folder źródłowy ze zdjęciami.")
-        parser.add_argument("--output", required=True, help="Folder wynikowy poza folderem źródłowym.")
+        parser.add_argument(
+            "--output",
+            required=True,
+            help="Folder wynikowy poza folderem źródłowym i poza repozytorium Git.",
+        )
         parser.add_argument("--name", default="photo_candidates", help="Bazowa nazwa plików CSV/HTML.")
         args = parser.parse_args(arguments[1:])
         try:

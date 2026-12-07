@@ -353,14 +353,10 @@ def _inspect_photo(path: Path, source_root: Path, heif_ready: bool, heif_note: s
 
 
 def _is_link_or_junction(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        is_junction = getattr(path, "is_junction", None)
-        return bool(is_junction()) if is_junction is not None else False
-    except OSError:
-        # Do not traverse an entry whose type cannot be checked safely.
+    if path.is_symlink():
         return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if is_junction is not None else False
 
 
 def _sort_key(name: str) -> tuple[str, str]:
@@ -370,23 +366,35 @@ def _sort_key(name: str) -> tuple[str, str]:
 def _discover_images(source_root: Path, scan_errors: list[dict[str, str]]) -> list[Path]:
     images: list[Path] = []
 
-    def on_walk_error(exc: OSError) -> None:
-        filename = getattr(exc, "filename", None)
+    def record_error(target: Path | None, stage: str, exc: OSError) -> None:
         try:
-            relative = Path(filename).relative_to(source_root).as_posix() if filename else "."
+            relative = target.relative_to(source_root).as_posix() if target is not None else "."
         except (TypeError, ValueError):
             relative = "."
-        scan_errors.append({"relative_path": relative, "error": _error_text("listowanie katalogu", exc)})
+        scan_errors.append({"relative_path": relative, "error": _error_text(stage, exc)})
+
+    def on_walk_error(exc: OSError) -> None:
+        filename = getattr(exc, "filename", None)
+        record_error(Path(filename) if filename else None, "listowanie katalogu", exc)
+
+    def skip_link_or_junction(path: Path) -> bool:
+        try:
+            return _is_link_or_junction(path)
+        except OSError as exc:
+            # Fail closed: do not follow or open an entry whose type cannot be checked safely,
+            # and report the failure so the scan is never presented as complete.
+            record_error(path, "sprawdzenie typu wpisu", exc)
+            return True
 
     for current, directories, filenames in os.walk(source_root, topdown=True, followlinks=False, onerror=on_walk_error):
         current_path = Path(current)
         directories[:] = sorted(
-            (name for name in directories if not _is_link_or_junction(current_path / name)),
+            (name for name in directories if not skip_link_or_junction(current_path / name)),
             key=_sort_key,
         )
         for filename in sorted(filenames, key=_sort_key):
             path = current_path / filename
-            if _is_link_or_junction(path):
+            if skip_link_or_junction(path):
                 continue
             if path.suffix.casefold() in SUPPORTED_EXTENSIONS:
                 images.append(path)
