@@ -21,7 +21,7 @@ _PAGE = r"""<!doctype html>
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
 header{background:#fff;border-bottom:1px solid var(--line);padding:18px 22px;position:sticky;top:0;z-index:5}h1{font-size:1.35rem;margin:0 0 4px}.sub{color:var(--muted);font-size:.9rem}
 main{max-width:1500px;margin:auto;padding:18px}.panel{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px;align-items:end}.field{display:flex;flex-direction:column;gap:4px}.field label,.label-caption{font-size:.84rem;font-weight:650;color:#344256}.field select,.field input[type=search],.zone-label,.note{font:inherit;border:1px solid #aebbc9;border-radius:7px;padding:8px;background:#fff;color:var(--ink);min-width:0}.field input[type=range]{width:100%}.range-line{display:flex;justify-content:space-between;gap:8px;align-items:center}.range-value{font-variant-numeric:tabular-nums;font-weight:700}.checkbox{display:flex;gap:8px;align-items:center;min-height:38px}.summary{font-weight:700;margin:0 0 10px}.help{color:var(--muted);font-size:.86rem;margin:6px 0 0}.status{font-weight:700}.status.saved{color:var(--good)}.status.saving{color:var(--warn)}.status.error{color:var(--bad)}
-.zones{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.zone{border:1px solid var(--line);border-radius:9px;padding:10px;min-width:0}.zone-title{font-weight:700}.zone-meta{color:var(--muted);font-size:.84rem;margin:3px 0 8px}.zone-label{width:100%}.zone-conflict{color:var(--warn);font-size:.82rem}.zone details{font-size:.8rem;color:var(--muted);margin-top:6px}.visit{margin:16px 0}.visit-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;border-bottom:1px solid var(--line);padding:8px 2px;margin-bottom:10px}.visit-head h2{font-size:1rem;margin:0}.visit-meta{color:var(--muted);font-size:.86rem}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:12px}.photo{background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0}.photo[data-decision=keep]{border-top:4px solid #288354}.photo[data-decision=maybe]{border-top:4px solid #d19a19}.photo[data-decision=reject]{border-top:4px solid #ba4646}.photo img{display:block;width:100%;height:190px;object-fit:contain;background:#e7ecf1}.no-preview{height:190px;display:grid;place-items:center;background:#e7ecf1;color:var(--muted)}.details{padding:10px}.filename{font-weight:700;overflow-wrap:anywhere}.relative{font-size:.82rem;color:var(--muted);overflow-wrap:anywhere;margin:3px 0}.meta{font-size:.82rem;margin:5px 0}.decision-row{display:flex;gap:5px;flex-wrap:wrap;margin:9px 0}.decision-row button,.more{border:1px solid #adbac8;border-radius:6px;background:#fff;padding:6px 9px;cursor:pointer}.decision-row button[aria-pressed=true]{background:#155d82;color:#fff;border-color:#155d82}.note{width:100%;min-height:58px;resize:vertical}.save-line{min-height:1.3em;font-size:.78rem;color:var(--muted)}.photo details{font-size:.8rem;color:var(--muted)}.more{display:block;margin:16px auto;padding:9px 18px}.empty{padding:20px;text-align:center;color:var(--muted)}.hidden{display:none!important}
+.zones{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}.zone{border:1px solid var(--line);border-radius:9px;padding:10px;min-width:0}.zone-title{font-weight:700}.zone-meta{color:var(--muted);font-size:.84rem;margin:3px 0 8px}.zone-label{width:100%}.visit-label{font:inherit;border:1px solid #aebbc9;border-radius:7px;padding:7px;background:#fff;color:var(--ink);width:min(100%,280px)}.zone-conflict{color:var(--warn);font-size:.82rem}.zone details{font-size:.8rem;color:var(--muted);margin-top:6px}.visit{margin:16px 0}.visit-head{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;border-bottom:1px solid var(--line);padding:8px 2px;margin-bottom:10px}.visit-head h2{font-size:1rem;margin:0}.visit-meta{color:var(--muted);font-size:.86rem}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:12px}.photo{background:#fff;border:1px solid var(--line);border-radius:10px;overflow:hidden;min-width:0}.photo[data-decision=keep]{border-top:4px solid #288354}.photo[data-decision=maybe]{border-top:4px solid #d19a19}.photo[data-decision=reject]{border-top:4px solid #ba4646}.photo img{display:block;width:100%;height:190px;object-fit:contain;background:#e7ecf1}.no-preview{height:190px;display:grid;place-items:center;background:#e7ecf1;color:var(--muted)}.details{padding:10px}.filename{font-weight:700;overflow-wrap:anywhere}.relative{font-size:.82rem;color:var(--muted);overflow-wrap:anywhere;margin:3px 0}.meta{font-size:.82rem;margin:5px 0}.decision-row{display:flex;gap:5px;flex-wrap:wrap;margin:9px 0}.decision-row button,.more{border:1px solid #adbac8;border-radius:6px;background:#fff;padding:6px 9px;cursor:pointer}.decision-row button[aria-pressed=true]{background:#155d82;color:#fff;border-color:#155d82}.note{width:100%;min-height:58px;resize:vertical}.save-line{min-height:1.3em;font-size:.78rem;color:var(--muted)}.photo details{font-size:.8rem;color:var(--muted)}.more{display:block;margin:16px auto;padding:9px 18px}.empty{padding:20px;text-align:center;color:var(--muted)}.hidden{display:none!important}
 @media(max-width:650px){header{position:static}.grid{grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}.photo img,.no-preview{height:155px}}
 </style></head><body><header><h1 id="title">Lokalna galeria</h1><div class="sub">Źródło tylko do odczytu · lokalny zapis decyzji · bez połączeń zewnętrznych</div></header>
 <main><section class="panel"><p class="summary" id="summary">Wczytywanie indeksu…</p><div class="controls">
@@ -35,7 +35,7 @@ main{max-width:1500px;margin:auto;padding:18px}.panel{background:#fff;border:1px
 <div class="field"><div class="range-line"><label for="zoneRadius">Promień grupowania stref</label><span class="range-value" id="zoneRadiusValue"></span></div><input id="zoneRadius" type="range" min="100" max="1000" step="50"></div>
 <div class="field"><div class="range-line"><label for="visitGap">Przerwa nowej wizyty</label><span class="range-value" id="visitGapValue"></span></div><input id="visitGap" type="range" min="15" max="240" step="15"></div>
 <label class="checkbox"><input id="hideNear" type="checkbox">Ukryj zdjęcia w promieniu od wybranej strefy</label>
-</div><p class="help">Zmiana promienia strefy przelicza grupy. Zdjęcia bez GPS pozostają widoczne przy filtrze odległości, bo ich dystansu nie da się ustalić. Godziny pochodzą z EXIF; strefa czasowa nie jest dopowiadana.</p>
+</div><p class="help">Zmiana promienia strefy przelicza grupy. Zdjęcia bez GPS pozostają widoczne przy filtrze odległości, bo ich dystansu nie da się ustalić. Bloki bez GPS można nazwać ręcznie w nagłówku wizyty — etykieta obejmie cały blok. Godziny pochodzą z EXIF; strefa czasowa nie jest dopowiadana.</p>
 <div id="saveStatus" class="status saved" aria-live="polite">Wczytywanie…</div></section>
 <section class="panel"><h2 style="margin:0 0 10px;font-size:1.05rem">Strefy / przystanki</h2><div id="zones" class="zones"></div><p class="help">Ta sama lokalizacja może pojawić się w osobnych blokach czasu i dniach, ale zachowuje wspólną etykietę. Sugestia „możliwa baza” oznacza tylko powracającą strefę — nazwę ustalasz ręcznie.</p></section>
 <section id="timeline"></section><button id="more" class="more hidden" type="button">Pokaż kolejne zdjęcia</button><div id="empty" class="empty hidden">Brak zdjęć pasujących do filtrów.</div></main>
@@ -100,13 +100,13 @@ function passesFilters(p){
   if($('hideNear').checked&&$('proximityZone').value&&p.distance_to_filter_zone_m!==null&&p.distance_to_filter_zone_m<=Number($('hotelRadius').value))return false;
   return true;
 }
-function createCard(photo){
+function createCard(photo,visit){
   const article=document.createElement('article');article.className='photo';article.dataset.decision=photo.decision;article.dataset.photoId=photo.photo_id;
   const img=document.createElement('img');img.loading='lazy';img.decoding='async';img.alt='Miniatura: '+photo.file_name;img.src='/thumb/'+encodeURIComponent(photo.photo_id);img.onerror=()=>{const fallback=document.createElement('div');fallback.className='no-preview';fallback.textContent='Podgląd niedostępny';img.replaceWith(fallback);};article.appendChild(img);
   const details=document.createElement('div');details.className='details';
   const file=document.createElement('div');file.className='filename';file.textContent=photo.file_name;details.appendChild(file);
   const path=document.createElement('div');path.className='relative';path.textContent=photo.relative_path;details.appendChild(path);
-  const zone=photo.zone_id?zoneById(photo.zone_id):null;const zoneText=zone?(zone.label||`Strefa ${data.zones.findIndex(z=>z.zone_id===zone.zone_id)+1}`):'Bez GPS';
+  const zone=photo.zone_id?zoneById(photo.zone_id):null;const zoneText=zone?(zone.label||`Strefa ${data.zones.findIndex(z=>z.zone_id===zone.zone_id)+1}`):(visit?.label||'Bez GPS');
   const meta=document.createElement('div');meta.className='meta';const dateText=photo.date||'brak daty EXIF';const timeZone=photo.timezone?` · offset EXIF ${photo.timezone}`:'';meta.textContent=`${dateText}${timeZone} · ${zoneText}`;details.appendChild(meta);
   if(photo.read_status!=='ok'){const warning=document.createElement('div');warning.className='zone-conflict';warning.textContent='Ograniczenie odczytu: '+(photo.read_error||photo.read_status);details.appendChild(warning);}
   const buttons=document.createElement('div');buttons.className='decision-row';
@@ -126,7 +126,40 @@ function renderTimeline(){
   const visitsById=new Map(data.visits.map(v=>[v.visit_id,v]));const groups=new Map();
   for(const photo of visible){const key=photo.visit_id||`undated|${photo.zone_id||'unlocated'}`;if(!groups.has(key))groups.set(key,[]);groups.get(key).push(photo);}
   let rendered=0;const max=pageLimit;
-  for(const [visitId,photos] of groups){if(rendered>=max)break;const visit=visitsById.get(visitId);const zone=photos[0].zone_id?zoneById(photos[0].zone_id):null;const section=document.createElement('section');section.className='visit';const head=document.createElement('div');head.className='visit-head';const h=document.createElement('h2');h.textContent=visit?.day||'Bez daty EXIF';const label=zone?(zone.label||`Strefa ${data.zones.findIndex(z=>z.zone_id===zone.zone_id)+1}`):'Bez GPS';const meta=document.createElement('span');meta.className='visit-meta';meta.textContent=`${visit?.start_time||'czas nieznany'}–${visit?.end_time||'czas nieznany'} · ${label} · ${photos.length} zdjęć`;head.append(h,meta);section.appendChild(head);const grid=document.createElement('div');grid.className='grid';for(const photo of photos){if(rendered>=max)break;grid.appendChild(createCard(photo));rendered++;}section.appendChild(grid);container.appendChild(section);}
+  for(const [visitId,photos] of groups){
+    if(rendered>=max)break;
+    const visit=visitsById.get(visitId);
+    const zone=photos[0].zone_id?zoneById(photos[0].zone_id):null;
+    const section=document.createElement('section');section.className='visit';
+    const head=document.createElement('div');head.className='visit-head';
+    const h=document.createElement('h2');h.textContent=visit?.day||'Bez daty EXIF';
+    const label=zone?(zone.label||`Strefa ${data.zones.findIndex(z=>z.zone_id===zone.zone_id)+1}`):(visit?.label||'Bez GPS');
+    const meta=document.createElement('span');meta.className='visit-meta';
+    meta.textContent=`${visit?.start_time||'czas nieznany'}–${visit?.end_time||'czas nieznany'} · ${label} · ${photos.length} zdjęć`;
+    head.append(h,meta);
+    if(!zone&&visit){
+      if(visit.label_conflict&&visit.label_conflict.length){
+        const conflict=document.createElement('div');conflict.className='zone-conflict';
+        conflict.textContent='Konflikt etykiet po zmianie grupowania: '+visit.label_conflict.join(', ')+'. Wpisz etykietę, aby ustawić ją dla całego bloku.';
+        section.appendChild(conflict);
+      }
+      const input=document.createElement('input');input.className='visit-label';input.maxLength=80;
+      input.placeholder='Etykieta bloku bez GPS, np. Wadi Shab';input.value=visit.label||'';
+      input.setAttribute('aria-label',`Etykieta bloku bez GPS: ${visit.day||'bez daty'}, ${visit.start_time||'bez godziny'}`);
+      input.addEventListener('change',async()=>{
+        try{
+          setStatus('Zapisywanie etykiety bloku…','saving');
+          const result=await api('/api/visit/'+encodeURIComponent(visit.visit_id),{label:input.value});
+          data=result.data;setupControls();renderAll();setStatus('Etykieta bloku zapisana');
+        }catch(e){setStatus(e.message,'error');}
+      });
+      head.appendChild(input);
+    }
+    section.appendChild(head);
+    const grid=document.createElement('div');grid.className='grid';
+    for(const photo of photos){if(rendered>=max)break;grid.appendChild(createCard(photo,visit));rendered++;}
+    section.appendChild(grid);container.appendChild(section);
+  }
   $('more').classList.toggle('hidden',visible.length<=rendered);$('empty').classList.toggle('hidden',visible.length>0);
 }
 function renderAll(){renderZones();renderTimeline();}
@@ -231,6 +264,13 @@ def make_handler(store: GalleryStore, token: str) -> type[BaseHTTPRequestHandler
                     if set(payload) != {"label"}:
                         raise ValueError("Żądanie strefy wymaga samej etykiety.")
                     store.set_zone_label(zone_id, payload["label"])
+                    self._json(200, {"ok": True, "data": store.payload()})
+                    return
+                if path.startswith("/api/visit/"):
+                    visit_id = unquote(path.removeprefix("/api/visit/"))
+                    if set(payload) != {"label"}:
+                        raise ValueError("Żądanie bloku wymaga samej etykiety.")
+                    store.set_visit_label(visit_id, payload["label"])
                     self._json(200, {"ok": True, "data": store.payload()})
                     return
                 if path == "/api/settings":
