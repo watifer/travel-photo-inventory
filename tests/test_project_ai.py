@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from photo_inventory.ai.client import AiError, call_with_retry
-from photo_inventory.ai.config import load_ai_config, load_film_facts, resolve_topic_tone
+from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
 from photo_inventory.cli import main
 from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
@@ -173,7 +174,9 @@ class AiPipelineTests(unittest.TestCase):
             "batch_size: 10\n"
             "max_retries: 1\n"
             "retry_initial_delay_s: 0.1\n"
-            "retry_max_delay_s: 0.2\n",
+            "retry_max_delay_s: 0.2\n"
+            "min_scenes: 3\n"
+            "max_scenes: 8\n",
             encoding="utf-8",
         )
         self.facts = self.root / "fakty.md"
@@ -192,6 +195,49 @@ class AiPipelineTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_local_dotenv_key_precedes_environment_and_environment_is_fallback(self):
+        dotenv_path = self.root / ".env"
+        dotenv_path.write_text("GEMINI_API_KEY=local-dotenv-key\n", encoding="utf-8")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "process-environment-key"}):
+            self.assertEqual(load_api_key(dotenv_path), "local-dotenv-key")
+
+        dotenv_path.unlink()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "process-environment-key"}):
+            self.assertEqual(load_api_key(dotenv_path), "process-environment-key")
+
+    def test_facts_parser_accepts_heading_levels_suffixes_and_unique_ids(self):
+        path = self.root / "flexible-fakty.md"
+        path.write_text(
+            "## Kontekst filmu\n- Temat: podróż\n- Ton: lekki\n"
+            "### Potwierdzone fakty — Oman\n"
+            "- [F1] Pierwszy potwierdzony fakt.\n"
+            "##### Szczegóły\n* [F2] Drugi potwierdzony fakt.\n"
+            "## Uwagi niezwiązane z faktami\n- [F9] Ten identyfikator nie jest faktem.\n"
+            "# Potwierdzone fakty (uzupełnienie)\n"
+            "+ [F1] Powtórzony identyfikator jest liczony tylko raz.\n"
+            "- [F3] Trzeci potwierdzony fakt.\n"
+            "## Zakazy\n- Nie dopowiadaj nazw.\n",
+            encoding="utf-8",
+        )
+        facts = load_film_facts(path)
+        self.assertEqual(facts.ids, frozenset({"F1", "F2", "F3"}))
+
+        no_heading = self.root / "no-facts-heading.md"
+        no_heading.write_text(
+            "## Kontekst filmu\n- Temat: podróż\n- Ton: lekki\n"
+            "- [F4] Fakt z pliku bez osobnego nagłówka.\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(load_film_facts(no_heading).ids, frozenset({"F4"}))
+
+    def test_scene_count_settings_are_loaded_and_order_checked(self):
+        config = load_ai_config(self.config)
+        self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
+        invalid = self.root / "invalid-scene-config.yaml"
+        invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
+        with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
+            load_ai_config(invalid)
 
     def write_project(self, count: int = 1, *, with_vision_notes: bool = False) -> list[str]:
         previews = self.project / "previews"
@@ -258,6 +304,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["pending_count"], 11)
         self.assertEqual(result["batches"], 2)
         self.assertEqual(fake.models.calls, [])
+        self.assertIn("TRYB DRY-RUN", output.getvalue())
         self.assertIn("model z config.yaml: models/mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
         self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
@@ -278,6 +325,7 @@ class AiPipelineTests(unittest.TestCase):
             raise FakeHttpError(503)
 
         failed_client = FakeClient(fail_second_batch)
+        execute_output = io.StringIO()
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             with self.assertRaises(AiError):
                 run_describe(
@@ -287,9 +335,11 @@ class AiPipelineTests(unittest.TestCase):
                     execute=True,
                     client=failed_client,
                     sleep=lambda _delay: None,
-                    stream=io.StringIO(),
+                    stream=execute_output,
                 )
 
+        self.assertIn("TRYB EXECUTE", execute_output.getvalue())
+        self.assertNotIn("TRYB DRY-RUN", execute_output.getvalue())
         notes_path = self.project / "vision_notes.json"
         saved = json.loads(notes_path.read_text(encoding="utf-8"))
         self.assertEqual(len(saved["photos"]), 10)
@@ -326,6 +376,11 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIsInstance(prompt, str)
             self.assertIn("rodzinna podróż", prompt)
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
+            self.assertIn("Zwróć od 1 do 1 scen", prompt)
+            self.assertIn("Twórz podpisy lekkie, naturalne i dowcipne", prompt)
+            self.assertIn("Nie wymyślaj ani nie dopowiadaj żadnych faktów", prompt)
+            self.assertIn("dokładnie temu wpisowi vision_notes", prompt)
+            self.assertIn("3.5–6.0 sekundy proporcjonalnie do długości caption", prompt)
             self.assertNotIn("latitude_decimal_degrees", prompt)
             self.assertNotIn("longitude_decimal_degrees", prompt)
             self.assertNotIn("relative_path", prompt)
@@ -349,6 +404,7 @@ class AiPipelineTests(unittest.TestCase):
             }))
 
         fake = FakeClient(make_storyboard)
+        execute_output = io.StringIO()
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             result = run_storyboard(
                 "test-project",
@@ -357,13 +413,60 @@ class AiPipelineTests(unittest.TestCase):
                 project_dir=self.project,
                 execute=True,
                 client=fake,
-                stream=io.StringIO(),
+                stream=execute_output,
             )
+        self.assertIn("TRYB EXECUTE", execute_output.getvalue())
+        self.assertNotIn("TRYB DRY-RUN", execute_output.getvalue())
         self.assertEqual(result["scene_count"], 1)
         self.assertEqual(len(fake.models.calls), 1)
         saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["schema_version"], STORYBOARD_SCHEMA)
         self.assertEqual(saved["scenes"][0]["facts_used"], ["F1"])
+        preview_path = self.project / "storyboard_preview.html"
+        self.assertTrue(preview_path.is_file())
+        self.assertEqual(result["storyboard_preview"], str(preview_path))
+        preview = preview_path.read_text(encoding="utf-8")
+        for column in ("scene_order", "relative_path", "photo_id", "duration_s", "facts_used", "uncertain", "caption"):
+            self.assertIn(f"<th>{column}</th>", preview)
+        self.assertIn(f'src="previews/{ids[0]}.jpg"', preview)
+        self.assertIn("Dzień 1/wycieczka_1.jpg", preview)
+        self.assertIn("Wędrujemy ulicą pełną światła i ruchu.", preview)
+        self.assertNotIn("http://", preview)
+        self.assertNotIn("https://", preview)
+        self.assertNotIn("<script", preview.lower())
+
+    def test_storyboard_scene_targets_are_configurable_and_scale_to_photo_count(self):
+        self.write_project(2, with_vision_notes=True)
+        output = io.StringIO()
+        result = run_storyboard(
+            "test-project",
+            config_path=self.config,
+            facts_path=self.facts,
+            project_dir=self.project,
+            min_scenes=4,
+            max_scenes=6,
+            stream=output,
+        )
+        self.assertTrue(result["dry_run"])
+        self.assertEqual((result["min_scenes"], result["max_scenes"]), (2, 2))
+        self.assertIn("Docelowa liczba scen: 2–2", output.getvalue())
+        self.assertIn("TRYB DRY-RUN", output.getvalue())
+
+    def test_storyboard_cli_accepts_min_and_max_scene_overrides(self):
+        self.write_project(5, with_vision_notes=True)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = main([
+                "ai", "storyboard",
+                "--project-id", "test-project",
+                "--project-dir", str(self.project),
+                "--config", str(self.config),
+                "--facts", str(self.facts),
+                "--min-scenes", "2",
+                "--max-scenes", "4",
+            ])
+        self.assertEqual(status, 0)
+        self.assertIn("Docelowa liczba scen: 2–4", output.getvalue())
 
     def test_existing_storyboard_is_not_overwritten_without_force_or_api_call(self):
         self.write_project(1, with_vision_notes=True)

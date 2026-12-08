@@ -134,6 +134,8 @@ def _ai_main(argv: list[str]) -> int:
     storyboard.add_argument("--facts", help="Plik prywatnych faktów; domyślnie fakty.md.")
     storyboard.add_argument("--topic", help="Opcjonalne nadpisanie tematu z fakty.md.")
     storyboard.add_argument("--tone", help="Opcjonalne nadpisanie tonu z fakty.md.")
+    storyboard.add_argument("--min-scenes", type=int, help="Minimalna liczba scen (nadpisuje min_scenes z config.yaml).")
+    storyboard.add_argument("--max-scenes", type=int, help="Maksymalna liczba scen (nadpisuje max_scenes z config.yaml).")
     storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
 
@@ -172,6 +174,8 @@ def _ai_main(argv: list[str]) -> int:
                 facts_path=args.facts,
                 config_path=args.config,
                 project_dir=args.project_dir,
+                min_scenes=args.min_scenes,
+                max_scenes=args.max_scenes,
                 execute=args.execute,
                 force=args.force,
             )

@@ -146,6 +146,8 @@ Skonfiguruj klucz Gemini lokalnie w ignorowanym przez Git `.env`:
 GEMINI_API_KEY=tu_wstaw_wlasny_klucz
 ```
 
+Jeśli wartość jest zdefiniowana jednocześnie w lokalnym `.env` i w środowisku procesu, pierwszeństwo ma `.env`.
+
 Najpierw wybierz model dostępny na swoim koncie; to jedyne polecenie, które jawnie pobiera listę z Gemini:
 
 ```powershell
@@ -186,6 +188,6 @@ Zdjęcia są wysyłane w partiach po 10–15 (domyślnie 12). Każde żądanie z
 python -m photo_inventory ai storyboard --project-id "oman-2026"
 ```
 
-Dry-run pokazuje zakres treści `fakty.md` i przesyłane pola. Jawne `--execute` uruchamia **jedno żądanie tekstowe bez obrazów**, zawierające `vision_notes.json`, temat, ton, bezpieczne tagi/etykiety i treść `fakty.md`. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API. Wynik `storyboard.json` ma strukturę `title`, `scenes[]` (`scene_order`, `photo_id`, `caption`, `duration_s`, `uncertain`, `facts_used`), a każde ID w `facts_used` musi istnieć w sekcji „Potwierdzone fakty”. Istniejący storyboard nie zostanie zastąpiony bez jawnego `--force`.
+Dry-run pokazuje zakres treści `fakty.md` i przesyłane pola. Liczbę scen ustalają `min_scenes` i `max_scenes` w `config.yaml` (domyślnie 25–35); opcje `--min-scenes` i `--max-scenes` pozwalają je nadpisać. Gdy zdjęć jest mniej niż minimum, cel automatycznie maleje do liczby dostępnych zdjęć. Jawne `--execute` uruchamia **jedno żądanie tekstowe bez obrazów**, zawierające `vision_notes.json`, temat, ton, bezpieczne tagi/etykiety i treść `fakty.md`. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API. Wynik `storyboard.json` ma strukturę `title`, `scenes[]` (`scene_order`, `photo_id`, `caption`, `duration_s`, `uncertain`, `facts_used`), a każde ID w `facts_used` musi istnieć w sekcji faktów. Po zapisie obok powstaje lokalny `storyboard_preview.html` z tabelą i miniaturami z `previews/`; można go otworzyć bez serwera i bez zasobów zewnętrznych. Plik podglądu jest ignorowany przez Git. Istniejący storyboard nie zostanie zastąpiony bez jawnego `--force`.
 
-Model dostaje instrukcję, by nie wymyślać nazw miejsc ani osób; niepotwierdzoną lokalizację opisywać neutralnie i oznaczać `uncertain: true`. Należy ręcznie sprawdzić pierwszy wynik przed dalszym użyciem. Renderer MP4 jest odłożony — nie jest częścią tego potoku.
+Model dostaje instrukcję, by nie wymyślać faktów, imion ani nazw spoza `fakty.md`; może łączyć dozwolone fakty z widocznymi detalami z `vision_notes` odpowiedniego zdjęcia. Podpisy mają być lekkie i naturalnie dowcipne w zadanym tonie, a czasy scen (3,5–6,0 s) mają zależeć od długości podpisu. Należy ręcznie sprawdzić pierwszy wynik przed dalszym użyciem. Renderer MP4 jest odłożony — nie jest częścią tego potoku.

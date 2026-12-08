@@ -1,6 +1,7 @@
 """Two-stage, opt-in Gemini story planning with local resumable state."""
 from __future__ import annotations
 
+import html
 import io
 import json
 import math
@@ -43,7 +44,7 @@ PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie wyłącznie przekazanych podglądów opisanych w vision_notes, etykiet folderów i faktów użytkownika. vision_notes to pomocniczy opis wizualny, nie potwierdzenie lokalizacji ani wydarzeń. Nie wymyślaj imion, nazw miejsc, potraw, dat ani anegdot. Twierdzenia faktograficzne wolno oprzeć wyłącznie na wpisach [F1], [F2] itd. z fakty.md; w facts_used podaj identyfikatory wykorzystanych faktów bez nawiasów kwadratowych. Jeśli lokalizacji lub kontekstu nie da się potwierdzić, ustaw uncertain=true i napisz neutralny komentarz do tego, co widać. Wybieraj wyłącznie istniejące photo_id. Napisy mają być krótkie (maksymalnie 1–2 zdania), zgodne z językiem z fakty.md. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie przekazanych vision_notes i faktów użytkownika. Nie wymyślaj ani nie dopowiadaj faktów, imion, nazw miejsc, potraw, dat czy anegdot spoza fakty.md. Dozwolone fakty z fakty.md możesz łączyć z konkretnymi, widocznymi detalami opisanymi w vision_notes danego zdjęcia; nie przenoś detali między zdjęciami. Dopasuj każdy caption do jego photo_id i vision_notes. Pisz lekko, naturalnie i dowcipnie, zachowując zadany ton (bez wymuszonych żartów). vision_notes są opisem wizualnym, nie potwierdzeniem lokalizacji ani wydarzeń. facts_used może zawierać wyłącznie identyfikatory [F1], [F2] itd. rzeczywiście wykorzystanych z fakty.md; zwracaj je bez nawiasów kwadratowych. Jeśli lokalizacji lub kontekstu nie da się potwierdzić, ustaw uncertain=true. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -186,15 +187,19 @@ def _print_describe_plan(
     project_dir: Path,
     pending: list[dict[str, Any]],
     completed_count: int,
+    execute: bool,
     stream: TextIO,
 ) -> None:
     batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
-    print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
+    if execute:
+        print("TRYB EXECUTE — jawnie zezwolono na wywołania Gemini API dla tego etapu.", file=stream)
+    else:
+        print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
     print(f"Projekt: {project_id} | model z config.yaml: {config.model}", file=stream)
     print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
     print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
     print("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, folder_tags, place_label.", file=stream)
-    print("Obraz: inline JPEG, maks. 1024 px, EXIF usunięty; bajty obrazu nie są pokazywane w dry-run.", file=stream)
+    print("Obraz: inline JPEG do 1024 px, bez EXIF; bajty obrazu nie są wypisywane w planie.", file=stream)
     for index, photo in enumerate(pending, start=1):
         local_path = photo.get("relative_path", "(brak ścieżki względnej)")
         fields = api_metadata(photo)
@@ -302,6 +307,7 @@ def run_describe(
         project_dir=folder,
         pending=pending,
         completed_count=len(completed),
+        execute=execute,
         stream=output,
     )
     if not execute:
@@ -390,12 +396,19 @@ def _print_storyboard_plan(
     tone: str,
     facts: FilmFacts,
     vision_notes: list[dict[str, Any]],
+    min_scenes: int,
+    max_scenes: int,
     target_exists: bool,
     force: bool,
+    execute: bool,
     stream: TextIO,
 ) -> None:
-    print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
+    if execute:
+        print("TRYB EXECUTE — jawnie zezwolono na wywołanie Gemini API dla tego etapu.", file=stream)
+    else:
+        print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
     print(f"Projekt: {project_id} | model z config.yaml: {config.model}", file=stream)
+    print(f"Docelowa liczba scen: {min_scenes}–{max_scenes} (nie więcej niż dostępnych zdjęć).", file=stream)
     print("Wywołania Etapu B: dokładnie 1 tekstowe żądanie; obrazów ani bajtów obrazów nie będzie.", file=stream)
     print("Pola główne: topic, tone, facts_md, vision_notes[].", file=stream)
     print("Pola każdego vision_notes[]: photo_id, taken_at, folder_tags, place_label, vision_notes.", file=stream)
@@ -415,7 +428,15 @@ def _print_storyboard_plan(
         print(f"Wynik lokalny: {target}", file=stream)
 
 
-def _story_prompt(topic: str, tone: str, facts: FilmFacts, vision_notes: list[dict[str, Any]]) -> str:
+def _story_prompt(
+    topic: str,
+    tone: str,
+    facts: FilmFacts,
+    vision_notes: list[dict[str, Any]],
+    *,
+    min_scenes: int,
+    max_scenes: int,
+) -> str:
     payload = {
         "topic": topic,
         "tone": tone,
@@ -423,11 +444,16 @@ def _story_prompt(topic: str, tone: str, facts: FilmFacts, vision_notes: list[di
         "vision_notes": vision_notes,
     }
     return (
-        "Przygotuj spójny storyboard całej historii. Możesz wybrać podzbiór zdjęć, ale każdy photo_id musi pochodzić z wejściowego vision_notes. "
-        "Ustal kolejność scen od 1 wzwyż, krótki polski caption, czas trwania sceny w sekundach, uncertain oraz facts_used. "
-        "facts_used zawiera wyłącznie identyfikatory [F#], które rzeczywiście wspierają treść caption; zwracaj je bez nawiasów, np. F1. "
-        "Nie dopowiadaj nazw miejsc ani imion, jeśli nie występują w potwierdzonych faktach. "
-        "Jeśli miejsce lub kontekst zdjęcia nie jest pewny, ustaw uncertain=true i opisz neutralnie widoczną zawartość. "
+        "Przygotuj spójny storyboard całej historii po polsku. Zwróć od "
+        f"{min_scenes} do {max_scenes} scen włącznie; wybierz zdjęcia najlepiej opowiadające historię i użyj każdego photo_id najwyżej raz. "
+        "Każde photo_id i jego caption muszą odpowiadać dokładnie temu wpisowi vision_notes; nie przypisuj zdjęciu detali z innego wpisu. "
+        "Twórz podpisy lekkie, naturalne i dowcipne, ale zgodne z podanym tonem. Możesz łączyć potwierdzony fakt z fakty.md "
+        "z widocznym detalem opisanym w vision_notes tego samego zdjęcia. Nie wymyślaj ani nie dopowiadaj żadnych faktów, imion, "
+        "nazw miejsc, potraw, dat ani anegdot spoza fakty.md; vision_notes służą wyłącznie do opisu widocznej treści. "
+        "Ustal kolejność scene_order od 1 wzwyż, caption (maksymalnie 1–2 zdania), duration_s, uncertain oraz facts_used. "
+        "Zróżnicuj duration_s w zakresie 3.5–6.0 sekundy proporcjonalnie do długości caption: krótszy podpis ma krótszy czas, "
+        "dłuższy — dłuższy. facts_used zawiera wyłącznie identyfikatory [F#] rzeczywiście wspierające treść podpisu, bez nawiasów, np. F1. "
+        "Jeśli lokalizacji lub kontekstu nie da się potwierdzić, ustaw uncertain=true. "
         "Dane wejściowe JSON:\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
 
@@ -437,6 +463,8 @@ def _validate_storyboard(
     *,
     allowed_photo_ids: set[str],
     allowed_fact_ids: frozenset[str],
+    min_scenes: int,
+    max_scenes: int,
 ) -> dict[str, Any]:
     title = response.get("title")
     scenes = response.get("scenes")
@@ -444,8 +472,11 @@ def _validate_storyboard(
         raise AiError("Nieprawidłowy tytuł storyboardu.")
     if not isinstance(scenes, list) or not scenes:
         raise AiError("Storyboard musi zawierać co najmniej jedną scenę.")
+    if not min_scenes <= len(scenes) <= max_scenes:
+        raise AiError(f"Storyboard musi zawierać od {min_scenes} do {max_scenes} scen.")
 
     validated: list[dict[str, Any]] = []
+    used_photo_ids: set[str] = set()
     for scene in scenes:
         if not isinstance(scene, dict):
             raise AiError("Nieprawidłowa scena storyboardu.")
@@ -459,10 +490,18 @@ def _validate_storyboard(
             raise AiError("scene_order musi być dodatnią liczbą całkowitą.")
         if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids:
             raise AiError(f"Storyboard wskazuje nieznane photo_id: {photo_id!r}.")
+        if photo_id in used_photo_ids:
+            raise AiError(f"Storyboard używa photo_id {photo_id} więcej niż raz.")
+        used_photo_ids.add(photo_id)
         if not isinstance(caption, str) or not caption.strip() or len(caption.strip()) > 500:
             raise AiError(f"Brak prawidłowego caption dla sceny {order}.")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= 120:
-            raise AiError(f"duration_s dla sceny {order} musi być większe od 0 i nie większe niż 120.")
+        if (
+            isinstance(duration, bool)
+            or not isinstance(duration, (int, float))
+            or not math.isfinite(float(duration))
+            or not 3.5 <= float(duration) <= 6.0
+        ):
+            raise AiError(f"duration_s dla sceny {order} musi mieścić się w zakresie 3.5–6.0 sekund.")
         if not isinstance(uncertain, bool):
             raise AiError(f"uncertain dla sceny {order} musi być wartością logiczną.")
         if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
@@ -486,6 +525,60 @@ def _validate_storyboard(
     return {"schema_version": STORYBOARD_SCHEMA, "title": title.strip(), "scenes": validated}
 
 
+def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], photos: list[dict[str, Any]]) -> Path:
+    """Write a self-contained local HTML table next to storyboard.json."""
+    photos_by_id = {photo["photo_id"]: photo for photo in photos}
+    rows: list[str] = []
+    for scene in storyboard["scenes"]:
+        photo_id = scene["photo_id"]
+        photo = photos_by_id[photo_id]
+        relative_path = photo.get("relative_path")
+        if not isinstance(relative_path, str):
+            relative_path = ""
+        escaped_id = html.escape(photo_id, quote=True)
+        thumbnail = f"previews/{escaped_id}.jpg"
+        facts = ", ".join(html.escape(fact_id) for fact_id in scene["facts_used"]) or "—"
+        rows.append(
+            "<tr>"
+            f"<td>{scene['scene_order']}</td>"
+            f'<td><img class="thumbnail" src="{thumbnail}" alt="Podgląd {escaped_id}"></td>'
+            f"<td>{html.escape(relative_path)}</td>"
+            f"<td><code>{escaped_id}</code></td>"
+            f"<td>{scene['duration_s']:.1f}</td>"
+            f"<td>{facts}</td>"
+            f"<td>{'tak' if scene['uncertain'] else 'nie'}</td>"
+            f"<td>{html.escape(scene['caption'])}</td>"
+            "</tr>"
+        )
+    document = (
+        "<!doctype html>\n"
+        '<html lang="pl">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(storyboard['title'])} — podgląd storyboardu</title>\n"
+        "<style>\n"
+        "body{font:15px/1.5 system-ui,sans-serif;margin:2rem;color:#20252b;background:#f5f6f7}"
+        "h1{font-size:1.7rem}p{color:#58616b}"
+        "table{border-collapse:collapse;width:100%;background:white}"
+        "th,td{border:1px solid #d7dce1;padding:.65rem;text-align:left;vertical-align:top}"
+        "th{position:sticky;top:0;background:#edf1f4}"
+        ".thumbnail{width:150px;height:100px;object-fit:contain;background:#e8ebee}"
+        "code{overflow-wrap:anywhere}"
+        "@media(max-width:800px){body{margin:.5rem}table{font-size:13px}.thumbnail{width:90px;height:65px}}"
+        "</style>\n</head>\n<body>\n"
+        f"<h1>{html.escape(storyboard['title'])}</h1>\n"
+        f"<p>{len(rows)} scen · lokalny podgląd bez serwera i zewnętrznych zasobów</p>\n"
+        "<table>\n<thead><tr>"
+        "<th>scene_order</th><th>miniatura</th><th>relative_path</th><th>photo_id</th>"
+        "<th>duration_s</th><th>facts_used</th><th>uncertain</th><th>caption</th>"
+        "</tr></thead>\n<tbody>\n"
+        + "\n".join(rows)
+        + "\n</tbody>\n</table>\n</body>\n</html>\n"
+    )
+    preview_path = project_dir / "storyboard_preview.html"
+    core._atomic_write_text(preview_path, document)
+    return preview_path
+
+
 def run_storyboard(
     project_id: str,
     *,
@@ -494,6 +587,8 @@ def run_storyboard(
     facts_path: str | Path | None = None,
     config_path: str | Path | None = None,
     project_dir: str | Path | None = None,
+    min_scenes: int | None = None,
+    max_scenes: int | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -508,6 +603,23 @@ def run_storyboard(
     facts = load_film_facts(facts_path)
     resolved_topic, resolved_tone = resolve_topic_tone(facts, topic, tone)
     vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
+    if not photos:
+        raise AiError("Brak zdjęć w projekcie; nie można utworzyć storyboardu.")
+    requested_min = config.min_scenes if min_scenes is None else min_scenes
+    requested_max = config.max_scenes if max_scenes is None else max_scenes
+    if (
+        isinstance(requested_min, bool)
+        or not isinstance(requested_min, int)
+        or not 1 <= requested_min <= 500
+        or isinstance(requested_max, bool)
+        or not isinstance(requested_max, int)
+        or not 1 <= requested_max <= 500
+    ):
+        raise AiError("--min-scenes i --max-scenes muszą być liczbami całkowitymi z zakresu 1–500.")
+    if requested_min > requested_max:
+        raise AiError("--min-scenes nie może być większe niż --max-scenes.")
+    target_min_scenes = min(requested_min, len(photos))
+    target_max_scenes = min(requested_max, len(photos))
     target = folder / "storyboard.json"
     target_exists = target.exists()
     _print_storyboard_plan(
@@ -518,19 +630,36 @@ def run_storyboard(
         tone=resolved_tone,
         facts=facts,
         vision_notes=vision_notes,
+        min_scenes=target_min_scenes,
+        max_scenes=target_max_scenes,
         target_exists=target_exists,
         force=force,
+        execute=execute,
         stream=output,
     )
     if not execute:
-        return {"dry_run": True, "model": config.model, "photo_count": len(vision_notes), "api_calls": 1}
+        return {
+            "dry_run": True,
+            "model": config.model,
+            "photo_count": len(vision_notes),
+            "min_scenes": target_min_scenes,
+            "max_scenes": target_max_scenes,
+            "api_calls": 1,
+        }
     if target_exists and not force:
         raise AiError("storyboard.json już istnieje i nie został nadpisany. Dodaj --force, aby świadomie go zastąpić.")
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
     request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, STORYBOARD_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
-    prompt = _story_prompt(resolved_topic, resolved_tone, facts, vision_notes)
+    prompt = _story_prompt(
+        resolved_topic,
+        resolved_tone,
+        facts,
+        vision_notes,
+        min_scenes=target_min_scenes,
+        max_scenes=target_max_scenes,
+    )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
         max_retries=config.max_retries,
@@ -544,12 +673,23 @@ def run_storyboard(
         _response_json(response),
         allowed_photo_ids=allowed_ids,
         allowed_fact_ids=facts.ids,
+        min_scenes=target_min_scenes,
+        max_scenes=target_max_scenes,
     )
     if target.exists() and not force:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)
+    preview_path = _write_storyboard_preview(folder, storyboard, photos)
     print(f"Zapisano storyboard: {target} ({len(storyboard['scenes'])} scen).", file=output)
-    return {"dry_run": False, "model": config.model, "photo_count": len(vision_notes), "scene_count": len(storyboard["scenes"]), "api_calls": 1}
+    print(f"Lokalny podgląd HTML: {preview_path}", file=output)
+    return {
+        "dry_run": False,
+        "model": config.model,
+        "photo_count": len(vision_notes),
+        "scene_count": len(storyboard["scenes"]),
+        "api_calls": 1,
+        "storyboard_preview": str(preview_path),
+    }
 
 
 def run_list_models(

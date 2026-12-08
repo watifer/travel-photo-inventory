@@ -15,6 +15,8 @@ DEFAULT_RETRY_INITIAL_DELAY_S = 1.0
 DEFAULT_RETRY_MAX_DELAY_S = 16.0
 DEFAULT_VISION_MAX_OUTPUT_TOKENS = 8192
 DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS = 16384
+DEFAULT_MIN_SCENES = 25
+DEFAULT_MAX_SCENES = 35
 MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
 MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 
@@ -28,6 +30,8 @@ class AiConfig:
     retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S
     vision_max_output_tokens: int = DEFAULT_VISION_MAX_OUTPUT_TOKENS
     storyboard_max_output_tokens: int = DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS
+    min_scenes: int = DEFAULT_MIN_SCENES
+    max_scenes: int = DEFAULT_MAX_SCENES
 
 
 def repository_root() -> Path:
@@ -76,6 +80,11 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą z zakresu {low}–{high}.")
         return float(value)
 
+    min_scenes = integer("min_scenes", DEFAULT_MIN_SCENES, 1, 500)
+    max_scenes = integer("max_scenes", DEFAULT_MAX_SCENES, 1, 500)
+    if min_scenes > max_scenes:
+        raise AiError(f"Pole `min_scenes` w {config_path.name} nie może być większe niż `max_scenes`.")
+
     return AiConfig(
         model=model.strip(),
         batch_size=integer("batch_size", DEFAULT_BATCH_SIZE, 10, 15),
@@ -84,13 +93,12 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         retry_max_delay_s=number("retry_max_delay_s", DEFAULT_RETRY_MAX_DELAY_S, 0.1, 300.0),
         vision_max_output_tokens=integer("vision_max_output_tokens", DEFAULT_VISION_MAX_OUTPUT_TOKENS, 512, 32768),
         storyboard_max_output_tokens=integer("storyboard_max_output_tokens", DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS, 1024, 32768),
+        min_scenes=min_scenes,
+        max_scenes=max_scenes,
     )
 
 
 def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:
-    from_environment = os.environ.get("GEMINI_API_KEY", "").strip()
-    if from_environment:
-        return from_environment
     dotenv_path = Path(env_path).expanduser() if env_path is not None else repository_root() / ".env"
     if dotenv_path.is_file():
         try:
@@ -103,13 +111,41 @@ def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:
             raise AiError(f"Nie można odczytać klucza z .env ({type(exc).__name__}).") from exc
         if isinstance(from_file, str) and from_file.strip():
             return from_file.strip()
+    from_environment = os.environ.get("GEMINI_API_KEY", "").strip()
+    if from_environment:
+        return from_environment
     raise AiError(
         "Brak klucza Gemini. Dodaj GEMINI_API_KEY=... do lokalnego .env "
         "(plik jest ignorowany przez Git) albo ustaw zmienną środowiskową GEMINI_API_KEY."
     )
 
 
-_FACT_ID_RE = re.compile(r"(?im)^\s*[-*]\s*\[(F\d+)\]\s+")
+# Fact IDs are explicit bullet markers. Heading parsing accepts every Markdown
+# level and section-title suffix instead of requiring one exact heading string.
+_FACT_ID_RE = re.compile(r"(?im)^\s*[-*+]\s*\[(F\d+)\]\s+")
+_MARKDOWN_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*\s*$")
+_FACT_SECTION_TITLE_RE = re.compile(r"(?i)^potwierdzone fakty(?:$|[\s:—–(-])")
+
+
+def _fact_ids(text: str) -> frozenset[str]:
+    lines = text.splitlines()
+    selected_lines: list[str] = []
+    matched_section = False
+    for index, line in enumerate(lines):
+        heading = _MARKDOWN_HEADING_RE.match(line)
+        if not heading or not _FACT_SECTION_TITLE_RE.match(heading.group(2).strip()):
+            continue
+        matched_section = True
+        level = len(heading.group(1))
+        for following_line in lines[index + 1:]:
+            next_heading = _MARKDOWN_HEADING_RE.match(following_line)
+            if next_heading and len(next_heading.group(1)) <= level:
+                break
+            selected_lines.append(following_line)
+    if not matched_section:
+        # Legacy and personal files need not have a dedicated facts heading.
+        selected_lines = lines
+    return frozenset(fact_id for line in selected_lines for fact_id in _FACT_ID_RE.findall(line))
 
 
 @dataclass(frozen=True)
@@ -141,14 +177,7 @@ def load_film_facts(path: str | os.PathLike[str] | None = None) -> FilmFacts:
 
     topic = _context_value(text, "Temat")
     tone = _context_value(text, "Ton")
-    fact_section = re.search(
-        r"(?ims)^\s*##\s*Potwierdzone fakty\s*$\n(.*?)(?=^\s*##\s|\Z)",
-        text,
-    )
-    fact_ids = _FACT_ID_RE.findall(fact_section.group(1)) if fact_section else []
-    if len(fact_ids) != len(set(fact_ids)):
-        raise AiError("Plik fakty.md zawiera powtórzone identyfikatory faktów [F#]. Każdy fakt musi mieć własne ID.")
-    return FilmFacts(text=text, ids=frozenset(fact_ids), topic=topic, tone=tone)
+    return FilmFacts(text=text, ids=_fact_ids(text), topic=topic, tone=tone)
 
 
 def _context_value(text: str, label: str) -> str | None:

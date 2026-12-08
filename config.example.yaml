@@ -14,3 +14,8 @@ retry_max_delay_s: 16.0
 # Limity wyników structured output.
 vision_max_output_tokens: 8192
 storyboard_max_output_tokens: 16384
+
+# Cel liczby scen Etapu B. Wartości CLI --min-scenes/--max-scenes je nadpisują.
+# Gdy zdjęć jest mniej niż minimum, dolna granica jest automatycznie obniżana.
+min_scenes: 25
+max_scenes: 35
