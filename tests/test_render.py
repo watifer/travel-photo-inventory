@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -144,6 +145,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.ken_burns_pan, 0.72)
         self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
         self.assertEqual(defaults.intro_duration_s, 3.0)
+        self.assertEqual(defaults.pre_credits_black_s, 1.0)
         self.assertEqual(defaults.outro_duration_s, 3.0)
 
         transition_config = self.root / "transitions.yaml"
@@ -154,6 +156,11 @@ class RendererTests(unittest.TestCase):
         transition_settings, _profiles, _config_dir = load_render_config(transition_config)
         self.assertEqual(transition_settings.transition_s, 1.2)
         self.assertEqual(transition_settings.transitions, ("fade", "smoothleft"))
+
+        black_pause_config = self.root / "black-pause.yaml"
+        black_pause_config.write_text("render:\n  pre_credits_black_s: 1.7\n", encoding="utf-8")
+        pause_settings, _profiles, _config_dir = load_render_config(black_pause_config)
+        self.assertEqual(pause_settings.pre_credits_black_s, 1.7)
 
         threaded = self.root / "threaded.yaml"
         threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
@@ -189,15 +196,17 @@ class RendererTests(unittest.TestCase):
         ]
         plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
         self.assertEqual(plan.transition_frames, 30)
-        self.assertEqual(len(plan.transitions), 4)
-        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 210, 360, 540])
-        self.assertEqual(plan.total_frames, 630)
+        self.assertEqual(len(plan.transitions), 5)
+        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 210, 360, 420, 600])
+        self.assertEqual(plan.total_frames, 690)
         self.assertEqual(
             sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
             plan.total_frames,
         )
-        self.assertEqual(plan.duration_s, 21.0)
+        self.assertEqual(plan.duration_s, 23.0)
         self.assertEqual(plan.credits_line_count, 7)
+        self.assertEqual(plan.segments[3].kind, "pre_credits_black")
+        self.assertEqual(plan.segments[3].duration_frames / profile.fps, 2.0)
 
     def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
         image_path = self.source / "day 1.jpg"
@@ -280,14 +289,14 @@ class RendererTests(unittest.TestCase):
         short_time = _credit_duration(short_layout, config, width=1920, height=1080)
         long_time = _credit_duration(long_layout, config, width=1920, height=1080)
         speed_1080 = config.credits_scroll_px_per_s
-        expected_scroll = short_layout.image_height / speed_1080 + 0.25
+        expected_scroll = (1080 + short_layout.image_height) / speed_1080
         self.assertAlmostEqual(short_time, max(config.credits_duration_s, short_layout.line_count * config.credit_seconds_per_line, expected_scroll))
         self.assertGreater(long_layout.image_height, short_layout.image_height)
         self.assertGreater(long_time, short_time)
 
         final_layout = layout_credits("Podróż", short, width=2560, font_path=font_file)
         final_time = _credit_duration(final_layout, config, width=2560, height=1440)
-        expected_1440 = final_layout.image_height / (speed_1080 * 1440 / 1080) + 0.25
+        expected_1440 = (1440 + final_layout.image_height) / (speed_1080 * 1440 / 1080)
         self.assertAlmostEqual(final_time, max(config.credits_duration_s, final_layout.line_count * config.credit_seconds_per_line, expected_1440))
         self.assertAlmostEqual(_credit_font_size("body", 2560 / 1920) / _credit_font_size("body", 1.0), 4 / 3, delta=0.02)
 
@@ -393,14 +402,32 @@ class RendererTests(unittest.TestCase):
             Path(command[-1]).write_bytes(b"synthetic MP4 data")
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render.os.replace", wraps=os.replace
+        ) as replace_file:
             code = main([
                 "render", "--project-id", "render-test",
                 "--project-dir", str(self.project), "--config", str(self.config),
                 "--output", str(output_path), "--profile", "draft", "--force", "--limit", "2",
             ])
         self.assertEqual(code, 0)
+        replace_file.assert_called_once()
+        self.assertEqual(Path(replace_file.call_args.args[1]), output_path)
         self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
+
+        stderr = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render.os.replace", side_effect=PermissionError("file is locked")
+        ), patch("sys.stderr", stderr):
+            locked_code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(self.config),
+                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "2",
+            ])
+        self.assertEqual(locked_code, 2)
+        self.assertIn("zamknij go w odtwarzaczu", stderr.getvalue())
+        self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
+
         command = captured["command"]
         self.assertIn("libx264", command)
         self.assertIn("high", command)
@@ -419,10 +446,14 @@ class RendererTests(unittest.TestCase):
             for line in graph.splitlines()
             if "xfade=transition=" in line
         ]
-        self.assertEqual(transitions, ["fade", "smoothleft", "fade", "smoothright"])
-        self.assertIn("fade=t=in", graph)
-        self.assertEqual(graph.count("fps=fps=30"), 13)
-        self.assertEqual(graph.count("settb=1/30"), 13)
+        self.assertEqual(transitions, ["fade", "smoothleft", "fade", "smoothright", "fade"])
+        self.assertEqual(graph.count("fade=t=in:st=1.150000:d=0.350000:alpha=1"), 2)
+        self.assertIn("fade=t=out:st=3.500000:d=0.350000:alpha=1", graph)
+        self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
+        self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
+        self.assertIn("pre-credits-black", " ".join(str(item) for item in command))
+        self.assertEqual(graph.count("fps=fps=30"), 15)
+        self.assertEqual(graph.count("settb=1/30"), 15)
 
         threaded_config = self.root / "threaded.yaml"
         threaded_config.write_text(

@@ -34,6 +34,7 @@ render:
   ken_burns_pan: 0.72 # zakres ujęcia w osi ruchu; dozwolone 0.0–1.0
   credits_scroll_px_per_s: 70 # tempo przy 1080p; skaluje się proporcjonalnie do wysokości wyjścia
   intro_duration_s: 3.0
+  pre_credits_black_s: 1.0 # czarna pauza po wygaszeniu ostatniego zdjęcia
   credits_duration_s: 6.0 # minimum; cała plansza może wydłużyć segment
   credit_seconds_per_line: 0.7 # dodatkowe minimum zależne od liczby wierszy
   outro_duration_s: 3.0

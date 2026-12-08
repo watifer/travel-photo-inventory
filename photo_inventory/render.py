@@ -69,6 +69,7 @@ class RenderConfig:
     ken_burns_pan: float = 0.72
     credits_scroll_px_per_s: float = 70.0
     intro_duration_s: float = 3.0
+    pre_credits_black_s: float = 1.0
     credits_duration_s: float = 6.0
     credit_seconds_per_line: float = 0.7
     outro_duration_s: float = 3.0
@@ -303,6 +304,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     ken_burns_pan = _config_float(section, "ken_burns_pan", 0.72, 0.0, 1.0)
     credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
     intro_duration_s = _config_float(section, "intro_duration_s", 3.0, 0.5, 30.0)
+    pre_credits_black_s = _config_float(section, "pre_credits_black_s", 1.0, 0.1, 30.0)
     credits_duration_s = _config_float(section, "credits_duration_s", 6.0, 1.0, 120.0)
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
     outro_duration_s = _config_float(section, "outro_duration_s", 3.0, 0.5, 30.0)
@@ -323,6 +325,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         ken_burns_pan=ken_burns_pan,
         credits_scroll_px_per_s=credits_scroll_px_per_s,
         intro_duration_s=intro_duration_s,
+        pre_credits_black_s=pre_credits_black_s,
         credits_duration_s=credits_duration_s,
         credit_seconds_per_line=credit_seconds_per_line,
         outro_duration_s=outro_duration_s,
@@ -983,6 +986,8 @@ def build_timeline_plan(
         (f"SCENA {scene.scene_order} · {scene.photo_id}", "scene", _round_frames(scene.duration_s, profile.fps), scene)
         for scene in scenes
     )
+    pre_credits_frames = _round_frames(config.pre_credits_black_s, profile.fps) + transition_frames
+    specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
     specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
     specs.append(("THE END", "end", _round_frames(config.outro_duration_s, profile.fps), None))
     if any(duration_frames <= transition_frames for _label, _kind, duration_frames, _scene in specs):
@@ -1138,10 +1143,10 @@ def _credit_scroll_speed(config: RenderConfig, height: int) -> float:
 
 
 def _credit_duration(layout: CreditsLayout, config: RenderConfig, *, width: int, height: int) -> float:
-    # Start with the first line just above frame and finish shortly after the
-    # last line exits. Output-height scaling keeps perceived speed consistent.
+    # Traverse from y=H (the complete roll starts below frame) through y=-credits_height.
+    # Output-height scaling keeps the configured pixel speed consistent by resolution.
     scroll_speed = _credit_scroll_speed(config, height)
-    scroll_duration = layout.image_height / scroll_speed + 0.25
+    scroll_duration = (height + layout.image_height) / scroll_speed
     line_duration = layout.line_count * config.credit_seconds_per_line
     return max(config.credits_duration_s, line_duration, scroll_duration)
 
@@ -1189,7 +1194,11 @@ def _print_plan(
             label += f" | {segment.scene.relative_path}"
         print(f"  {_format_time(start)}–{_format_time(end)}  {label}", file=stream)
     if plan.transitions:
-        print(f"Przenikania: {len(plan.transitions)} × fade {plan.transition_frames / profile.fps:.3f} s (zakładki skompensowane w klipach).", file=stream)
+        print(
+            f"Przenikania: {len(plan.transitions)} × {plan.transition_frames / profile.fps:.3f} s "
+            "(typ wg konfiguracji; wygaszenie do czerni używa fade).",
+            file=stream,
+        )
         for transition in plan.transitions:
             print(
                 f"  xfade {transition.after_label} → {transition.before_label} @ "
@@ -1286,26 +1295,41 @@ def _build_filter_graph(
                 f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
             )
             caption_index = indexes[1]
-            fade_duration = min(0.45, clip_seconds / 5)
-            fade_out_start = max(0.0, clip_seconds - fade_duration)
-            graph.append(
-                f"[{caption_index}:v]format=rgba,fade=t=in:st=0:d={fade_duration:.6f}:alpha=1,"
-                f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
-            )
+            transition_s = plan.transition_frames / fps
+            scene_duration_s = segment.duration_frames / fps
+            caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
+            caption_start_s = transition_s + caption_margin_s
+            caption_end_s = scene_duration_s - caption_margin_s
+            caption_window_s = caption_end_s - caption_start_s
+            if caption_window_s <= 0:
+                graph.append(f"[{caption_index}:v]format=rgba,colorchannelmixer=aa=0[caption{index}]")
+            else:
+                fade_duration = min(0.35, caption_window_s / 2)
+                fade_out_start = caption_end_s - fade_duration
+                graph.append(
+                    f"[{caption_index}:v]format=rgba,fade=t=in:st={caption_start_s:.6f}:d={fade_duration:.6f}:alpha=1,"
+                    f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
+                )
             graph.append(
                 f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
                 f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
                 f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
                 f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
+        elif segment.kind == "pre_credits_black":
+            graph.append(
+                f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},"
+                f"setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f},fps=fps={fps},"
+                f"trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
+            )
         elif segment.kind == "credits":
             credits_index = indexes[1]
             graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS[creditbg{index}]")
-            # Fit the path to the scheduled segment duration (excluding its
-            # xfade overlap) so even short credit rolls have no excess black tail.
+            # Begin exactly below the frame, and finish with the full transparent
+            # credits canvas above it at the scheduled end of this segment.
             scroll_duration_s = segment.duration_frames / fps
-            scroll_speed = credits_layout.image_height / max(0.25, scroll_duration_s - 0.25)
-            y = f"-{scroll_speed * 0.5:.6f}-{scroll_speed:.6f}*t"
+            y = f"{height}-({height}+overlay_h)*t/{scroll_duration_s:.9f}"
             graph.append(
                 f"[{credits_index}:v]format=rgba[credittext{index}];"
                 f"[creditbg{index}][credittext{index}]overlay=x=(W-w)/2:y='{y}':eval=frame:shortest=1,"
@@ -1321,7 +1345,12 @@ def _build_filter_graph(
         output_label = f"xf{transition_index}"
         offset_s = transition.offset_frame / fps
         duration_s = transition.duration_frames / fps
-        transition_name = config.transitions[(transition_index - 1) % len(config.transitions)]
+        next_segment = plan.segments[transition_index]
+        transition_name = (
+            "fade"
+            if next_segment.kind == "pre_credits_black"
+            else config.transitions[(transition_index - 1) % len(config.transitions)]
+        )
         graph.append(
             f"[{current}][{next_clip}]xfade=transition={transition_name}:duration={duration_s:.9f}:offset={offset_s:.9f},"
             f"setsar=1,format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[{output_label}]"
@@ -1511,6 +1540,12 @@ def _prepare_assets(
             )
             frame.close()
             assets.append(SegmentAsset(frame_path, caption_path))
+        elif segment.kind == "pre_credits_black":
+            background_path = temporary_dir / f"segment-{index:03d}-pre-credits-black.png"
+            background = Image.new("RGB", (width, height), (0, 0, 0))
+            background.save(background_path, format="PNG", optimize=False)
+            background.close()
+            assets.append(SegmentAsset(background_path))
         elif segment.kind == "credits":
             background_path = temporary_dir / f"segment-{index:03d}-credits-bg.png"
             background = Image.new("RGB", (width, height), (0, 0, 0))
@@ -1666,7 +1701,12 @@ def run_render(
                 raise RenderError("ffmpeg nie utworzył prawidłowego pliku tymczasowego MP4.")
             if output_file.exists() and not force:
                 raise RenderError("Plik MP4 pojawił się w trakcie renderowania; nie został nadpisany. Użyj --force po sprawdzeniu.")
-            os.replace(temp_output, output_file)
+            try:
+                os.replace(temp_output, output_file)
+            except PermissionError as exc:
+                raise RenderError(
+                    f"Nie można zastąpić pliku MP4 {output_file.name}; zamknij go w odtwarzaczu lub innym programie i spróbuj ponownie."
+                ) from exc
     finally:
         # If FFmpeg failed, do not leave a partial output beside the project.
         try:
