@@ -190,4 +190,35 @@ python -m photo_inventory ai storyboard --project-id "oman-2026"
 
 Dry-run pokazuje zakres treści `fakty.md` i przesyłane pola. Liczbę scen ustalają `min_scenes` i `max_scenes` w `config.yaml` (domyślnie 25–35); opcje `--min-scenes` i `--max-scenes` pozwalają je nadpisać. Gdy zdjęć jest mniej niż minimum, cel automatycznie maleje do liczby dostępnych zdjęć. Jawne `--execute` uruchamia **jedno żądanie tekstowe bez obrazów**, zawierające `vision_notes.json`, temat, ton, bezpieczne tagi/etykiety i treść `fakty.md`. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API. Wynik `storyboard.json` ma strukturę `title`, `scenes[]` (`scene_order`, `photo_id`, `caption`, `duration_s`, `uncertain`, `facts_used`), a każde ID w `facts_used` musi istnieć w sekcji faktów. Po zapisie obok powstaje lokalny `storyboard_preview.html` z tabelą i miniaturami z `previews/`; można go otworzyć bez serwera i bez zasobów zewnętrznych. Plik podglądu jest ignorowany przez Git. Istniejący storyboard nie zostanie zastąpiony bez jawnego `--force`.
 
-Model dostaje instrukcję, by nie wymyślać faktów, imion ani nazw spoza `fakty.md`; może łączyć dozwolone fakty z widocznymi detalami z `vision_notes` odpowiedniego zdjęcia. Podpisy mają być lekkie i naturalnie dowcipne w zadanym tonie, a czasy scen (3,5–6,0 s) mają zależeć od długości podpisu. Należy ręcznie sprawdzić pierwszy wynik przed dalszym użyciem. Renderer MP4 jest odłożony — nie jest częścią tego potoku.
+Model dostaje instrukcję, by nie wymyślać faktów, imion ani nazw spoza `fakty.md`; może łączyć dozwolone fakty z widocznymi detalami z `vision_notes` odpowiedniego zdjęcia. Podpisy mają być lekkie i naturalnie dowcipne w zadanym tonie, a czasy scen (3,5–6,0 s) mają zależeć od długości podpisu. Należy ręcznie sprawdzić storyboard przed renderowaniem.
+
+### Etap C — lokalny renderer MP4
+
+Renderer używa Pillow do orientacji EXIF, przygotowania kadrów i napisów, a FFmpeg/ffprobe do montażu oraz kodowania. Nie wymaga MoviePy ani ImageMagick. Zainstaluj parser YAML i dostępny w systemie FFmpeg (programy `ffmpeg` oraz `ffprobe` muszą być w `PATH`):
+
+```powershell
+python -m pip install -e ".[render]"
+```
+
+Najpierw sprawdź projekt i pełną oś czasu bez kodowania:
+
+```powershell
+python -m photo_inventory render --project-id "oman-2026" --dry-run
+```
+
+Szybki podgląd pierwszych dwóch scen (intro, napisy końcowe i THE END pozostają):
+
+```powershell
+python -m photo_inventory render --project-id "oman-2026" --profile draft --limit 2
+```
+
+Render finalny z lokalną muzyką i napisami końcowymi:
+
+```powershell
+python -m photo_inventory render --project-id "oman-2026" --profile final `
+  --music "D:\Music\podroz.mp3" --credits credits.yaml
+```
+
+Domyślne wyjścia to `data/story_projects/<id>/output_draft.mp4` i `output_final.mp4`; istniejący plik wymaga `--force`. `config.yaml` zawiera profile 1080p/30 fps i 1440p/30 fps (profil final można zmienić na 4K), styl tła pionowych kadrów, fontu, napisów, przejść i muzyki. Domyślnie zdjęcia pionowe dostają rozmyte, przyciemnione tło z tego samego zdjęcia. Intro, podpisy, płynne przejścia, przewijane credits i THE END są składane deterministycznie; bez pliku muzycznego wynik jest bez ścieżki audio.
+
+Skopiuj `credits.example.yaml` do lokalnego `credits.yaml` albo przygotuj plik `.md`; oba formaty mogą zawierać podtytuł, rok oraz sekcje końcowe. `credits.yaml`, pliki credits Markdown i wszystkie `*.mp4` są ignorowane przez Git. Renderer czyta oryginały wyłącznie do odczytu i nigdy nie zapisuje po stronie źródła.

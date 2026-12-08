@@ -1,0 +1,394 @@
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image, ImageFont
+
+from photo_inventory.cli import main
+from photo_inventory.render import (
+    MANIFEST_SCHEMA,
+    STORYBOARD_SCHEMA,
+    RenderConfig,
+    RenderError,
+    RenderProfile,
+    RenderScene,
+    build_timeline_plan,
+    inspect_image,
+    load_credits,
+    load_render_config,
+    prepare_scene_frame,
+    render_caption_png,
+    run_render,
+    wrap_text,
+)
+
+
+def _write_jpeg(path: Path, *, size: tuple[int, int] = (80, 40), orientation: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", size, (190, 80, 25))
+    exif = Image.Exif()
+    if orientation is not None:
+        exif[274] = orientation
+    image.save(path, format="JPEG", exif=exif)
+    image.close()
+
+
+def _font_path() -> Path:
+    candidates = (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+        Path("C:/Windows/Fonts/segoeui.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+    )
+    return next(path for path in candidates if path.is_file())
+
+
+class RendererTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "originals"
+        self.project = self.root / "project"
+        self.source.mkdir()
+        self.project.mkdir()
+        self.config = self.root / "config.yaml"
+        self.config.write_text(
+            "render:\n"
+            "  transition_s: 0.8\n"
+            "  intro_duration_s: 4.5\n"
+            "  credits_duration_s: 6.0\n"
+            "  credit_seconds_per_line: 0.7\n"
+            "  outro_duration_s: 4.0\n"
+            "  profiles:\n"
+            "    draft:\n"
+            "      width: 1920\n"
+            "      height: 1080\n"
+            "      fps: 30\n"
+            "      preset: superfast\n"
+            "      crf: 25\n"
+            "      audio_bitrate: 192k\n",
+            encoding="utf-8",
+        )
+        self.ids = ["000000000001", "000000000002"]
+        _write_jpeg(self.source / "day 1.jpg", size=(80, 40), orientation=6)
+        _write_jpeg(self.source / "day 2.jpg", size=(40, 80))
+        photos = [
+            {"photo_id": self.ids[0], "relative_path": "day 1.jpg"},
+            {"photo_id": self.ids[1], "relative_path": "day 2.jpg"},
+        ]
+        (self.project / "manifest.json").write_text(
+            json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "render-test",
+                "source_root": str(self.source),
+                "photos": photos,
+            }),
+            encoding="utf-8",
+        )
+        (self.project / "storyboard.json").write_text(
+            json.dumps({
+                "schema_version": STORYBOARD_SCHEMA,
+                "title": "Zażółć gęślą jaźń",
+                "scenes": [
+                    {
+                        "scene_order": 1,
+                        "photo_id": self.ids[0],
+                        "caption": "Pierwsza scena podróży — światło i spokój.",
+                        "duration_s": 4.0,
+                        "uncertain": False,
+                        "facts_used": [],
+                    },
+                    {
+                        "scene_order": 2,
+                        "photo_id": self.ids[1],
+                        "caption": "Drugi kadr: trochę koloru, dużo wspomnień.",
+                        "duration_s": 5.0,
+                        "uncertain": True,
+                        "facts_used": ["F1"],
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _mock_binaries(self):
+        return patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}")
+
+    def test_profile_defaults_and_configurable_final_4k_and_credits_formats(self):
+        defaults, profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+        self.assertEqual((profiles["draft"].width, profiles["draft"].height, profiles["draft"].fps), (1920, 1080, 30))
+        self.assertEqual((profiles["final"].width, profiles["final"].height, profiles["final"].audio_bitrate), (2560, 1440, "384k"))
+        self.assertEqual(defaults.portrait_background, "blur")
+
+        four_k = self.root / "4k.yaml"
+        four_k.write_text("render:\n  profiles:\n    final:\n      width: 3840\n      height: 2160\n", encoding="utf-8")
+        _config, configured_profiles, _config_dir = load_render_config(four_k)
+        self.assertEqual((configured_profiles["final"].width, configured_profiles["final"].height), (3840, 2160))
+
+        yaml_credits = self.root / "credits.yaml"
+        yaml_credits.write_text(
+            "subtitle: \"Droga do domu\"\nyear: 2026\n"
+            "sections:\n  - heading: WYSTĄPILI\n    lines:\n      - Ala\n",
+            encoding="utf-8",
+        )
+        credits = load_credits(yaml_credits, defaults)
+        self.assertEqual((credits.subtitle, credits.year), ("Droga do domu", "2026"))
+        self.assertEqual(credits.sections[0].heading, "WYSTĄPILI")
+
+        markdown = self.root / "credits.md"
+        markdown.write_text("# Światło i droga\nRok: 2027\n## MIEJSCA\n- Stare miasto\n", encoding="utf-8")
+        md_credits = load_credits(markdown, defaults)
+        self.assertEqual((md_credits.subtitle, md_credits.year), ("Światło i droga", "2027"))
+        self.assertEqual(md_credits.sections[0].lines, ("Stare miasto",))
+
+    def test_timeline_compensates_exactly_for_each_xfade_overlap(self):
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(1, self.ids[0], "Pierwsza scena.", 4.0, self.source / "day 1.jpg", "day 1.jpg", 40, 80),
+            RenderScene(2, self.ids[1], "Druga scena.", 5.0, self.source / "day 2.jpg", "day 2.jpg", 40, 80),
+        ]
+        plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
+        self.assertEqual(plan.transition_frames, 24)
+        self.assertEqual(len(plan.transitions), 4)
+        self.assertEqual([item.offset_frame for item in plan.transitions], [135, 255, 405, 585])
+        self.assertEqual(plan.total_frames, 705)
+        self.assertEqual(
+            sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
+            plan.total_frames,
+        )
+        self.assertEqual(plan.duration_s, 23.5)
+        self.assertEqual(plan.credits_line_count, 7)
+
+    def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
+        image_path = self.source / "day 1.jpg"
+        self.assertEqual(inspect_image(image_path), (40, 80))
+
+        black = prepare_scene_frame(image_path, 160, 90, "black")
+        self.assertEqual(black.size, (160, 90))
+        self.assertEqual(black.getpixel((0, 0)), (0, 0, 0))
+        self.assertNotEqual(black.getpixel((80, 45)), (0, 0, 0))
+        black.close()
+
+        blurred = prepare_scene_frame(image_path, 160, 90, "blur")
+        self.assertEqual(blurred.size, (160, 90))
+        self.assertNotEqual(blurred.getpixel((0, 0)), (0, 0, 0))
+        self.assertNotEqual(blurred.getpixel((0, 0)), blurred.getpixel((80, 45)))
+        blurred.close()
+
+    def test_caption_wraps_polish_and_renders_transparent_png(self):
+        font_file = _font_path()
+        font = ImageFont.truetype(str(font_file), 26)
+        caption = "Zażółć gęślą jaźń — podróż przez piękne, słoneczne uliczki i spokojne plaże."
+        lines = wrap_text(caption, font, max_width=270, max_lines=3)
+        self.assertLessEqual(len(lines), 3)
+        self.assertTrue(any("Zażółć" in line for line in lines))
+        self.assertTrue(all(font.getlength(line) <= 270 for line in lines))
+
+        png = self.root / "caption.png"
+        render_caption_png(caption, png, width=640, height=360, font_path=font_file, style="shadow")
+        with Image.open(png) as rendered:
+            self.assertEqual(rendered.mode, "RGBA")
+            self.assertEqual(rendered.size, (640, 360))
+            self.assertGreater(rendered.getchannel("A").getbbox()[3], 0)
+
+    def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
+        output = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run") as run_process:
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                limit=1,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["scene_count"], 1)
+        self.assertEqual(result["output"], str(self.project / "output_draft.mp4"))
+        self.assertIn("zdjęcia pionowe: 1", output.getvalue())
+        self.assertIn("Sceny: 1", output.getvalue())
+        self.assertIn("xfade INTRO → SCENA 1", output.getvalue())
+        self.assertIn("Całkowity czas:", output.getvalue())
+        self.assertFalse((self.project / "output_draft.mp4").exists())
+        run_process.assert_not_called()
+
+    def test_dry_run_probes_audio_length_and_reports_looping(self):
+        music = self.root / "short.mp3"
+        music.write_bytes(b"synthetic; ffprobe is mocked")
+        output = io.StringIO()
+        probe_output = json.dumps({"streams": [{"duration": "5.0", "sample_rate": "44100"}], "format": {"duration": "5.0"}})
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=probe_output, stderr=""),
+        ) as run_process:
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                music_path=music,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(run_process.call_count, 1)
+        command = run_process.call_args.args[0]
+        self.assertIn("ffprobe", command[0])
+        self.assertIn("5.00 s; zapętlenie", output.getvalue())
+
+    def test_missing_ffmpeg_has_actionable_error(self):
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffmpeg" else "/mock/ffprobe"):
+            with self.assertRaisesRegex(RenderError, "Nie znaleziono `ffmpeg`"):
+                run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True)
+
+    def test_missing_ffprobe_has_actionable_error(self):
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffprobe" else "/mock/ffmpeg"):
+            with self.assertRaisesRegex(RenderError, "Nie znaleziono `ffprobe`"):
+                run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True)
+
+    def test_cli_routes_render_and_force_controls_existing_output(self):
+        output_path = self.project / "custom.mp4"
+        output_path.write_bytes(b"old file")
+        stderr = io.StringIO()
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}"), patch(
+            "photo_inventory.render.subprocess.run"
+        ) as run_process:
+            with patch("sys.stderr", stderr):
+                code = main([
+                    "render", "--project-id", "render-test",
+                    "--project-dir", str(self.project), "--config", str(self.config),
+                    "--output", str(output_path),
+                ])
+        self.assertEqual(code, 2)
+        self.assertIn("Dodaj --force", stderr.getvalue())
+        run_process.assert_not_called()
+
+        captured: dict[str, object] = {}
+
+        def fake_ffmpeg(command, *, check, capture_output, text):
+            captured["command"] = command
+            script = Path(command[command.index("-/filter_complex") + 1])
+            captured["graph"] = script.read_text(encoding="utf-8")
+            Path(command[-1]).write_bytes(b"synthetic MP4 data")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+            code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(self.config),
+                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "1",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
+        command = captured["command"]
+        self.assertIn("libx264", command)
+        self.assertIn("high", command)
+        self.assertIn("+faststart", command)
+        graph = captured["graph"]
+        self.assertIn("1920", graph)
+        self.assertIn("zoompan=", graph)
+        self.assertIn("xfade=transition=fade", graph)
+        self.assertIn("fade=t=in", graph)
+
+    def test_audio_directory_is_sorted_and_track_edges_are_crossfaded(self):
+        music_dir = self.root / "music"
+        music_dir.mkdir()
+        (music_dir / "B.wav").write_bytes(b"b")
+        (music_dir / "a.mp3").write_bytes(b"a")
+        probe_output = json.dumps({"streams": [{"duration": "10", "sample_rate": "48000"}], "format": {"duration": "10"}})
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=probe_output, stderr=""),
+        ) as run_process:
+            output = io.StringIO()
+            run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                music_path=music_dir,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertEqual(run_process.call_count, 2)
+        self.assertIn("a.mp3", run_process.call_args_list[0].args[0][-1])
+        self.assertIn("B.wav", run_process.call_args_list[1].args[0][-1])
+        self.assertIn("19.50 s", output.getvalue())
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")
+class FfmpegIntegrationTests(unittest.TestCase):
+    def test_two_synthetic_images_render_to_mp4_with_expected_duration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            project = root / "project"
+            source.mkdir()
+            project.mkdir()
+            _write_jpeg(source / "first.jpg", size=(64, 36))
+            _write_jpeg(source / "second.jpg", size=(36, 64))
+            ids = ["100000000001", "100000000002"]
+            photos = [
+                {"photo_id": ids[0], "relative_path": "first.jpg"},
+                {"photo_id": ids[1], "relative_path": "second.jpg"},
+            ]
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "smoke",
+                "source_root": str(source),
+                "photos": photos,
+            }), encoding="utf-8")
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA,
+                "title": "Test podróży",
+                "scenes": [
+                    {"scene_order": i + 1, "photo_id": photo_id, "caption": f"Kadr {i + 1}", "duration_s": 0.6, "uncertain": False, "facts_used": []}
+                    for i, photo_id in enumerate(ids)
+                ],
+            }), encoding="utf-8")
+            config = root / "fast.yaml"
+            config.write_text(
+                "render:\n"
+                "  transition_s: 0.1\n"
+                "  intro_duration_s: 0.5\n"
+                "  credits_duration_s: 1.0\n"
+                "  credit_seconds_per_line: 0.1\n"
+                "  outro_duration_s: 0.5\n"
+                "  profiles:\n"
+                "    draft:\n"
+                "      width: 320\n"
+                "      height: 180\n"
+                "      fps: 10\n"
+                "      preset: superfast\n"
+                "      crf: 35\n"
+                "      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "smoke.mp4"
+            result = run_render(
+                "smoke",
+                project_dir=project,
+                config_path=config,
+                output_path=output,
+            )
+            self.assertTrue(output.is_file())
+            probe = subprocess.run(
+                [shutil.which("ffprobe"), "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(output)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            actual_duration = float(probe.stdout.strip())
+            self.assertAlmostEqual(actual_duration, result["duration_s"], delta=0.15)
+
+
+if __name__ == "__main__":
+    unittest.main()

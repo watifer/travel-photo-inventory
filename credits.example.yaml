@@ -1,0 +1,14 @@
+# Skopiuj jako lokalny credits.yaml albo wskaż własny plik przez --credits.
+# credits.yaml i wyrenderowane MP4 są ignorowane przez Git.
+subtitle: "Wspomnienia z podróży"
+year: 2026
+sections:
+  - heading: "WYSTĄPILI"
+    lines:
+      - "[wpisz imiona, jeśli chcesz]"
+  - heading: "MIEJSCA"
+    lines:
+      - "[wpisz miejsca potwierdzone w fakty.md]"
+  - heading: "MUZYKA"
+    lines:
+      - "[wpisz wykonawcę lub tytuł utworu]"

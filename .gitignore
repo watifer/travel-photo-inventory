@@ -33,6 +33,13 @@ outputs/
 *_candidates_thumbnails/
 **/storyboard_preview.html
 
+# Lokalne napisy końcowe i wyrenderowane filmy
+credits.yaml
+credits.yml
+credits.md
+credits.markdown
+*.mp4
+
 # Sekrety i prywatne dane wejściowe/config projektu
 .env
 .env.*
