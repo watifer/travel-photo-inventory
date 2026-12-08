@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
 
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 
 MANIFEST_SCHEMA = "photo-story-manifest-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
@@ -59,19 +59,19 @@ class RenderProfile:
 @dataclass(frozen=True)
 class RenderConfig:
     portrait_background: str = "blur"
-    caption_style: str = "box"
+    caption_style: str = "cinema"
     font_path: str | None = None
     subtitle: str | None = None
     year: str | None = None
     transition_s: float = 1.0
     transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
-    ken_burns_zoom: float = 0.15
-    ken_burns_pan: float = 0.65
-    credits_scroll_px_per_s: float = 160.0
-    intro_duration_s: float = 4.5
+    ken_burns_zoom: float = 0.18
+    ken_burns_pan: float = 0.72
+    credits_scroll_px_per_s: float = 70.0
+    intro_duration_s: float = 3.0
     credits_duration_s: float = 6.0
     credit_seconds_per_line: float = 0.7
-    outro_duration_s: float = 4.0
+    outro_duration_s: float = 3.0
     music_fade_in_s: float = 1.0
     music_fade_out_s: float = 2.8
     music_volume: float = 0.2
@@ -291,21 +291,21 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     portrait_background = _config_text(section, "portrait_background", "blur")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
-    caption_style = _config_text(section, "caption_style", "box")
-    if caption_style not in {"shadow", "box"}:
-        raise RenderError("caption_style musi mieć wartość `shadow` albo `box`.")
+    caption_style = _config_text(section, "caption_style", "cinema")
+    if caption_style not in {"shadow", "box", "cinema", "adaptive"}:
+        raise RenderError("caption_style musi mieć wartość `shadow`, `box`, `cinema` albo `adaptive`.")
     font_path = _config_text(section, "font_path")
     subtitle = _config_text(section, "subtitle")
     year = _config_text(section, "year")
     transition_s = _config_float(section, "transition_s", 1.0, 0.1, 3.0)
     transitions = _config_transitions(section)
-    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.15, 0.0, 0.5)
-    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.65, 0.0, 1.0)
-    credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 160.0, 30.0, 500.0)
-    intro_duration_s = _config_float(section, "intro_duration_s", 4.5, 0.5, 30.0)
+    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.18, 0.0, 0.5)
+    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.72, 0.0, 1.0)
+    credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
+    intro_duration_s = _config_float(section, "intro_duration_s", 3.0, 0.5, 30.0)
     credits_duration_s = _config_float(section, "credits_duration_s", 6.0, 1.0, 120.0)
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
-    outro_duration_s = _config_float(section, "outro_duration_s", 4.0, 0.5, 30.0)
+    outro_duration_s = _config_float(section, "outro_duration_s", 3.0, 0.5, 30.0)
     music_fade_in_s = _config_float(section, "music_fade_in_s", 1.0, 0.0, 30.0)
     music_fade_out_s = _config_float(section, "music_fade_out_s", 2.8, 0.0, 30.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
@@ -618,6 +618,22 @@ def _wrap_for_font(text: str, font: ImageFont.ImageFont, max_width: int, max_lin
     return wrap_text(text, font, max_width, max_lines=max_lines)
 
 
+def _adaptive_caption_is_light(background_image: Image.Image, bounds: tuple[int, int, int, int]) -> bool:
+    """Use dark lettering only on a uniformly bright patch under the caption."""
+    sample = background_image.convert("RGB").crop(bounds).convert("L")
+    if sample.width == 0 or sample.height == 0:
+        sample.close()
+        return False
+    stats = ImageStat.Stat(sample)
+    mean_luminance = stats.mean[0]
+    luminance_variance = stats.stddev[0] ** 2
+    histogram = sample.histogram()
+    total = max(1, sum(histogram))
+    dark_pixel_fraction = sum(histogram[:80]) / total
+    sample.close()
+    return mean_luminance >= 205 and luminance_variance <= 42**2 and dark_pixel_fraction <= 0.06
+
+
 def render_caption_png(
     caption: str,
     path: Path,
@@ -625,12 +641,15 @@ def render_caption_png(
     width: int,
     height: int,
     font_path: Path,
-    style: str = "box",
+    style: str = "cinema",
+    background_image: Image.Image | None = None,
 ) -> None:
-    if style not in {"box", "shadow"}:
-        raise RenderError("caption_style musi mieć wartość `shadow` albo `box`.")
+    if style not in {"box", "shadow", "cinema", "adaptive"}:
+        raise RenderError("caption_style musi mieć wartość `shadow`, `box`, `cinema` albo `adaptive`.")
+    if style == "adaptive" and background_image is None:
+        raise RenderError("caption_style `adaptive` wymaga przygotowanego kadru źródłowego.")
+
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
     font_size = max(20, round(44 * width / 1920))
     font = _font(font_path, font_size)
     lines = _wrap_for_font(caption, font, round(width * 0.84), max_lines=3)
@@ -639,39 +658,95 @@ def render_caption_png(
     line_height = max((bottom - top for _left, top, _right, bottom in line_boxes), default=font_size)
     spacing = max(4, round(font_size * 0.22))
     text_height = line_height * len(lines) + spacing * (len(lines) - 1)
-    padding_x = round(font_size * 0.7)
-    padding_y = round(font_size * 0.48)
+    has_box_padding = style in {"box", "shadow"}
+    padding_x = round(font_size * 0.7) if has_box_padding else 0
+    padding_y = round(font_size * 0.48) if has_box_padding else 0
     block_width = min(width - round(width * 0.06), text_width + padding_x * 2)
     block_height = text_height + padding_y * 2
     left = (width - block_width) // 2
-    bottom_margin = round(height * 0.065)
+    bottom_margin = round(height * 0.045)
     top = height - bottom_margin - block_height
+    stroke_width = max(1, round(2.5 * height / 1080)) if style in {"cinema", "adaptive"} else 0
+
+    bright_background = False
+    if style == "adaptive":
+        assert background_image is not None
+        if background_image.size != (width, height):
+            analysis_image = ImageOps.fit(background_image.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
+            close_analysis_image = True
+        else:
+            analysis_image = background_image
+            close_analysis_image = False
+        inset = max(2, round(font_size * 0.3))
+        text_left = max(0, (width - text_width) // 2 - inset)
+        text_right = min(width, (width + text_width) // 2 + inset)
+        analysis_bounds = (text_left, max(0, top - inset), text_right, min(height, top + text_height + inset))
+        bright_background = _adaptive_caption_is_light(analysis_image, analysis_bounds)
+        if close_analysis_image:
+            analysis_image.close()
+
+    draw = ImageDraw.Draw(image)
     if style == "box":
         draw.rounded_rectangle(
             (left, top, left + block_width, top + block_height),
             radius=max(6, round(font_size * 0.35)),
             fill=(0, 0, 0, 150),
         )
-    else:
+
+    if style in {"shadow", "cinema", "adaptive"}:
         shadow = Image.new("RGBA", image.size, (0, 0, 0, 0))
         shadow_draw = ImageDraw.Draw(shadow)
         shadow_y = top + padding_y
+        scale = height / 1080
+        shadow_offset = max(1, round(2 * scale))
+        if style == "adaptive" and bright_background:
+            shadow_fill = (255, 255, 255, 215)
+            shadow_stroke = (255, 255, 255, 225)
+        else:
+            shadow_fill = (0, 0, 0, 220)
+            shadow_stroke = (0, 0, 0, 235)
         for line, (l, t, r, b) in zip(lines, line_boxes):
             x = (width - (r - l)) // 2 - l
-            shadow_draw.text((x + 2, shadow_y - t + 3), line, font=font, fill=(0, 0, 0, 210))
+            if style == "shadow":
+                shadow_draw.text((x + shadow_offset, shadow_y - t + shadow_offset), line, font=font, fill=shadow_fill)
+            else:
+                shadow_draw.text(
+                    (x, shadow_y - t + shadow_offset),
+                    line,
+                    font=font,
+                    fill=shadow_fill,
+                    stroke_width=stroke_width + 1,
+                    stroke_fill=shadow_stroke,
+                )
             shadow_y += b - t + spacing
-        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=max(2, round(font_size * 0.06))))
+        blur_radius = max(2, round(4 * scale)) if style in {"cinema", "adaptive"} else max(2, round(font_size * 0.06))
+        shadow = shadow.filter(ImageFilter.GaussianBlur(radius=blur_radius))
         image.alpha_composite(shadow)
+        shadow.close()
         draw = ImageDraw.Draw(image)
+
+    if style == "adaptive" and bright_background:
+        fill = (24, 29, 34, 255)
+        stroke_fill = (255, 255, 255, 245)
+    else:
+        fill = (255, 255, 255, 255)
+        stroke_fill = (8, 10, 12, 245)
+
     y = top + padding_y
     for line, (l, t, r, b) in zip(lines, line_boxes):
         x = (width - (r - l)) // 2 - l
-        draw.text((x, y - t), line, font=font, fill=(255, 255, 255, 255))
+        draw.text(
+            (x, y - t),
+            line,
+            font=font,
+            fill=fill,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill if stroke_width else None,
+        )
         y += b - t + spacing
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, format="PNG", optimize=False)
     image.close()
-
 
 def _title_metadata(config: RenderConfig, credits: CreditsData | None) -> tuple[str | None, str | None]:
     subtitle = credits.subtitle if credits and credits.subtitle else config.subtitle
@@ -829,6 +904,12 @@ def _credit_row_gap(kind: str, size: int) -> int:
     return round(size * factor)
 
 
+def _credit_lead_gap(kind: str, previous_kind: str | None, size: int) -> int:
+    if kind == "heading" and previous_kind in {"title", "subtitle", "year"}:
+        return round(size * 0.8)
+    return 0
+
+
 def layout_credits(
     title: str,
     credits: CreditsData,
@@ -840,8 +921,9 @@ def layout_credits(
     max_width = round(width * 0.78)
     wrapped_rows: list[tuple[str, tuple[str, ...]]] = []
     line_count = 0
-    image_height = round(0.75 * (width * 9 / 16))
-    for row in _credits_rows(title, credits):
+    image_height = 0
+    rows = _credits_rows(title, credits)
+    for row_index, row in enumerate(rows):
         size = _credit_font_size(row.kind, scale)
         font = _font(font_path, size, bold=row.kind in {"title", "heading"})
         lines = tuple(wrap_text(row.text, font, max_width, max_lines=4))
@@ -849,9 +931,10 @@ def layout_credits(
         line_count += len(lines)
         line_height = max(1, _measure_text(font, "AgŁę")[3] - _measure_text(font, "AgŁę")[1])
         extra_gap = _credit_row_gap(row.kind, size)
+        if row_index:
+            extra_gap += _credit_lead_gap(row.kind, rows[row_index - 1].kind, size)
         image_height += len(lines) * (line_height + round(size * 0.22)) + extra_gap
-    image_height += round(0.75 * (width * 9 / 16))
-    return CreditsLayout(_credits_rows(title, credits), tuple(wrapped_rows), max(image_height, round(width * 9 / 16)), line_count)
+    return CreditsLayout(rows, tuple(wrapped_rows), max(image_height, 1), line_count)
 
 
 def render_credits_image(layout: CreditsLayout, path: Path, *, width: int, font_path: Path) -> None:
@@ -859,15 +942,18 @@ def render_credits_image(layout: CreditsLayout, path: Path, *, width: int, font_
     image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     scale = width / 1920
-    y = round(0.75 * (width * 9 / 16))
+    y = 0
+    previous_kind: str | None = None
     for kind, lines in layout.wrapped_rows:
         size = _credit_font_size(kind, scale)
         font = _font(font_path, size, bold=kind in {"title", "heading"})
         fill = (255, 255, 255, 255) if kind in {"title", "heading"} else (220, 220, 220, 255)
         if kind == "year":
             fill = (180, 180, 180, 255)
+        y += _credit_lead_gap(kind, previous_kind, size)
         y = _draw_centered_lines(draw, list(lines), font, width // 2, y, fill, round(size * 0.22))
         y += _credit_row_gap(kind, size)
+        previous_kind = kind
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, format="PNG", optimize=False)
     image.close()
@@ -1047,11 +1133,15 @@ def _inspect_scenes(
     return checked
 
 
+def _credit_scroll_speed(config: RenderConfig, height: int) -> float:
+    return config.credits_scroll_px_per_s * height / 1080
+
+
 def _credit_duration(layout: CreditsLayout, config: RenderConfig, *, width: int, height: int) -> float:
-    # The scroll traverses the whole transparent canvas plus the viewport. Scale
-    # speed by output width so 1440p/4K keep approximately the same reading pace.
-    scroll_speed = config.credits_scroll_px_per_s * width / 1920
-    scroll_duration = (layout.image_height + height) / scroll_speed
+    # Start with the first line just above frame and finish shortly after the
+    # last line exits. Output-height scaling keeps perceived speed consistent.
+    scroll_speed = _credit_scroll_speed(config, height)
+    scroll_duration = layout.image_height / scroll_speed + 0.25
     line_duration = layout.line_count * config.credit_seconds_per_line
     return max(config.credits_duration_s, line_duration, scroll_duration)
 
@@ -1117,6 +1207,7 @@ def _build_filter_graph(
     audio_indexes: tuple[int, ...],
     music: MusicPlan | None,
     config: RenderConfig,
+    credits_layout: CreditsLayout,
 ) -> str:
     profile = plan.profile
     width, height, fps = profile.width, profile.height, profile.fps
@@ -1210,7 +1301,11 @@ def _build_filter_graph(
         elif segment.kind == "credits":
             credits_index = indexes[1]
             graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS[creditbg{index}]")
-            y = f"{height}-({height}+overlay_h)*t/{clip_seconds:.9f}"
+            # Fit the path to the scheduled segment duration (excluding its
+            # xfade overlap) so even short credit rolls have no excess black tail.
+            scroll_duration_s = segment.duration_frames / fps
+            scroll_speed = credits_layout.image_height / max(0.25, scroll_duration_s - 0.25)
+            y = f"-{scroll_speed * 0.5:.6f}-{scroll_speed:.6f}*t"
             graph.append(
                 f"[{credits_index}:v]format=rgba[credittext{index}];"
                 f"[creditbg{index}][credittext{index}]overlay=x=(W-w)/2:y='{y}':eval=frame:shortest=1,"
@@ -1297,6 +1392,7 @@ def build_ffmpeg_command(
     *,
     music: MusicPlan | None,
     config: RenderConfig,
+    credits_layout: CreditsLayout,
 ) -> tuple[list[str], str]:
     if len(assets) != len(plan.segments):
         raise RenderError("Liczba zasobów nie pasuje do segmentów osi czasu.")
@@ -1327,6 +1423,7 @@ def build_ffmpeg_command(
         audio_indexes=tuple(audio_indexes),
         music=music,
         config=config,
+        credits_layout=credits_layout,
     )
     filter_script.parent.mkdir(parents=True, exist_ok=True)
     filter_script.write_text(graph, encoding="utf-8", newline="\n")
@@ -1402,7 +1499,6 @@ def _prepare_assets(
             frame = prepare_scene_frame(segment.scene.image_path, width, height, config.portrait_background)
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
-            frame.close()
             caption_path = temporary_dir / f"segment-{index:03d}-caption.png"
             render_caption_png(
                 segment.scene.caption,
@@ -1411,7 +1507,9 @@ def _prepare_assets(
                 height=height,
                 font_path=font_path,
                 style=config.caption_style,
+                background_image=frame,
             )
+            frame.close()
             assets.append(SegmentAsset(frame_path, caption_path))
         elif segment.kind == "credits":
             background_path = temporary_dir / f"segment-{index:03d}-credits-bg.png"
@@ -1543,6 +1641,7 @@ def run_render(
                 assets,
                 music=music,
                 config=config,
+                credits_layout=credits_layout,
             )
             try:
                 result = subprocess.run(command, check=False, capture_output=True, text=True)

@@ -24,19 +24,19 @@ max_scenes: 35
 render:
   # Pionowe kadry: rozmyte tło z tego samego zdjęcia albo klasyczne czarne pasy.
   portrait_background: blur
-  caption_style: box # box albo shadow
+  caption_style: cinema # cinema (domyślnie), adaptive, shadow albo box
   # font_path: "C:/Windows/Fonts/segoeui.ttf" # opcjonalnie; domyślnie auto-wyszukiwanie
   subtitle: ""
   year: ""
   transition_s: 1.0
   transitions: [fade, smoothleft, fade, smoothright] # cyklicznie stosowane przejścia xfade
-  ken_burns_zoom: 0.15 # zakres zoomu: 1.00–1.15; dozwolone 0.0–0.5
-  ken_burns_pan: 0.65 # zakres ujęcia w osi ruchu; dozwolone 0.0–1.0
-  credits_scroll_px_per_s: 160 # tempo przewijania planszy; czas skaluje się z jej wysokością
-  intro_duration_s: 4.5
+  ken_burns_zoom: 0.18 # zakres zoomu: 1.00–1.18; dozwolone 0.0–0.5
+  ken_burns_pan: 0.72 # zakres ujęcia w osi ruchu; dozwolone 0.0–1.0
+  credits_scroll_px_per_s: 70 # tempo przy 1080p; skaluje się proporcjonalnie do wysokości wyjścia
+  intro_duration_s: 3.0
   credits_duration_s: 6.0 # minimum; cała plansza może wydłużyć segment
   credit_seconds_per_line: 0.7 # dodatkowe minimum zależne od liczby wierszy
-  outro_duration_s: 4.0
+  outro_duration_s: 3.0
   music_fade_in_s: 1.0
   music_fade_out_s: 2.8
   music_volume: 0.2

@@ -23,6 +23,7 @@ from photo_inventory.render import (
     RenderScene,
     _credit_duration,
     _credit_font_size,
+    _credit_lead_gap,
     _credit_row_gap,
     build_timeline_plan,
     inspect_image,
@@ -68,10 +69,10 @@ class RendererTests(unittest.TestCase):
         self.config.write_text(
             "render:\n"
             "  transition_s: 1.0\n"
-            "  intro_duration_s: 4.5\n"
+            "  intro_duration_s: 3.0\n"
             "  credits_duration_s: 6.0\n"
             "  credit_seconds_per_line: 0.7\n"
-            "  outro_duration_s: 4.0\n"
+            "  outro_duration_s: 3.0\n"
             "  profiles:\n"
             "    draft:\n"
             "      width: 1920\n"
@@ -138,8 +139,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.threads, 0)
         self.assertEqual(defaults.transition_s, 1.0)
         self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
-        self.assertEqual(defaults.ken_burns_zoom, 0.15)
-        self.assertEqual(defaults.ken_burns_pan, 0.65)
+        self.assertEqual(defaults.caption_style, "cinema")
+        self.assertEqual(defaults.ken_burns_zoom, 0.18)
+        self.assertEqual(defaults.ken_burns_pan, 0.72)
+        self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
+        self.assertEqual(defaults.intro_duration_s, 3.0)
+        self.assertEqual(defaults.outro_duration_s, 3.0)
 
         transition_config = self.root / "transitions.yaml"
         transition_config.write_text(
@@ -185,13 +190,13 @@ class RendererTests(unittest.TestCase):
         plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
         self.assertEqual(plan.transition_frames, 30)
         self.assertEqual(len(plan.transitions), 4)
-        self.assertEqual([item.offset_frame for item in plan.transitions], [135, 255, 405, 585])
-        self.assertEqual(plan.total_frames, 705)
+        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 210, 360, 540])
+        self.assertEqual(plan.total_frames, 630)
         self.assertEqual(
             sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
             plan.total_frames,
         )
-        self.assertEqual(plan.duration_s, 23.5)
+        self.assertEqual(plan.duration_s, 21.0)
         self.assertEqual(plan.credits_line_count, 7)
 
     def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
@@ -226,6 +231,33 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(rendered.size, (640, 360))
             self.assertGreater(rendered.getchannel("A").getbbox()[3], 0)
 
+        bright_source = self.root / "bright-caption-background.jpg"
+        dark_source = self.root / "dark-caption-background.jpg"
+        for source_path, color in ((bright_source, (248, 248, 248)), (dark_source, (22, 22, 22))):
+            source_image = Image.new("RGB", (640, 360), color)
+            source_image.save(source_path, format="JPEG", quality=100)
+            source_image.close()
+        bright = prepare_scene_frame(bright_source, 640, 360, "black")
+        dark = prepare_scene_frame(dark_source, 640, 360, "black")
+        for style in ("cinema", "adaptive"):
+            for label, background in (("bright", bright), ("dark", dark)):
+                styled_path = self.root / f"caption-{style}-{label}.png"
+                render_caption_png(
+                    "Jasne światło nad morzem", styled_path, width=640, height=360,
+                    font_path=font_file, style=style, background_image=background,
+                )
+                with Image.open(styled_path) as rendered:
+                    self.assertEqual(rendered.getpixel((5, 355))[3], 0, f"{style} must not draw a rectangle")
+                    opaque_pixels = [
+                        pixel[:3] for pixel in rendered.get_flattened_data() if pixel[3] > 245
+                    ]
+                    if style == "adaptive" and label == "bright":
+                        self.assertTrue(any(max(color) < 80 for color in opaque_pixels), "bright zone should use dark text")
+                    else:
+                        self.assertTrue(any(min(color) > 220 for color in opaque_pixels), "dark zone/cinema should use white text")
+        bright.close()
+        dark.close()
+
     def test_credits_have_clear_section_hierarchy_and_height_based_scroll_timing(self):
         font_file = _font_path()
         short = CreditsData(None, None, (CreditsSection("MIEJSCA", ("Gdańsk", "Kraków")),))
@@ -243,15 +275,21 @@ class RendererTests(unittest.TestCase):
 
         self.assertGreater(_credit_font_size("heading", 1.0), _credit_font_size("body", 1.0))
         self.assertGreater(_credit_row_gap("heading", 44), _credit_row_gap("body", 30))
+        self.assertGreater(_credit_lead_gap("heading", "year", 44), _credit_row_gap("year", 27))
+        self.assertEqual(_credit_lead_gap("heading", "body", 44), 0)
         short_time = _credit_duration(short_layout, config, width=1920, height=1080)
         long_time = _credit_duration(long_layout, config, width=1920, height=1080)
-        self.assertAlmostEqual(short_time, (short_layout.image_height + 1080) / 160)
+        speed_1080 = config.credits_scroll_px_per_s
+        expected_scroll = short_layout.image_height / speed_1080 + 0.25
+        self.assertAlmostEqual(short_time, max(config.credits_duration_s, short_layout.line_count * config.credit_seconds_per_line, expected_scroll))
         self.assertGreater(long_layout.image_height, short_layout.image_height)
         self.assertGreater(long_time, short_time)
 
         final_layout = layout_credits("Podróż", short, width=2560, font_path=font_file)
         final_time = _credit_duration(final_layout, config, width=2560, height=1440)
-        self.assertAlmostEqual(final_time, (final_layout.image_height + 1440) / (160 * 2560 / 1920))
+        expected_1440 = final_layout.image_height / (speed_1080 * 1440 / 1080) + 0.25
+        self.assertAlmostEqual(final_time, max(config.credits_duration_s, final_layout.line_count * config.credit_seconds_per_line, expected_1440))
+        self.assertAlmostEqual(_credit_font_size("body", 2560 / 1920) / _credit_font_size("body", 1.0), 4 / 3, delta=0.02)
 
     def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
         output = io.StringIO()
@@ -373,7 +411,7 @@ class RendererTests(unittest.TestCase):
         graph = captured["graph"]
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
-        self.assertIn("zoompan=z='1+0.150000*on/", graph)
+        self.assertIn("zoompan=z='1+0.180000*on/", graph)
         self.assertIn("s=7680x4320:fps=30", graph)
         self.assertIn("scale=1920:1080:flags=lanczos", graph)
         transitions = [
