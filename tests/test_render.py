@@ -15,12 +15,18 @@ from photo_inventory.cli import main
 from photo_inventory.render import (
     MANIFEST_SCHEMA,
     STORYBOARD_SCHEMA,
+    CreditsData,
+    CreditsSection,
     RenderConfig,
     RenderError,
     RenderProfile,
     RenderScene,
+    _credit_duration,
+    _credit_font_size,
+    _credit_row_gap,
     build_timeline_plan,
     inspect_image,
+    layout_credits,
     load_credits,
     load_render_config,
     prepare_scene_frame,
@@ -61,7 +67,7 @@ class RendererTests(unittest.TestCase):
         self.config = self.root / "config.yaml"
         self.config.write_text(
             "render:\n"
-            "  transition_s: 0.8\n"
+            "  transition_s: 1.0\n"
             "  intro_duration_s: 4.5\n"
             "  credits_duration_s: 6.0\n"
             "  credit_seconds_per_line: 0.7\n"
@@ -130,6 +136,19 @@ class RendererTests(unittest.TestCase):
         self.assertEqual((profiles["final"].width, profiles["final"].height, profiles["final"].audio_bitrate), (2560, 1440, "384k"))
         self.assertEqual(defaults.portrait_background, "blur")
         self.assertEqual(defaults.threads, 0)
+        self.assertEqual(defaults.transition_s, 1.0)
+        self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
+        self.assertEqual(defaults.ken_burns_zoom, 0.15)
+        self.assertEqual(defaults.ken_burns_pan, 0.65)
+
+        transition_config = self.root / "transitions.yaml"
+        transition_config.write_text(
+            "render:\n  transition_s: 1.2\n  transitions: [fade, smoothleft]\n",
+            encoding="utf-8",
+        )
+        transition_settings, _profiles, _config_dir = load_render_config(transition_config)
+        self.assertEqual(transition_settings.transition_s, 1.2)
+        self.assertEqual(transition_settings.transitions, ("fade", "smoothleft"))
 
         threaded = self.root / "threaded.yaml"
         threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
@@ -164,7 +183,7 @@ class RendererTests(unittest.TestCase):
             RenderScene(2, self.ids[1], "Druga scena.", 5.0, self.source / "day 2.jpg", "day 2.jpg", 40, 80),
         ]
         plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
-        self.assertEqual(plan.transition_frames, 24)
+        self.assertEqual(plan.transition_frames, 30)
         self.assertEqual(len(plan.transitions), 4)
         self.assertEqual([item.offset_frame for item in plan.transitions], [135, 255, 405, 585])
         self.assertEqual(plan.total_frames, 705)
@@ -206,6 +225,33 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(rendered.mode, "RGBA")
             self.assertEqual(rendered.size, (640, 360))
             self.assertGreater(rendered.getchannel("A").getbbox()[3], 0)
+
+    def test_credits_have_clear_section_hierarchy_and_height_based_scroll_timing(self):
+        font_file = _font_path()
+        short = CreditsData(None, None, (CreditsSection("MIEJSCA", ("Gdańsk", "Kraków")),))
+        long = CreditsData(
+            None,
+            None,
+            (
+                CreditsSection("MIEJSCA", ("Gdańsk", "Kraków")),
+                CreditsSection("WSPOMNIENIA", ("Poranny spacer", "Wieczorny widok")),
+            ),
+        )
+        short_layout = layout_credits("Podróż", short, width=1920, font_path=font_file)
+        long_layout = layout_credits("Podróż", long, width=1920, font_path=font_file)
+        config, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+
+        self.assertGreater(_credit_font_size("heading", 1.0), _credit_font_size("body", 1.0))
+        self.assertGreater(_credit_row_gap("heading", 44), _credit_row_gap("body", 30))
+        short_time = _credit_duration(short_layout, config, width=1920, height=1080)
+        long_time = _credit_duration(long_layout, config, width=1920, height=1080)
+        self.assertAlmostEqual(short_time, (short_layout.image_height + 1080) / 160)
+        self.assertGreater(long_layout.image_height, short_layout.image_height)
+        self.assertGreater(long_time, short_time)
+
+        final_layout = layout_credits("Podróż", short, width=2560, font_path=font_file)
+        final_time = _credit_duration(final_layout, config, width=2560, height=1440)
+        self.assertAlmostEqual(final_time, (final_layout.image_height + 1440) / (160 * 2560 / 1920))
 
     def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
         output = io.StringIO()
@@ -313,7 +359,7 @@ class RendererTests(unittest.TestCase):
             code = main([
                 "render", "--project-id", "render-test",
                 "--project-dir", str(self.project), "--config", str(self.config),
-                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "1",
+                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "2",
             ])
         self.assertEqual(code, 0)
         self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
@@ -327,10 +373,18 @@ class RendererTests(unittest.TestCase):
         graph = captured["graph"]
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
-        self.assertIn("xfade=transition=fade", graph)
+        self.assertIn("zoompan=z='1+0.150000*on/", graph)
+        self.assertIn("s=7680x4320:fps=30", graph)
+        self.assertIn("scale=1920:1080:flags=lanczos", graph)
+        transitions = [
+            line.split("xfade=transition=", 1)[1].split(":", 1)[0]
+            for line in graph.splitlines()
+            if "xfade=transition=" in line
+        ]
+        self.assertEqual(transitions, ["fade", "smoothleft", "fade", "smoothright"])
         self.assertIn("fade=t=in", graph)
-        self.assertEqual(graph.count("fps=fps=30"), 10)
-        self.assertEqual(graph.count("settb=1/30"), 10)
+        self.assertEqual(graph.count("fps=fps=30"), 13)
+        self.assertEqual(graph.count("settb=1/30"), 13)
 
         threaded_config = self.root / "threaded.yaml"
         threaded_config.write_text(

@@ -28,6 +28,17 @@ PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$", flags=re.ASCII)
 AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a"})
 VIDEO_PRESETS = frozenset({"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"})
+XFADE_TRANSITIONS = frozenset({
+    "fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright",
+    "slideup", "slidedown", "smoothleft", "smoothright", "smoothup", "smoothdown",
+    "circlecrop", "circleopen", "circleclose", "vertopen", "vertclose", "horzopen", "horzclose",
+    "dissolve", "pixelize", "diagtl", "diagtr", "diagbl", "diagbr", "hlslice",
+    "hrslice", "vuslice", "vdslice", "hblur", "fadeblack", "fadewhite", "fadegrays",
+    "rectcrop", "distance", "radial", "wipetl", "wipetr", "wipebl", "wipebr",
+    "squeezeh", "squeezev", "zoomin", "fadefast",
+    "fadeslow", "hlwind", "hrwind", "vuwind", "vdwind", "coverleft", "coverright",
+    "coverup", "coverdown", "revealleft", "revealright", "revealup", "revealdown",
+})
 
 
 class RenderError(RuntimeError):
@@ -52,7 +63,11 @@ class RenderConfig:
     font_path: str | None = None
     subtitle: str | None = None
     year: str | None = None
-    transition_s: float = 0.8
+    transition_s: float = 1.0
+    transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
+    ken_burns_zoom: float = 0.15
+    ken_burns_pan: float = 0.65
+    credits_scroll_px_per_s: float = 160.0
     intro_duration_s: float = 4.5
     credits_duration_s: float = 6.0
     credit_seconds_per_line: float = 0.7
@@ -225,6 +240,18 @@ def _config_text(section: dict[str, Any], key: str, default: str | None = None) 
     return text or None
 
 
+def _config_transitions(section: dict[str, Any]) -> tuple[str, ...]:
+    value = section.get("transitions", ("fade", "smoothleft", "fade", "smoothright"))
+    if not isinstance(value, (list, tuple)) or not value:
+        raise RenderError("Pole `transitions` musi być niepustą listą nazw przejść xfade.")
+    transitions: list[str] = []
+    for transition in value:
+        if not isinstance(transition, str) or transition not in XFADE_TRANSITIONS:
+            raise RenderError(f"Nieobsługiwane przejście xfade: {transition!r}.")
+        transitions.append(transition)
+    return tuple(transitions)
+
+
 def _load_profile(name: str, values: Any, defaults: tuple[int, int, int, str, int, str]) -> RenderProfile:
     width_default, height_default, fps_default, preset_default, crf_default, audio_default = defaults
     section = _mapping(values, f"render.profiles.{name}")
@@ -270,7 +297,11 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     font_path = _config_text(section, "font_path")
     subtitle = _config_text(section, "subtitle")
     year = _config_text(section, "year")
-    transition_s = _config_float(section, "transition_s", 0.8, 0.1, 3.0)
+    transition_s = _config_float(section, "transition_s", 1.0, 0.1, 3.0)
+    transitions = _config_transitions(section)
+    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.15, 0.0, 0.5)
+    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.65, 0.0, 1.0)
+    credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 160.0, 30.0, 500.0)
     intro_duration_s = _config_float(section, "intro_duration_s", 4.5, 0.5, 30.0)
     credits_duration_s = _config_float(section, "credits_duration_s", 6.0, 1.0, 120.0)
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
@@ -287,6 +318,10 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         subtitle=subtitle,
         year=year,
         transition_s=transition_s,
+        transitions=transitions,
+        ken_burns_zoom=ken_burns_zoom,
+        ken_burns_pan=ken_burns_pan,
+        credits_scroll_px_per_s=credits_scroll_px_per_s,
         intro_duration_s=intro_duration_s,
         credits_duration_s=credits_duration_s,
         credit_seconds_per_line=credit_seconds_per_line,
@@ -781,6 +816,19 @@ def _credits_rows(title: str, credits: CreditsData) -> tuple[CreditRow, ...]:
     return tuple(rows)
 
 
+_CREDIT_FONT_SIZES = {"title": 48, "subtitle": 30, "year": 27, "heading": 44, "body": 30}
+
+
+def _credit_font_size(kind: str, scale: float) -> int:
+    return max(18, round(_CREDIT_FONT_SIZES[kind] * scale))
+
+
+def _credit_row_gap(kind: str, size: int) -> int:
+    # More air after headings separates each credit section at a glance.
+    factor = {"title": 0.9, "heading": 1.0, "body": 0.65}.get(kind, 0.45)
+    return round(size * factor)
+
+
 def layout_credits(
     title: str,
     credits: CreditsData,
@@ -794,13 +842,13 @@ def layout_credits(
     line_count = 0
     image_height = round(0.75 * (width * 9 / 16))
     for row in _credits_rows(title, credits):
-        size = max(18, round(({"title": 48, "subtitle": 30, "year": 27, "heading": 36, "body": 30}[row.kind]) * scale))
+        size = _credit_font_size(row.kind, scale)
         font = _font(font_path, size, bold=row.kind in {"title", "heading"})
         lines = tuple(wrap_text(row.text, font, max_width, max_lines=4))
         wrapped_rows.append((row.kind, lines))
         line_count += len(lines)
         line_height = max(1, _measure_text(font, "AgŁę")[3] - _measure_text(font, "AgŁę")[1])
-        extra_gap = round(size * (0.9 if row.kind in {"title", "heading"} else 0.35))
+        extra_gap = _credit_row_gap(row.kind, size)
         image_height += len(lines) * (line_height + round(size * 0.22)) + extra_gap
     image_height += round(0.75 * (width * 9 / 16))
     return CreditsLayout(_credits_rows(title, credits), tuple(wrapped_rows), max(image_height, round(width * 9 / 16)), line_count)
@@ -813,13 +861,13 @@ def render_credits_image(layout: CreditsLayout, path: Path, *, width: int, font_
     scale = width / 1920
     y = round(0.75 * (width * 9 / 16))
     for kind, lines in layout.wrapped_rows:
-        size = max(18, round(({"title": 48, "subtitle": 30, "year": 27, "heading": 36, "body": 30}[kind]) * scale))
+        size = _credit_font_size(kind, scale)
         font = _font(font_path, size, bold=kind in {"title", "heading"})
         fill = (255, 255, 255, 255) if kind in {"title", "heading"} else (220, 220, 220, 255)
         if kind == "year":
             fill = (180, 180, 180, 255)
         y = _draw_centered_lines(draw, list(lines), font, width // 2, y, fill, round(size * 0.22))
-        y += round(size * (0.9 if kind in {"title", "heading"} else 0.35))
+        y += _credit_row_gap(kind, size)
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path, format="PNG", optimize=False)
     image.close()
@@ -999,8 +1047,13 @@ def _inspect_scenes(
     return checked
 
 
-def _credit_duration(layout: CreditsLayout, config: RenderConfig) -> float:
-    return max(config.credits_duration_s, layout.line_count * config.credit_seconds_per_line)
+def _credit_duration(layout: CreditsLayout, config: RenderConfig, *, width: int, height: int) -> float:
+    # The scroll traverses the whole transparent canvas plus the viewport. Scale
+    # speed by output width so 1440p/4K keep approximately the same reading pace.
+    scroll_speed = config.credits_scroll_px_per_s * width / 1920
+    scroll_duration = (layout.image_height + height) / scroll_speed
+    line_duration = layout.line_count * config.credit_seconds_per_line
+    return max(config.credits_duration_s, line_duration, scroll_duration)
 
 
 def _format_time(seconds: float) -> str:
@@ -1102,19 +1155,40 @@ def _build_filter_graph(
         elif segment.kind == "scene":
             scene = segment.scene
             assert scene is not None
-            motion = index  # Intro occupies index 0; this still alternates motion deterministically.
+            motion = index - 1  # Intro is not part of the scene motion sequence.
             frames = max(1, frame_count - 1)
+            zoom = config.ken_burns_zoom
             if motion % 2 == 0:
-                zoom = f"1+0.08*on/{frames}"
+                zoom_expr = f"1+{zoom:.6f}*on/{frames}"
             else:
-                zoom = f"1.08-0.08*on/{frames}"
-            pan = f"(iw-iw/zoom)*0.30*on/{frames}"
-            if motion % 2:
-                pan = f"(iw-iw/zoom)*0.30*(1-on/{frames})"
+                zoom_expr = f"1+{zoom:.6f}*({frames}-on)/{frames}"
+
+            # Render the moving crop at up to 4x output resolution and then
+            # downsample with Lanczos. The cap avoids excessive working sets
+            # for 4K projects while retaining subpixel movement at every profile.
+            supersample = max(1, min(4, 7680 // width))
+            output_width = width * supersample
+            output_height = height * supersample
+            source_width = output_width
+            source_height = output_height
+            progress = f"on/{frames}"
+            pan = config.ken_burns_pan
+            direction = motion % 4
+            if direction in {0, 1}:
+                start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
+                delta = pan if direction == 0 else -pan
+                x_expr = f"(iw-ow/zoom)*({start:.6f}+{delta:.6f}*{progress})"
+                y_expr = "(ih-oh/zoom)*0.5"
+            else:
+                start = 0.5 - pan / 2 if direction == 2 else 0.5 + pan / 2
+                delta = pan if direction == 2 else -pan
+                x_expr = "(iw-ow/zoom)*0.5"
+                y_expr = f"(ih-oh/zoom)*({start:.6f}+{delta:.6f}*{progress})"
             zoompan = (
-                f"scale={width * 2}:{height * 2}:flags=lanczos:in_range=full:out_range=tv,"
-                f"zoompan=z='{zoom}':x='iw/2-(iw/zoom/2)+{pan}':"
-                f"y='ih/2-(ih/zoom/2)':d=1:s={width}x{height}:fps={fps}"
+                f"scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+                f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+                f"d=1:s={output_width}x{output_height}:fps={fps},"
+                f"scale={width}:{height}:flags=lanczos"
             )
             graph.append(
                 f"[{primary}:v]{zoompan},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
@@ -1152,8 +1226,9 @@ def _build_filter_graph(
         output_label = f"xf{transition_index}"
         offset_s = transition.offset_frame / fps
         duration_s = transition.duration_frames / fps
+        transition_name = config.transitions[(transition_index - 1) % len(config.transitions)]
         graph.append(
-            f"[{current}][{next_clip}]xfade=transition=fade:duration={duration_s:.9f}:offset={offset_s:.9f},"
+            f"[{current}][{next_clip}]xfade=transition={transition_name}:duration={duration_s:.9f}:offset={offset_s:.9f},"
             f"setsar=1,format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[{output_label}]"
         )
         current = output_label
@@ -1391,7 +1466,9 @@ def run_render(
     subtitle, year = _title_metadata(config, credits)
     font_path = _resolve_font_path(config.font_path, config_dir)
     credits_layout = layout_credits(title, credits, width=render_profile.width, font_path=font_path)
-    credits_duration = _credit_duration(credits_layout, config)
+    credits_duration = _credit_duration(
+        credits_layout, config, width=render_profile.width, height=render_profile.height
+    )
     plan = build_timeline_plan(
         scenes,
         render_profile,
