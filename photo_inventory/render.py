@@ -61,6 +61,7 @@ class RenderConfig:
     music_fade_out_s: float = 2.8
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
+    threads: int = 0
     profiles: dict[str, RenderProfile] | None = None
 
 
@@ -278,6 +279,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     music_fade_out_s = _config_float(section, "music_fade_out_s", 2.8, 0.0, 30.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
+    threads = _config_int(section, "threads", 0, 0, 256)
     config = RenderConfig(
         portrait_background=portrait_background,
         caption_style=caption_style,
@@ -293,6 +295,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         music_fade_out_s=music_fade_out_s,
         music_volume=music_volume,
         music_crossfade_s=music_crossfade_s,
+        threads=threads,
         profiles=profiles,
     )
     return config, profiles, config_path.resolve(strict=False).parent
@@ -1084,7 +1087,17 @@ def _build_filter_graph(
                 if index == len(plan.segments) - 1:
                     fade_duration = min(0.8, segment.duration_frames / fps / 4)
                     filters.append(f"fade=t=out:st={max(0.0, segment.duration_frames / fps - fade_duration):.6f}:d={fade_duration:.6f}")
-            filters.extend(["setsar=1", "format=yuv420p", color_metadata, "settb=AVTB"])
+            filters.extend([
+                "setpts=PTS-STARTPTS",
+                "setsar=1",
+                "format=yuv420p",
+                color_metadata,
+                # Keep the exact planned duration when FPS conversion rounds the terminal frame.
+                f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f}",
+                f"fps=fps={fps}",
+                f"trim=end_frame={frame_count}",
+                f"settb=1/{fps}",
+            ])
             graph.append(",".join(filters) + f"[{clip}]")
         elif segment.kind == "scene":
             scene = segment.scene
@@ -1116,7 +1129,9 @@ def _build_filter_graph(
             )
             graph.append(
                 f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
-                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},settb=AVTB[{clip}]"
+                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
+                f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
         elif segment.kind == "credits":
             credits_index = indexes[1]
@@ -1125,7 +1140,9 @@ def _build_filter_graph(
             graph.append(
                 f"[{credits_index}:v]format=rgba[credittext{index}];"
                 f"[creditbg{index}][credittext{index}]overlay=x=(W-w)/2:y='{y}':eval=frame:shortest=1,"
-                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},settb=AVTB[{clip}]"
+                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
+                f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
         else:
             raise RenderError(f"Nieznany typ segmentu renderowania: {segment.kind}.")
@@ -1136,10 +1153,14 @@ def _build_filter_graph(
         offset_s = transition.offset_frame / fps
         duration_s = transition.duration_frames / fps
         graph.append(
-            f"[{current}][{next_clip}]xfade=transition=fade:duration={duration_s:.9f}:offset={offset_s:.9f}[{output_label}]"
+            f"[{current}][{next_clip}]xfade=transition=fade:duration={duration_s:.9f}:offset={offset_s:.9f},"
+            f"setsar=1,format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[{output_label}]"
         )
         current = output_label
-    graph.append(f"[{current}]trim=end_frame={plan.total_frames},setpts=PTS-STARTPTS,format=yuv420p,{color_metadata}[vout]")
+    graph.append(
+        f"[{current}]trim=end_frame={plan.total_frames},setpts=PTS-STARTPTS,setsar=1,"
+        f"format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[vout]"
+    )
 
     if music is not None:
         if not audio_indexes:
@@ -1259,13 +1280,14 @@ def build_ffmpeg_command(
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
             "-colorspace", "bt709",
-            "-threads", "1",
             "-fflags", "+bitexact",
             "-map_metadata", "-1",
             "-metadata", "creation_time=1970-01-01T00:00:00Z",
             "-movflags", "+faststart",
         ]
     )
+    if config.threads:
+        command.extend(["-threads:v", str(config.threads)])
     if music is not None:
         command.extend(
             [
@@ -1274,7 +1296,6 @@ def build_ffmpeg_command(
                 "-b:a", profile.audio_bitrate,
                 "-ac", "2",
                 "-ar", "48000",
-                "-threads:a", "1",
             ]
         )
     command.extend(["-t", f"{plan.duration_s:.9f}", "-y", str(output_path)])
@@ -1462,9 +1483,9 @@ def run_render(
             except OSError as exc:
                 raise RenderError("Nie udało się uruchomić ffmpeg.") from exc
             if result.returncode != 0:
-                detail = (result.stderr or "").strip().splitlines()
-                message = detail[-1][:400] if detail else "brak szczegółów"
-                raise RenderError(f"ffmpeg zakończył pracę błędem: {message}")
+                detail = [line.rstrip() for line in (result.stderr or "").splitlines() if line.strip()]
+                message = "\n".join(detail[-20:]) if detail else "brak szczegółów"
+                raise RenderError(f"ffmpeg zakończył pracę błędem:\n{message}")
             if not temp_output.is_file() or temp_output.stat().st_size == 0:
                 raise RenderError("ffmpeg nie utworzył prawidłowego pliku tymczasowego MP4.")
             if output_file.exists() and not force:

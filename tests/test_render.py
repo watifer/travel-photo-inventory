@@ -129,6 +129,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual((profiles["draft"].width, profiles["draft"].height, profiles["draft"].fps), (1920, 1080, 30))
         self.assertEqual((profiles["final"].width, profiles["final"].height, profiles["final"].audio_bitrate), (2560, 1440, "384k"))
         self.assertEqual(defaults.portrait_background, "blur")
+        self.assertEqual(defaults.threads, 0)
+
+        threaded = self.root / "threaded.yaml"
+        threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
+        configured, _profiles, _config_dir = load_render_config(threaded)
+        self.assertEqual(configured.threads, 4)
 
         four_k = self.root / "4k.yaml"
         four_k.write_text("render:\n  profiles:\n    final:\n      width: 3840\n      height: 2160\n", encoding="utf-8")
@@ -245,6 +251,28 @@ class RendererTests(unittest.TestCase):
         self.assertIn("ffprobe", command[0])
         self.assertIn("5.00 s; zapętlenie", output.getvalue())
 
+    def test_ffmpeg_error_includes_last_twenty_nonempty_stderr_lines(self):
+        diagnostics = [f"old diagnostic {index}" for index in range(8)]
+        diagnostics += ["[Parsed_xfade_66] The inputs needs to be a constant frame rate"]
+        diagnostics += [f"tail diagnostic {index}" for index in range(14)]
+        stderr = "\n\n".join(diagnostics)
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr=stderr),
+        ):
+            with self.assertRaises(RenderError) as raised:
+                run_render(
+                    "render-test",
+                    project_dir=self.project,
+                    config_path=self.config,
+                    output_path=self.project / "failed.mp4",
+                )
+        message = str(raised.exception)
+        self.assertNotIn("old diagnostic 0", message)
+        self.assertIn("old diagnostic 4", message)
+        self.assertIn("[Parsed_xfade_66] The inputs needs to be a constant frame rate", message)
+        self.assertIn("tail diagnostic 13", message)
+
     def test_missing_ffmpeg_has_actionable_error(self):
         with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffmpeg" else "/mock/ffprobe"):
             with self.assertRaisesRegex(RenderError, "Nie znaleziono `ffmpeg`"):
@@ -293,11 +321,32 @@ class RendererTests(unittest.TestCase):
         self.assertIn("libx264", command)
         self.assertIn("high", command)
         self.assertIn("+faststart", command)
+        self.assertNotIn("-threads", command)
+        self.assertNotIn("-threads:v", command)
+        self.assertNotIn("-threads:a", command)
         graph = captured["graph"]
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
         self.assertIn("xfade=transition=fade", graph)
         self.assertIn("fade=t=in", graph)
+        self.assertEqual(graph.count("fps=fps=30"), 10)
+        self.assertEqual(graph.count("settb=1/30"), 10)
+
+        threaded_config = self.root / "threaded.yaml"
+        threaded_config.write_text(
+            self.config.read_text(encoding="utf-8").replace("render:\n", "render:\n  threads: 4\n", 1),
+            encoding="utf-8",
+        )
+        threaded_output = self.project / "threaded.mp4"
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+            code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(threaded_config),
+                "--output", str(threaded_output), "--limit", "1",
+            ])
+        self.assertEqual(code, 0)
+        threaded_command = captured["command"]
+        self.assertEqual(threaded_command[threaded_command.index("-threads:v") + 1], "4")
 
     def test_audio_directory_is_sorted_and_track_edges_are_crossfaded(self):
         music_dir = self.root / "music"
