@@ -1,0 +1,168 @@
+"""Private Gemini configuration and facts-file helpers."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from .client import AiError
+from ..project_scan import _contains_private_location_data
+
+
+DEFAULT_BATCH_SIZE = 12
+DEFAULT_MAX_RETRIES = 5
+DEFAULT_RETRY_INITIAL_DELAY_S = 1.0
+DEFAULT_RETRY_MAX_DELAY_S = 16.0
+DEFAULT_VISION_MAX_OUTPUT_TOKENS = 8192
+DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS = 16384
+MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
+MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+
+
+@dataclass(frozen=True)
+class AiConfig:
+    model: str
+    batch_size: int = DEFAULT_BATCH_SIZE
+    max_retries: int = DEFAULT_MAX_RETRIES
+    retry_initial_delay_s: float = DEFAULT_RETRY_INITIAL_DELAY_S
+    retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S
+    vision_max_output_tokens: int = DEFAULT_VISION_MAX_OUTPUT_TOKENS
+    storyboard_max_output_tokens: int = DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS
+
+
+def repository_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
+    config_path = Path(path).expanduser() if path is not None else repository_root() / "config.yaml"
+    if not config_path.is_file():
+        raise AiError(
+            f"Nie znaleziono {config_path.name}. Skopiuj config.example.yaml do config.yaml "
+            "i ustaw model wybrany przez `python -m photo_inventory ai --list-models`."
+        )
+    try:
+        import yaml
+    except ImportError as exc:
+        raise AiError('Brakuje PyYAML. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+    try:
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        raise AiError(f"Nie można odczytać konfiguracji {config_path.name}: {type(exc).__name__}.") from exc
+    if not isinstance(raw, dict):
+        raise AiError(f"{config_path.name} musi zawierać obiekt YAML z polem `model`.")
+
+    model = raw.get("model")
+    if (
+        not isinstance(model, str)
+        or not model.strip()
+        or model.strip() == MODEL_PLACEHOLDER
+        or not MODEL_NAME_RE.fullmatch(model.strip())
+    ):
+        raise AiError(
+            f"Ustaw prawidłową nazwę modelu (np. `models/gemini-...`) w {config_path.name}; "
+            "sprawdź dostępne modele poleceniem `python -m photo_inventory ai --list-models`."
+        )
+
+    def integer(name: str, default: int, low: int, high: int) -> int:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą całkowitą z zakresu {low}–{high}.")
+        return value
+
+    def number(name: str, default: float, low: float, high: float) -> float:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= float(value) <= high:
+            raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą z zakresu {low}–{high}.")
+        return float(value)
+
+    return AiConfig(
+        model=model.strip(),
+        batch_size=integer("batch_size", DEFAULT_BATCH_SIZE, 10, 15),
+        max_retries=integer("max_retries", DEFAULT_MAX_RETRIES, 0, 10),
+        retry_initial_delay_s=number("retry_initial_delay_s", DEFAULT_RETRY_INITIAL_DELAY_S, 0.1, 60.0),
+        retry_max_delay_s=number("retry_max_delay_s", DEFAULT_RETRY_MAX_DELAY_S, 0.1, 300.0),
+        vision_max_output_tokens=integer("vision_max_output_tokens", DEFAULT_VISION_MAX_OUTPUT_TOKENS, 512, 32768),
+        storyboard_max_output_tokens=integer("storyboard_max_output_tokens", DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS, 1024, 32768),
+    )
+
+
+def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:
+    from_environment = os.environ.get("GEMINI_API_KEY", "").strip()
+    if from_environment:
+        return from_environment
+    dotenv_path = Path(env_path).expanduser() if env_path is not None else repository_root() / ".env"
+    if dotenv_path.is_file():
+        try:
+            from dotenv import dotenv_values
+        except ImportError as exc:
+            raise AiError('Brakuje python-dotenv. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+        try:
+            from_file = dotenv_values(dotenv_path).get("GEMINI_API_KEY")
+        except (OSError, UnicodeError) as exc:
+            raise AiError(f"Nie można odczytać klucza z .env ({type(exc).__name__}).") from exc
+        if isinstance(from_file, str) and from_file.strip():
+            return from_file.strip()
+    raise AiError(
+        "Brak klucza Gemini. Dodaj GEMINI_API_KEY=... do lokalnego .env "
+        "(plik jest ignorowany przez Git) albo ustaw zmienną środowiskową GEMINI_API_KEY."
+    )
+
+
+_FACT_ID_RE = re.compile(r"(?im)^\s*[-*]\s*\[(F\d+)\]\s+")
+
+
+@dataclass(frozen=True)
+class FilmFacts:
+    text: str
+    ids: frozenset[str]
+    topic: str | None
+    tone: str | None
+
+
+def load_film_facts(path: str | os.PathLike[str] | None = None) -> FilmFacts:
+    facts_path = Path(path).expanduser() if path is not None else repository_root() / "fakty.md"
+    if not facts_path.is_file():
+        example = repository_root() / "fakty.example.md"
+        raise AiError(
+            f"Nie znaleziono {facts_path.name}. Uzupełnij prywatny fakty.md; przykładowy szablon: {example.name}."
+        )
+    try:
+        text = facts_path.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeError) as exc:
+        raise AiError(f"Nie można odczytać {facts_path.name}: {type(exc).__name__}.") from exc
+    if not text:
+        raise AiError(f"Plik {facts_path.name} jest pusty.")
+    if _contains_private_location_data(text):
+        raise AiError(
+            f"Plik {facts_path.name} zawiera surowe współrzędne GPS lub ścieżkę dyskową. "
+            "Usuń je, aby nie trafiły do Gemini API."
+        )
+
+    topic = _context_value(text, "Temat")
+    tone = _context_value(text, "Ton")
+    fact_section = re.search(
+        r"(?ims)^\s*##\s*Potwierdzone fakty\s*$\n(.*?)(?=^\s*##\s|\Z)",
+        text,
+    )
+    fact_ids = _FACT_ID_RE.findall(fact_section.group(1)) if fact_section else []
+    if len(fact_ids) != len(set(fact_ids)):
+        raise AiError("Plik fakty.md zawiera powtórzone identyfikatory faktów [F#]. Każdy fakt musi mieć własne ID.")
+    return FilmFacts(text=text, ids=frozenset(fact_ids), topic=topic, tone=tone)
+
+
+def _context_value(text: str, label: str) -> str | None:
+    match = re.search(rf"(?im)^\s*[-*]\s*{re.escape(label)}\s*:\s*(.+?)\s*$", text)
+    return match.group(1).strip() if match else None
+
+
+def resolve_topic_tone(facts: FilmFacts, topic: str | None, tone: str | None) -> tuple[str, str]:
+    resolved_topic = (topic or facts.topic or "").strip()
+    resolved_tone = (tone or facts.tone or "").strip()
+    if not resolved_topic:
+        raise AiError("Brakuje tematu. Dodaj `- Temat: ...` w sekcji Kontekst filmu w fakty.md albo podaj --topic.")
+    if not resolved_tone:
+        raise AiError("Brakuje tonu. Dodaj `- Ton: ...` w sekcji Kontekst filmu w fakty.md albo podaj --tone.")
+    if _contains_private_location_data(resolved_topic) or _contains_private_location_data(resolved_tone):
+        raise AiError("Temat lub ton zawiera współrzędne GPS albo ścieżkę dyskową; usuń je, aby nie trafiły do Gemini API.")
+    return resolved_topic, resolved_tone

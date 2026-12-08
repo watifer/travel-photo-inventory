@@ -1,6 +1,6 @@
 # Inwentaryzacja zdjęć podróżnych — etap 1
 
-Minimalny, lokalny moduł CLI do **read-only** spisu plików zdjęciowych. Nie wykonuje cullingu, oceniania jakości, analizy twarzy/AI, generowania historii ani montażu wideo.
+Minimalny, lokalny moduł CLI do **read-only** spisu plików zdjęciowych. Polecenia inwentaryzacji i ręcznej selekcji nie wykonują cullingu, oceniania jakości ani analizy twarzy. Niezależny, jawnie uruchamiany potok historii z Gemini opisano w osobnej sekcji na końcu tego dokumentu.
 
 ## Wymagania i instalacja (Windows)
 
@@ -38,9 +38,10 @@ python -m photo_inventory `
 
 Wartości powyżej są przykładem — ścieżki i identyfikator należy podać dla danego uruchomienia. Folder wyjściowy równy folderowi źródłowemu lub znajdujący się wewnątrz niego jest odrzucany. Wyjście nie jest tworzone ani zapisywane w źródle. Raporty o tej samej nazwie w folderze wyjściowym są przy kolejnym uruchomieniu atomowo zastępowane; źródło pozostaje nietknięte.
 
-Testy (syntetyczne obrazy tworzone w katalogu tymczasowym; bez prywatnych zdjęć):
+Pełny zestaw testów (syntetyczne obrazy w katalogach tymczasowych; bez prywatnych zdjęć i bez prawdziwych żądań API) wymaga także dodatków AI:
 
 ```powershell
+python -m pip install -r requirements-ai.txt
 python -m unittest discover -s tests -v
 ```
 
@@ -119,8 +120,72 @@ Zalecany import do arkusza: użyj opcji importu danych z tekstu/CSV z kodowaniem
 
 Data jest wyświetlana wyłącznie z dostępnego pola daty EXIF. Brak daty pozostaje brakiem; nie są używane daty systemowe, zgadywane strefy czasowe ani inne uzupełnienia. Czytelne flagi informują o braku daty, niedostępnym podglądzie, dokładnym duplikacie i nieaktualnym wierszu. To sygnały techniczne do przeglądu, nie ocena jakości. Etap 2 nie analizuje twarzy, zamkniętych oczu, podobieństwa kadrów ani ostrości.
 
-W HTML i CSV nie ma GPS ani pól GPS; Etap 2 nie kopiuje surowego JSON Etapu 1, który może zawierać GPS. Wyniki zawierają ścieżki względne i nazwę pliku, nigdy pełną ścieżkę źródła. Miniatury zapisuje wyłącznie w folderze wyjściowym jako nowe pliki JPEG bez kopiowania metadanych EXIF. Oryginały są czytane, ale nie są modyfikowane. Aplikacja nie wykonuje żądań sieciowych i nie wysyła zdjęć ani metadanych. Jeśli folder jest dostawcą strumieniowego dysku chmurowego, sam system może pobierać dane przy odczycie; dla pełnego offline użyj lokalnie dostępnego źródła.
+W HTML i CSV nie ma GPS ani pól GPS; Etap 2 nie kopiuje surowego JSON Etapu 1, który może zawierać GPS. Wyniki zawierają ścieżki względne i nazwę pliku, nigdy pełną ścieżkę źródła. Miniatury zapisuje wyłącznie w folderze wyjściowym jako nowe pliki JPEG bez kopiowania metadanych EXIF. Oryginały są czytane, ale nie są modyfikowane. Etap 2 nie wykonuje żądań sieciowych i nie wysyła zdjęć ani metadanych. Jeśli folder jest dostawcą strumieniowego dysku chmurowego, sam system może pobierać dane przy odczycie; dla pełnego offline użyj lokalnie dostępnego źródła.
 
 ## Python 3.14 / Windows i CI
 
 Projekt wymaga Pythona 3.11 lub nowszego i Pillow `>=12,<14`; `pillow-heif` pozostaje opcjonalny. Workflow `.github/workflows/tests.yml` instaluje projekt i uruchamia wszystkie testy na `windows-latest` z Pythonem 3.14. Jest to konfiguracja CI, a nie dowód wykonania na danym commicie: wynik Windows/Python 3.14 należy potwierdzić w GitHub Actions po uruchomieniu workflow. Lokalne testy opisuj zgodnie z faktycznym wynikiem i wersją Pythona użytego do ich uruchomienia. Testy tworzą wyłącznie syntetyczne obrazy w katalogach tymczasowych.
+
+## Niezależny potok historii: scan → ai
+
+Ten potok jest osobny od galerii GEO/czasu i od dotychczasowej inwentaryzacji. Nie wymaga GPS ani wcześniejszego ręcznego oznaczania zdjęć. Brak GPS nie oznacza hotelu ani mniejszej ważności zdjęcia. Galeria może być opcjonalnym źródłem ręcznych etykiet miejsc; nie jest wymagana.
+
+### Instalacja i konfiguracja
+
+Włącz dodatki AI (testy nigdy nie wykonują prawdziwych żądań):
+
+```powershell
+python -m pip install -r requirements-ai.txt
+```
+
+Alternatywnie: `python -m pip install -e ".[ai]"`. Do HEIC/HEIF doinstaluj także `python -m pip install -e ".[heif]"`. Bez `pillow-heif` skan pokaże czytelne ostrzeżenie i pominie podglądy HEIC/HEIF.
+
+Skonfiguruj klucz Gemini lokalnie w ignorowanym przez Git `.env`:
+
+```text
+GEMINI_API_KEY=tu_wstaw_wlasny_klucz
+```
+
+Najpierw wybierz model dostępny na swoim koncie; to jedyne polecenie, które jawnie pobiera listę z Gemini:
+
+```powershell
+python -m photo_inventory ai --list-models
+```
+
+Skopiuj `config.example.yaml` jako `config.yaml` i wklej dokładną nazwę wybranego modelu do `model`. Następnie skopiuj `fakty.example.md` jako prywatny `fakty.md` i uzupełnij sekcje. Ten plik, `config.yaml`, `.env` oraz `data/` są ignorowane przez Git. W sekcji „Mapowanie folderów” wpisuj same nazwy folderów, nie ścieżki dyskowe. Nie wpisuj do faktów surowego GPS.
+
+### Skan lokalny
+
+```powershell
+python -m photo_inventory scan `
+  --source "D:\Photos\oman" `
+  --project-id "oman-2026"
+```
+
+Skan rekurencyjnie obejmuje JPG/JPEG i PNG, a także HEIC/HEIF po doinstalowaniu dodatku. Tworzy `data/story_projects/<project-id>/manifest.json` z lokalnymi ścieżkami względnymi, datami EXIF, wymiarami, orientacją i dokładnym GPS **wyłącznie lokalnie**; podglądy są JPEG do 1024 px, po zastosowaniu orientacji EXIF i bez EXIF. `photo_id` to pierwsze 12 znaków SHA-256 pliku. Cache i wyniki są poza Git. Nie są analizowane ostrość, rozmycie ani „techniczne wskazówki”.
+
+Opcjonalnie można dostarczyć stan galerii dla ręcznych etykiet miejsc przez `--gallery-state "ścieżka\gallery_state.json"`. Do nowego potoku przekazywana jest wyłącznie bezpieczna etykieta tekstowa; surowe współrzędne z galerii nie są kopiowane do żądania.
+
+### Etap A — opisy wizualne
+
+```powershell
+python -m photo_inventory ai describe --project-id "oman-2026"
+```
+
+Domyślne uruchomienie to obowiązkowy **dry-run**: pokazuje model, zdjęcia, liczbę partii i pola metadanych, ale nie wysyła żądań ani bajtów obrazów. Aby wykonać analizę, dodaj jawnie `--execute`:
+
+```powershell
+python -m photo_inventory ai describe --project-id "oman-2026" --execute
+```
+
+Zdjęcia są wysyłane w partiach po 10–15 (domyślnie 12). Każde żądanie zawiera tylko podgląd JPEG do 1024 px bez EXIF oraz dozwolone pola `photo_id`, `taken_at`, `folder_tags`, `place_label`. Manifestowe GPS i wszystkie ścieżki lokalne nie są wysyłane. Po każdej ukończonej partii `vision_notes.json` jest atomowo zapisywany lokalnie; ponowne uruchomienie pomija gotowe opisy. Błędy HTTP 429/5xx są ponawiane z wykładniczym opóźnieniem.
+
+### Etap B — storyboard tekstowy
+
+```powershell
+python -m photo_inventory ai storyboard --project-id "oman-2026"
+```
+
+Dry-run pokazuje zakres treści `fakty.md` i przesyłane pola. Jawne `--execute` uruchamia **jedno żądanie tekstowe bez obrazów**, zawierające `vision_notes.json`, temat, ton, bezpieczne tagi/etykiety i treść `fakty.md`. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API. Wynik `storyboard.json` ma strukturę `title`, `scenes[]` (`scene_order`, `photo_id`, `caption`, `duration_s`, `uncertain`, `facts_used`), a każde ID w `facts_used` musi istnieć w sekcji „Potwierdzone fakty”. Istniejący storyboard nie zostanie zastąpiony bez jawnego `--force`.
+
+Model dostaje instrukcję, by nie wymyślać nazw miejsc ani osób; niepotwierdzoną lokalizację opisywać neutralnie i oznaczać `uncertain: true`. Należy ręcznie sprawdzić pierwszy wynik przed dalszym użyciem. Renderer MP4 jest odłożony — nie jest częścią tego potoku.

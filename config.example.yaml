@@ -1,0 +1,16 @@
+# Skopiuj ten plik jako config.yaml (plik lokalny, ignorowany przez Git).
+# Najpierw uruchom: python -m photo_inventory ai --list-models
+# Wklej dokładną nazwę obsługującą generateContent. Nie używamy domyślnego modelu w kodzie.
+model: SET_MODEL_FROM_LIST_MODELS
+
+# Etap A: dozwolone wartości 10–15 zdjęć na partię.
+batch_size: 12
+
+# Ponowienia wyłącznie dla odpowiedzi HTTP 429 i 5xx, z wykładniczym opóźnieniem.
+max_retries: 5
+retry_initial_delay_s: 1.0
+retry_max_delay_s: 16.0
+
+# Limity wyników structured output.
+vision_max_output_tokens: 8192
+storyboard_max_output_tokens: 16384

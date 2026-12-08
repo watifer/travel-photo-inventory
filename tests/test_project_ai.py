@@ -1,0 +1,506 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from photo_inventory.ai.client import AiError, call_with_retry
+from photo_inventory.ai.config import load_ai_config, load_film_facts, resolve_topic_tone
+from photo_inventory.cli import main
+from photo_inventory.ai.pipeline import (
+    STORYBOARD_SCHEMA,
+    VISION_NOTES_SCHEMA,
+    api_metadata,
+    run_describe,
+    run_list_models,
+    run_storyboard,
+)
+from photo_inventory.project_scan import MANIFEST_SCHEMA, scan_project
+
+
+class FakeHttpError(Exception):
+    def __init__(self, code: int):
+        super().__init__(f"synthetic HTTP {code}")
+        self.code = code
+
+
+class FakeModels:
+    def __init__(self, generate):
+        self._generate = generate
+        self.calls: list[dict] = []
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        return self._generate(kwargs, len(self.calls))
+
+
+class FakeClient:
+    def __init__(self, generate):
+        self.models = FakeModels(generate)
+
+
+def _write_jpeg(path: Path, *, size: tuple[int, int] = (40, 20), orientation: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", size, (190, 90, 30))
+    exif = Image.Exif()
+    if orientation is not None:
+        exif[274] = orientation
+    image.save(path, format="JPEG", exif=exif)
+    image.close()
+
+
+def _photo(photo_id: str, *, index: int = 1) -> dict:
+    return {
+        "photo_id": photo_id,
+        "relative_path": f"Dzień {index}/wycieczka_{index}.jpg",
+        "folder_tags": ["Dzień podróży", f"Album {index}"],
+        "taken_at": "2026-04-05T12:30:00+03:00",
+        "dimensions": {"width": 40, "height": 20},
+        "orientation": 1,
+        "display_orientation": "landscape",
+        "gps": {
+            "latitude_decimal_degrees": 23.123456,
+            "longitude_decimal_degrees": 56.654321,
+            "status": "obecne",
+        },
+        "place_label": "Muttrah, Oman",
+        "preview_path": f"previews/{photo_id}.jpg",
+        "preview_status": "ready",
+    }
+
+
+class ProjectScanTests(unittest.TestCase):
+    def test_manifest_hash_tags_private_gps_and_exif_oriented_preview(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            project = root / "private-project"
+            image_path = source / "Oman" / "Dzień 1" / "IMG_0001.jpg"
+            _write_jpeg(image_path, size=(40, 20), orientation=6)
+            original_hash = hashlib.sha256(image_path.read_bytes()).hexdigest()
+
+            metadata = {
+                "dimensions": {"width_px": 20, "height_px": 40},
+                "exif_orientation": 6,
+                "orientation": "portrait",
+                "exif_datetime": {
+                    "value": "2026:04:05 12:30:00",
+                    "timezone": "+03:00",
+                },
+                "gps": {
+                    "latitude_decimal_degrees": 23.123456,
+                    "longitude_decimal_degrees": 56.654321,
+                    "status": "obecne",
+                },
+                "read_status": "ok",
+                "read_error": None,
+            }
+            with patch("photo_inventory.project_scan.core._inspect_photo", return_value=metadata):
+                manifest = scan_project(source, "oman-2026", project_dir=project)
+
+            record = manifest["photos"][0]
+            self.assertEqual(record["photo_id"], original_hash[:12])
+            self.assertEqual(record["relative_path"], "Oman/Dzień 1/IMG_0001.jpg")
+            self.assertEqual(record["folder_tags"], ["Oman", "Dzień 1"])
+            self.assertEqual(record["taken_at"], "2026-04-05T12:30:00+03:00")
+            self.assertEqual(record["dimensions"], {"width": 20, "height": 40})
+            self.assertEqual(record["orientation"], 6)
+            self.assertEqual(record["display_orientation"], "portrait")
+            self.assertEqual(record["gps"]["latitude_decimal_degrees"], 23.123456)
+            self.assertEqual(record["preview_status"], "ready")
+
+            preview_path = project / record["preview_path"]
+            with Image.open(preview_path) as preview:
+                self.assertEqual(preview.format, "JPEG")
+                self.assertEqual(preview.size, (20, 40), "EXIF 6 must rotate before scaling")
+                self.assertLessEqual(max(preview.size), 1024)
+                self.assertEqual(dict(preview.getexif()), {})
+                preview.verify()
+
+            self.assertEqual(hashlib.sha256(image_path.read_bytes()).hexdigest(), original_hash)
+            saved_manifest = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_manifest["schema_version"], MANIFEST_SCHEMA)
+            self.assertEqual(saved_manifest["photos"][0]["gps"]["longitude_decimal_degrees"], 56.654321)
+
+    def test_missing_pillow_heif_has_actionable_scan_message(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            project = root / "project"
+            _write_jpeg(source / "normal.jpg")
+            (source / "phone.heic").write_bytes(b"synthetic heic placeholder")
+            output = io.StringIO()
+            with patch("photo_inventory.project_scan.core._enable_heif", return_value=(False, None)):
+                with redirect_stdout(output):
+                    exit_code = main([
+                        "scan",
+                        "--source", str(source),
+                        "--project-id", "heif-test",
+                        "--project-dir", str(project),
+                    ])
+            self.assertEqual(exit_code, 0)
+            self.assertIn("pillow-heif", output.getvalue())
+            self.assertIn("HEIC/HEIF bez podglądu: 1", output.getvalue())
+            manifest = json.loads((project / "manifest.json").read_text(encoding="utf-8"))
+            heic = next(photo for photo in manifest["photos"] if photo["relative_path"].endswith(".heic"))
+            self.assertEqual(heic["preview_status"], "unsupported")
+
+    def test_place_label_rejects_coordinates_and_absolute_paths(self):
+        from photo_inventory.project_scan import _safe_place_label
+
+        self.assertEqual(_safe_place_label("Muttrah, Oman"), "Muttrah, Oman")
+        self.assertIsNone(_safe_place_label("23.12345, 56.65432"))
+        self.assertIsNone(_safe_place_label(r"C:\Photos\Oman"))
+
+
+class AiPipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.project = self.root / "project"
+        self.project.mkdir()
+        self.config = self.root / "config.yaml"
+        self.config.write_text(
+            "model: models/mock-model\n"
+            "batch_size: 10\n"
+            "max_retries: 1\n"
+            "retry_initial_delay_s: 0.1\n"
+            "retry_max_delay_s: 0.2\n",
+            encoding="utf-8",
+        )
+        self.facts = self.root / "fakty.md"
+        self.facts.write_text(
+            "## Kontekst filmu\n"
+            "- Temat: rodzinna podróż\n"
+            "- Ton: ciepły i rzeczowy\n\n"
+            "## Mapowanie folderów\n"
+            "- Dzień 1 — spacer po mieście\n\n"
+            "## Potwierdzone fakty\n"
+            "- [F1] Podróż rozpoczęła się w kwietniu 2026 roku.\n\n"
+            "## Zakazy\n"
+            "- Nie wymyślaj nazw miejsc ani osób.\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def write_project(self, count: int = 1, *, with_vision_notes: bool = False) -> list[str]:
+        previews = self.project / "previews"
+        previews.mkdir(exist_ok=True)
+        photos = []
+        ids = []
+        for index in range(1, count + 1):
+            photo_id = f"{index:012x}"
+            ids.append(photo_id)
+            _write_jpeg(previews / f"{photo_id}.jpg", size=(80, 40))
+            photos.append(_photo(photo_id, index=index))
+        manifest = {
+            "schema_version": MANIFEST_SCHEMA,
+            "project_id": "test-project",
+            "source_root": "C:/private/photos",
+            "photos": photos,
+        }
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        if with_vision_notes:
+            notes = {
+                "schema_version": VISION_NOTES_SCHEMA,
+                "photos": [
+                    {
+                        "photo_id": photo_id,
+                        "taken_at": photos[index].get("taken_at"),
+                        "folder_tags": photos[index]["folder_tags"],
+                        "place_label": photos[index]["place_label"],
+                        "vision_notes": "Widać zabudowę miejską i ludzi spacerujących ulicą.",
+                    }
+                    for index, photo_id in enumerate(ids)
+                ],
+            }
+            (self.project / "vision_notes.json").write_text(json.dumps(notes), encoding="utf-8")
+        return ids
+
+    @staticmethod
+    def describe_response(kwargs: dict) -> SimpleNamespace:
+        ids = []
+        for part in kwargs["contents"]:
+            text = getattr(part, "text", None)
+            if isinstance(text, str) and text.startswith("PHOTO_METADATA "):
+                ids.append(json.loads(text.removeprefix("PHOTO_METADATA "))["photo_id"])
+        return SimpleNamespace(text=json.dumps({
+            "photos": [
+                {"photo_id": photo_id, "vision_notes": "Widać jasny budynek i spacerujących ludzi."}
+                for photo_id in ids
+            ]
+        }))
+
+    def test_dry_run_prints_plan_without_calling_mock_sdk(self):
+        ids = self.write_project(11)
+        fake = FakeClient(lambda _kwargs, _call: self.fail("dry-run must not call the SDK"))
+        output = io.StringIO()
+
+        result = run_describe(
+            "test-project",
+            config_path=self.config,
+            project_dir=self.project,
+            client=fake,
+            stream=output,
+        )
+
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["pending_count"], 11)
+        self.assertEqual(result["batches"], 2)
+        self.assertEqual(fake.models.calls, [])
+        self.assertIn("model z config.yaml: models/mock-model", output.getvalue())
+        self.assertIn("Partie: 2", output.getvalue())
+        self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
+        self.assertNotIn("latitude_decimal_degrees", output.getvalue())
+        self.assertIn(ids[0], output.getvalue())
+
+    def test_describe_saves_each_batch_and_resumes_after_failure(self):
+        ids = self.write_project(11)
+
+        def fail_second_batch(kwargs, _call):
+            batch_ids = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+                for part in kwargs["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            if batch_ids == ids[:10]:
+                return self.describe_response(kwargs)
+            raise FakeHttpError(503)
+
+        failed_client = FakeClient(fail_second_batch)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_describe(
+                    "test-project",
+                    config_path=self.config,
+                    project_dir=self.project,
+                    execute=True,
+                    client=failed_client,
+                    sleep=lambda _delay: None,
+                    stream=io.StringIO(),
+                )
+
+        notes_path = self.project / "vision_notes.json"
+        saved = json.loads(notes_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["photos"]), 10)
+        self.assertNotIn("gps", json.dumps(saved).lower())
+        self.assertNotIn("relative_path", json.dumps(saved))
+        self.assertEqual(len(failed_client.models.calls), 3, "second batch receives one retry after HTTP 503")
+
+        resumed_client = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project",
+                config_path=self.config,
+                project_dir=self.project,
+                execute=True,
+                client=resumed_client,
+                sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+        self.assertEqual(result["completed_count"], 11)
+        self.assertEqual(result["api_calls"], 1)
+        self.assertEqual(len(resumed_client.models.calls), 1)
+        resumed_ids = [
+            json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            for part in resumed_client.models.calls[0]["contents"]
+            if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+        ]
+        self.assertEqual(resumed_ids, [ids[-1]])
+
+    def test_storyboard_sends_text_only_allowlisted_metadata_and_validates_fact_ids(self):
+        ids = self.write_project(1, with_vision_notes=True)
+
+        def make_storyboard(kwargs, _call):
+            prompt = kwargs["contents"]
+            self.assertIsInstance(prompt, str)
+            self.assertIn("rodzinna podróż", prompt)
+            self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
+            self.assertNotIn("latitude_decimal_degrees", prompt)
+            self.assertNotIn("longitude_decimal_degrees", prompt)
+            self.assertNotIn("relative_path", prompt)
+            self.assertNotIn("source_root", prompt)
+            payload = json.loads(prompt.split("Dane wejściowe JSON:\n", 1)[1])
+            self.assertEqual(set(payload), {"topic", "tone", "facts_md", "vision_notes"})
+            self.assertEqual(set(payload["vision_notes"][0]), {
+                "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes"
+            })
+            self.assertEqual(kwargs["config"].response_mime_type, "application/json")
+            return SimpleNamespace(text=json.dumps({
+                "title": "Spacer przez miasto",
+                "scenes": [{
+                    "scene_order": 1,
+                    "photo_id": ids[0],
+                    "caption": "Wędrujemy ulicą pełną światła i ruchu.",
+                    "duration_s": 5,
+                    "uncertain": False,
+                    "facts_used": ["F1"],
+                }],
+            }))
+
+        fake = FakeClient(make_storyboard)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project",
+                config_path=self.config,
+                facts_path=self.facts,
+                project_dir=self.project,
+                execute=True,
+                client=fake,
+                stream=io.StringIO(),
+            )
+        self.assertEqual(result["scene_count"], 1)
+        self.assertEqual(len(fake.models.calls), 1)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema_version"], STORYBOARD_SCHEMA)
+        self.assertEqual(saved["scenes"][0]["facts_used"], ["F1"])
+
+    def test_existing_storyboard_is_not_overwritten_without_force_or_api_call(self):
+        self.write_project(1, with_vision_notes=True)
+        existing = {"title": "manual", "scenes": []}
+        target = self.project / "storyboard.json"
+        target.write_text(json.dumps(existing), encoding="utf-8")
+        fake = FakeClient(lambda _kwargs, _call: self.fail("existing result must prevent an API call"))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", side_effect=lambda: self.fail("key must not be read")):
+            with self.assertRaises(AiError):
+                run_storyboard(
+                    "test-project",
+                    config_path=self.config,
+                    facts_path=self.facts,
+                    project_dir=self.project,
+                    execute=True,
+                    client=fake,
+                    stream=io.StringIO(),
+                )
+        self.assertEqual(fake.models.calls, [])
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), existing)
+
+    def test_facts_with_paths_or_coordinates_are_rejected_before_api(self):
+        for unsafe_line in (
+            "- Notatka: GPS 23.12345, 56.65432",
+            r"- Folder: C:\Users\me\Photos\Oman",
+            "- Plik: /tmp/private.jpg",
+        ):
+            with self.subTest(unsafe_line=unsafe_line), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "fakty.md"
+                path.write_text(
+                    "## Kontekst filmu\n- Temat: podróż\n- Ton: spokojny\n"
+                    "## Potwierdzone fakty\n- [F1] Bezpieczny fakt.\n"
+                    "## Zakazy\n" + unsafe_line + "\n",
+                    encoding="utf-8",
+                )
+                with self.assertRaises(AiError):
+                    load_film_facts(path)
+
+    def test_topic_tone_and_model_configuration_cannot_forward_local_paths(self):
+        facts = load_film_facts(self.facts)
+        with self.assertRaises(AiError):
+            resolve_topic_tone(facts, topic=r"C:\Private\Photos", tone="ciepły")
+        with self.assertRaises(AiError):
+            resolve_topic_tone(facts, topic="podróż", tone="23.123456 56.654321")
+
+        unsafe_config = self.root / "bad-config.yaml"
+        unsafe_config.write_text("model: C:/Private/model.yaml\n", encoding="utf-8")
+        with self.assertRaises(AiError):
+            load_ai_config(unsafe_config)
+
+    def test_api_metadata_never_contains_path_or_gps_values(self):
+        item = _photo("000000000001")
+        item["folder_tags"] = ["Oman", r"C:\Photos", "23.1, 56.2"]
+        item["place_label"] = r"C:\Photos\Oman"
+        filtered = api_metadata(item)
+        self.assertEqual(filtered["folder_tags"], ["Oman"])
+        self.assertIsNone(filtered["place_label"])
+        self.assertNotIn("gps", filtered)
+        self.assertNotIn("relative_path", filtered)
+        self.assertNotIn("preview_path", filtered)
+
+    def test_model_listing_uses_only_mocked_sdk(self):
+        calls = []
+
+        class Models:
+            def list(self, *, config):
+                calls.append(config.page_size)
+                return [
+                    SimpleNamespace(
+                        name="models/zeta",
+                        display_name="Zeta",
+                        input_token_limit=1000,
+                        output_token_limit=200,
+                        supported_actions=["generateContent"],
+                    ),
+                    SimpleNamespace(
+                        name="models/embedding-only",
+                        display_name="Embedding",
+                        input_token_limit=1000,
+                        output_token_limit=0,
+                        supported_actions=["embedContent"],
+                    ),
+                    SimpleNamespace(
+                        name="models/alpha",
+                        display_name="Alpha",
+                        input_token_limit=2000,
+                        output_token_limit=400,
+                        supported_actions=["generateContent"],
+                    ),
+                ]
+
+        client = SimpleNamespace(models=Models())
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            models = run_list_models(client=client, stream=output, sleep=lambda _delay: None)
+        self.assertEqual(calls, [1000])
+        self.assertEqual([model[0] for model in models], ["models/alpha", "models/zeta"])
+        self.assertIn("models/alpha", output.getvalue())
+        self.assertNotIn("embedding-only", output.getvalue())
+
+    def test_retry_uses_exponential_backoff_and_bad_model_error_is_clear(self):
+        attempts = 0
+        delays: list[float] = []
+
+        def sometimes_fails():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise FakeHttpError(429)
+            if attempts == 2:
+                raise FakeHttpError(503)
+            return "ok"
+
+        self.assertEqual(
+            call_with_retry(
+                sometimes_fails,
+                max_retries=2,
+                initial_delay_s=0.5,
+                max_delay_s=1.0,
+                sleep=delays.append,
+                model="models/mock-model",
+            ),
+            "ok",
+        )
+        self.assertEqual(delays, [0.5, 1.0])
+
+        with self.assertRaisesRegex(AiError, "models/mock-missing.*HTTP 404"):
+            call_with_retry(
+                lambda: (_ for _ in ()).throw(FakeHttpError(404)),
+                max_retries=1,
+                initial_delay_s=0.1,
+                max_delay_s=0.2,
+                sleep=lambda _delay: None,
+                model="models/mock-missing",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
