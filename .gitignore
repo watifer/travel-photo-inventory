@@ -20,7 +20,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 
-# Lokalne dane galerii (dokładny GPS, lokalne ścieżki, decyzje i miniatury) oraz wyniki
+# Lokalne dane galerii i nowego potoku (GPS, ścieżki, notatki, wyniki i podglądy)
 data/local_gallery/
 data/
 photos/
@@ -31,11 +31,14 @@ outputs/
 *_candidates.csv
 *_candidates.html
 *_candidates_thumbnails/
+**/storyboard_preview.html
 
-# Sekrety
+# Sekrety i prywatne dane wejściowe/config projektu
 .env
 .env.*
 !.env.example
+fakty.md
+config.yaml
 
 # Windows
 Thumbs.db

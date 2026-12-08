@@ -12,6 +12,11 @@ dependencies = ["Pillow>=12.0,<14.0"]
 
 [project.optional-dependencies]
 heif = ["pillow-heif>=1.8.1,<2.0"]
+ai = [
+    "google-genai>=3.0,<4.0",
+    "PyYAML>=6.0,<7.0",
+    "python-dotenv>=1.0,<2.0",
+]
 
 [project.scripts]
 photo-inventory = "photo_inventory.cli:main"

@@ -10,6 +10,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 from unittest.mock import patch
 
 from PIL import Image
@@ -210,6 +211,45 @@ class GalleryStoreTests(unittest.TestCase):
         store = GalleryStore(source, "test-trip", state_dir)
         return store, source, state_dir
 
+    def test_unlocated_visit_labels_persist_for_the_whole_time_block(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source = base / "source"
+            source.mkdir()
+            state_dir = base / "state"
+            _save_jpeg(source / "morning-1.jpg", date="2026:12:01 10:00:00")
+            _save_jpeg(source / "morning-2.jpg", date="2026:12:01 10:30:00")
+            _save_jpeg(source / "afternoon.jpg", date="2026:12:01 12:30:00")
+
+            store = GalleryStore(source, "no-gps-trip", state_dir)
+            unlocated = [visit for visit in store.visits if visit["zone_id"] is None]
+            self.assertEqual(sorted(visit["photo_count"] for visit in unlocated), [1, 2])
+            morning = next(visit for visit in unlocated if visit["photo_count"] == 2)
+            afternoon = next(visit for visit in unlocated if visit["photo_count"] == 1)
+
+            store.set_visit_label(morning["visit_id"], "Wadi Shab")
+            immediate = next(visit for visit in store.payload()["visits"] if visit["visit_id"] == morning["visit_id"])
+            self.assertEqual(immediate["label"], "Wadi Shab")
+            saved_state = json.loads(store.state_path.read_text(encoding="utf-8"))
+            labeled_ids = set(morning["photo_ids"])
+            self.assertTrue(all(saved_state["photos"][photo_id]["visit_label"] == "Wadi Shab" for photo_id in labeled_ids))
+
+            reopened = GalleryStore(source, "no-gps-trip", state_dir)
+            restored_morning = next(visit for visit in reopened.visits if visit["photo_count"] == 2)
+            self.assertEqual(restored_morning["label"], "Wadi Shab")
+            restored_afternoon = next(visit for visit in reopened.visits if visit["photo_count"] == 1)
+            self.assertEqual(restored_afternoon["label"], "")
+
+            reopened.set_visit_label(restored_afternoon["visit_id"], "Nizwa")
+            reopened.update_settings(visit_gap_minutes=180)
+            merged = next(visit for visit in reopened.visits if visit["zone_id"] is None)
+            self.assertEqual(merged["label"], "")
+            self.assertEqual(merged["label_conflict"], ["Nizwa", "Wadi Shab"])
+            reopened.set_visit_label(merged["visit_id"], "Wycieczka")
+            resolved = next(visit for visit in reopened.payload()["visits"] if visit["visit_id"] == merged["visit_id"])
+            self.assertEqual(resolved["label"], "Wycieczka")
+            self.assertEqual(resolved["label_conflict"], [])
+
     def test_scan_persists_exif_gps_decisions_labels_and_keeps_source_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
@@ -296,6 +336,7 @@ class GalleryWebTests(unittest.TestCase):
         self.assertIn("lazy", page)
         self.assertIn("zoneRadius", page)
         self.assertIn("hideNear", page)
+        self.assertIn("Etykieta bloku bez GPS", page)
         self.assertNotIn("https://", page)
         self.assertNotIn("http://", page)
 
@@ -338,6 +379,18 @@ class GalleryWebTests(unittest.TestCase):
                     label_payload = json.loads(response.read())["data"]
                 returned_zone = next(zone for zone in label_payload["zones"] if zone["zone_id"] == zone_id)
                 self.assertEqual(returned_zone["label"], "Przystanek testowy")
+
+                unlocated_visit = next(visit for visit in store.visits if visit["zone_id"] is None)
+                request = urllib.request.Request(
+                    url + "/api/visit/" + quote(unlocated_visit["visit_id"], safe=""),
+                    data=json.dumps({"label": "Wycieczka"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Gallery-Token": token, "Origin": url},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    visit_payload = json.loads(response.read())["data"]
+                returned_visit = next(visit for visit in visit_payload["visits"] if visit["visit_id"] == unlocated_visit["visit_id"])
+                self.assertEqual(returned_visit["label"], "Wycieczka")
 
                 with urllib.request.urlopen(url + "/api/data", timeout=5) as response:
                     payload = json.loads(response.read())

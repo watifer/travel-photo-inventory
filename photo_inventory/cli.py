@@ -11,8 +11,12 @@ from .candidates import run_candidates
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photo-inventory",
-        description="Read-only inwentaryzacja zdjęć z lokalnego folderu.",
-        epilog="Interaktywna lokalna galeria: python -m photo_inventory gallery --source FOLDER --trip-id ID",
+        description="Read-only inwentaryzacja zdjęć z lokalnego folderu oraz niezależne polecenia projektu.",
+        epilog=(
+            "Galeria: python -m photo_inventory gallery --source FOLDER --trip-id ID\n"
+            "Nowy skan: python -m photo_inventory scan --source FOLDER --project-id ID\n"
+            "Dry-run AI: python -m photo_inventory ai describe --project-id ID"
+        ),
     )
     parser.add_argument("--source", required=True, help="Lokalny folder źródłowy ze zdjęciami.")
     parser.add_argument("--trip-id", required=True, help="Identyfikator/nazwa podróży; nie jest używany jako ścieżka źródłowa.")
@@ -68,10 +72,127 @@ def _gallery_main(argv: list[str]) -> int:
         return 2
 
 
+def _scan_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="photo-inventory scan",
+        description="Skanuje lokalne JPG/PNG oraz opcjonalnie HEIC i tworzy prywatny manifest z podglądami.",
+    )
+    parser.add_argument("--source", required=True, help="Lokalny folder źródłowy ze zdjęciami (tylko odczyt).")
+    parser.add_argument("--project-id", required=True, help="Bezpieczny identyfikator nowego projektu historii.")
+    parser.add_argument("--project-dir", help="Prywatny katalog wynikowy; domyślnie ignorowane przez Git data/story_projects/<id>/.")
+    parser.add_argument("--gallery-state", help="Opcjonalny lokalny gallery_state.json do pobrania etykiet miejsc.")
+    args = parser.parse_args(argv)
+    try:
+        from .project_scan import scan_project
+
+        manifest = scan_project(
+            args.source,
+            args.project_id,
+            project_dir=args.project_dir,
+            gallery_state_path=args.gallery_state,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Błąd skanowania projektu: {exc}", file=sys.stderr)
+        return 2
+
+    summary = manifest["summary"]
+    output_dir = Path(args.project_dir).expanduser() if args.project_dir else Path(__file__).resolve().parents[1] / "data" / "story_projects" / manifest["project_id"]
+    print("Skan projektu zakończony; oryginalne zdjęcia pozostają tylko do odczytu.")
+    print(
+        f"Zdjęcia: {summary['photo_count']} | gotowe podglądy: {summary['preview_ready_count']} | "
+        f"błędy podglądu: {summary['failed_preview_count']}"
+    )
+    print(f"Manifest: {output_dir / 'manifest.json'}")
+    if summary["unsupported_heic_count"]:
+        print(
+            f"Uwaga: HEIC/HEIF bez podglądu: {summary['unsupported_heic_count']}; wymaga opcjonalnego pillow-heif. "
+            "Zainstaluj `python -m pip install -e \".[heif]\"` i uruchom skan ponownie."
+        )
+    for warning in manifest.get("warnings", []):
+        print(f"Uwaga: {warning}")
+    return 0
+
+
+def _ai_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="photo-inventory ai",
+        description="Dwuetapowy potok Gemini. Domyślnie tylko dry-run; do każdego wywołania generującego wymagane jest --execute.",
+    )
+    parser.add_argument("--list-models", action="store_true", help="Jawnie pobiera modele dostępne dla GEMINI_API_KEY.")
+    actions = parser.add_subparsers(dest="action")
+
+    describe = actions.add_parser("describe", help="Etap A: krótkie opisy zdjęć w partiach 10–15.")
+    describe.add_argument("--project-id", required=True)
+    describe.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
+    describe.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
+    describe.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołania Gemini API.")
+
+    storyboard = actions.add_parser("storyboard", help="Etap B: jeden tekstowy prompt, bez obrazów.")
+    storyboard.add_argument("--project-id", required=True)
+    storyboard.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
+    storyboard.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
+    storyboard.add_argument("--facts", help="Plik prywatnych faktów; domyślnie fakty.md.")
+    storyboard.add_argument("--topic", help="Opcjonalne nadpisanie tematu z fakty.md.")
+    storyboard.add_argument("--tone", help="Opcjonalne nadpisanie tonu z fakty.md.")
+    storyboard.add_argument("--min-scenes", type=int, help="Minimalna liczba scen (nadpisuje min_scenes z config.yaml).")
+    storyboard.add_argument("--max-scenes", type=int, help="Maksymalna liczba scen (nadpisuje max_scenes z config.yaml).")
+    storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
+    storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
+
+    args = parser.parse_args(argv)
+    if args.list_models:
+        if args.action is not None:
+            parser.error("--list-models nie łączy się z akcją describe ani storyboard.")
+        try:
+            from .ai.pipeline import run_list_models
+
+            run_list_models()
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Błąd AI: {exc}", file=sys.stderr)
+            return 2
+        return 0
+
+    if args.action is None:
+        parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        from .ai.pipeline import run_describe, run_storyboard
+
+        if args.action == "describe":
+            run_describe(
+                args.project_id,
+                config_path=args.config,
+                project_dir=args.project_dir,
+                execute=args.execute,
+            )
+        else:
+            run_storyboard(
+                args.project_id,
+                topic=args.topic,
+                tone=args.tone,
+                facts_path=args.facts,
+                config_path=args.config,
+                project_dir=args.project_dir,
+                min_scenes=args.min_scenes,
+                max_scenes=args.max_scenes,
+                execute=args.execute,
+                force=args.force,
+            )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Błąd AI: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "gallery":
         return _gallery_main(arguments[1:])
+    if arguments and arguments[0] == "scan":
+        return _scan_main(arguments[1:])
+    if arguments and arguments[0] == "ai":
+        return _ai_main(arguments[1:])
     if arguments and arguments[0] == "candidates":
         parser = argparse.ArgumentParser(
             prog="photo-inventory candidates",

@@ -242,6 +242,19 @@ def cluster_zones(records: list[dict[str, Any]], radius_m: int) -> list[dict[str
     return zones
 
 
+def _apply_manual_visit_label(visit: dict[str, Any], members: list[dict[str, Any]]) -> None:
+    """Derive a shared manual label for a GPS-unlocated time block."""
+    labels = sorted({
+        label.strip()
+        for record in members
+        if isinstance((label := record.get("visit_label", "")), str) and label.strip()
+    }, key=str.casefold) if visit.get("zone_id") is None else []
+    visit["label"] = labels[0] if len(labels) == 1 else ""
+    visit["label_conflict"] = labels if len(labels) > 1 else []
+    for record in members:
+        record["visit_label_conflict"] = list(visit["label_conflict"])
+
+
 def build_visits(records: list[dict[str, Any]], gap_minutes: int = DEFAULT_VISIT_GAP_MINUTES) -> list[dict[str, Any]]:
     """Create chronological visit blocks while keeping spatial zone IDs shared."""
     if isinstance(gap_minutes, bool) or not isinstance(gap_minutes, int) or not 15 <= gap_minutes <= 240:
@@ -283,6 +296,7 @@ def build_visits(records: list[dict[str, Any]], gap_minutes: int = DEFAULT_VISIT
                 "start_time": min(times)[11:19] if times else None,
                 "end_time": max(times)[11:19] if times else None,
             }
+            _apply_manual_visit_label(visit, current)
             visits.append(visit)
             for record in current:
                 record["visit_id"] = visit_id
@@ -313,7 +327,7 @@ def build_visits(records: list[dict[str, Any]], gap_minutes: int = DEFAULT_VISIT
             groups[record.get("zone_id") or "unlocated"].append(record)
         for zone_key, members in sorted(groups.items()):
             visit_id = f"undated|{zone_key}"
-            visits.append({
+            visit = {
                 "visit_id": visit_id,
                 "day": None,
                 "zone_id": members[0].get("zone_id"),
@@ -321,7 +335,9 @@ def build_visits(records: list[dict[str, Any]], gap_minutes: int = DEFAULT_VISIT
                 "photo_count": len(members),
                 "start_time": None,
                 "end_time": None,
-            })
+            }
+            _apply_manual_visit_label(visit, members)
+            visits.append(visit)
             for record in members:
                 record["visit_id"] = visit_id
 
@@ -413,10 +429,13 @@ class GalleryStore:
                     raise ValueError("nieprawidłowa zapisana decyzja zdjęcia")
                 note = photo_state.get("note", "")
                 label = photo_state.get("zone_label", "")
+                visit_label = photo_state.get("visit_label", "")
                 if not isinstance(note, str) or len(note) > MAX_NOTE_LENGTH:
                     raise ValueError("nieprawidłowa zapisana notatka")
                 if not isinstance(label, str) or len(label) > MAX_ZONE_LABEL_LENGTH:
                     raise ValueError("nieprawidłowa zapisana etykieta strefy")
+                if not isinstance(visit_label, str) or len(visit_label) > MAX_ZONE_LABEL_LENGTH:
+                    raise ValueError("nieprawidłowa zapisana etykieta bloku bez GPS")
             settings = state.get("settings")
             if not isinstance(settings, dict):
                 raise ValueError("brak ustawień w stanie galerii")
@@ -474,6 +493,7 @@ class GalleryStore:
                 "decision": previous_state.get("decision", "undecided"),
                 "note": previous_state.get("note", ""),
                 "zone_label": previous_state.get("zone_label", ""),
+                "visit_label": previous_state.get("visit_label", ""),
             })
             capture_dt = _capture_datetime(record)
             record["capture_day"] = capture_dt.date().isoformat() if capture_dt else None
@@ -537,6 +557,28 @@ class GalleryStore:
         # aggregate too, or the UI redraws the just-saved label as an empty field.
         zone["label"] = normalized_label
         zone["label_conflict"] = []
+        self._save_state()
+
+    def set_visit_label(self, visit_id: str, label: str) -> None:
+        """Apply one manual label to every photo in a GPS-unlocated time block."""
+        if not isinstance(label, str) or len(label) > MAX_ZONE_LABEL_LENGTH:
+            raise ValueError(f"Etykieta może mieć maksymalnie {MAX_ZONE_LABEL_LENGTH} znaków.")
+        visit = next((item for item in self.visits if item["visit_id"] == visit_id), None)
+        if visit is None:
+            raise KeyError("Nie znaleziono aktywnego bloku zdjęć.")
+        if visit.get("zone_id") is not None:
+            raise ValueError("Etykiety bloków ręcznych są dostępne tylko dla zdjęć bez poprawnego GPS.")
+
+        normalized_label = label.strip()
+        records_by_id = {record["photo_id"]: record for record in self.records}
+        members = [records_by_id[photo_id] for photo_id in visit["photo_ids"] if photo_id in records_by_id]
+        if not members:
+            raise KeyError("Nie znaleziono zdjęć w wybranym bloku.")
+        for record in members:
+            record["visit_label"] = normalized_label
+            record["visit_label_conflict"] = []
+        visit["label"] = normalized_label
+        visit["label_conflict"] = []
         self._save_state()
 
     def update_settings(
