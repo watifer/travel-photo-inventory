@@ -111,12 +111,40 @@ class CreatorWebTests(unittest.TestCase):
         (self.project / "storyboard.json").unlink()
         (self.project / "storyboard_preview.html").unlink(missing_ok=True)
         self.app._write_text_atomic(self.project / "story_concepts.json", json.dumps(document, ensure_ascii=False))
-        self.app.save_project_state(self.project_id, {"answers": "W Gdańsku", "selected_concept": 2})
+        self.app.save_project_state(self.project_id, {
+            "answers": "W Gdańsku", "answers_by_question": {" gdzie   byliście? ": "W Gdańsku"}, "selected_concept": 2,
+        })
         result = self.app.project(self.project_id)
         self.assertEqual(result["stage"], "concepts")
         self.assertEqual(result["concepts"]["concepts"][1]["id"], 2)
         self.assertEqual(result["state"]["answers"], "W Gdańsku")
+        self.assertEqual(result["state"]["answers_by_question"], {"gdzie byliście?": "W Gdańsku"})
         self.assertEqual(result["state"]["selected_concept"], 2)
+
+    def test_step_two_switches_between_concepts_and_editor_and_maps_answers_by_question(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertIn('id="conceptPicker"', html)
+        self.assertIn('id="cancelConceptChange"', html)
+        self.assertIn('id="activeConceptLabel"', html)
+        self.assertIn("function normalizeQuestionText(text)", script)
+        self.assertIn("function currentQuestionAnswerMap()", script)
+        self.assertIn("function legacyQuestionAnswerMap(doc,answers)", script)
+        self.assertIn("input.dataset.questionKey=key", script)
+        self.assertIn("input.value=answers[key]||''", script)
+        self.assertIn("answers_by_question:currentQuestionAnswerMap()", script)
+        self.assertIn("if(button.id==='regenConcepts')", script)
+        regen_completion = script.split("if(button.id==='regenConcepts')", 1)[1].split("}else if(button.id==='makeStory')", 1)[0]
+        self.assertNotIn("renderEditor", regen_completion)
+        self.assertIn("setStep2Mode('concepts')", regen_completion)
+        self.assertIn("renderConcepts(project.concepts,{resetSelection:true,answerMap:conceptAnswerMap})", script)
+        self.assertIn("if(resetSelection)project.state.selected_concept=null", script)
+        self.assertIn("selectedConcept=null;project.state.selected_concept=null", script)
+        self.assertIn("$('makeStory').disabled=!(hasConcepts&&analysisComplete&&selectedConcept!==null)||busy", script)
+        self.assertIn("setStep2Mode(project.storyboard?'editor':'concepts')", script)
+        self.assertIn("$('cancelConceptChange').classList.toggle('hidden',editing||!project?.storyboard)", script)
 
     def test_story_edits_alternatives_duration_preview_and_traversal(self):
         projects_status, _projects_type, projects_body = self.request("/api/projects")
@@ -361,22 +389,34 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(job["result"]["concepts"]["concepts"][0]["id"], 1)
         self.assertEqual(concept_mock.call_args.kwargs["ordering_mode"], "auto")
 
-    def test_storyboard_regeneration_forces_overwrite_and_keeps_custom_title(self):
+    def test_switching_concept_generates_fresh_storyboard_with_force_and_no_feedback(self):
+        old_storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(old_storyboard["scenes"][0]["photo_id"], self.ids[0])
+
         def fake_storyboard(project_id, **kwargs):
-            (self.project / "storyboard.json").write_text(json.dumps({"title": "Pomysł AI", "scenes": [
-                {"photo_id": self.ids[0], "caption": "Opis", "duration_s": 5},
-            ]}), encoding="utf-8")
+            (self.project / "storyboard.json").write_text(json.dumps({
+                "title": "Nowy pomysł AI", "concept_id": kwargs["concept"], "scenes": [
+                    {"photo_id": self.ids[1], "caption": "Nowa scena dla wybranej koncepcji", "duration_s": 6},
+                ],
+            }), encoding="utf-8")
             return {"scene_count": 1}
         with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
             status, _content_type, body = self.request(f"/api/project/{self.project_id}/storyboard", data={
-                "concept": 1, "title": "Alicja w bezdrożach Omanu", "force": True,
+                "concept": 3, "answers": "Jak wyglądała wycieczka?: Spokojna i słoneczna", "title": "Alicja w bezdrożach Omanu", "force": True,
             })
             self.assertEqual(status, 200)
             job = self.wait_job(json.loads(body)["job_id"])
         self.assertEqual(job["status"], "done", job.get("message"))
-        self.assertTrue(storyboard.call_args.kwargs["force"])
+        kwargs = storyboard.call_args.kwargs
+        self.assertEqual(kwargs["concept"], 3)
+        self.assertEqual(kwargs["answers"], "Jak wyglądała wycieczka?: Spokojna i słoneczna")
+        self.assertIsNone(kwargs["feedback"])
+        self.assertTrue(kwargs["force"])
         saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["title"], "Alicja w bezdrożach Omanu")
+        self.assertEqual(saved["concept_id"], 3)
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [self.ids[1]])
+        self.assertNotIn(self.ids[0], [scene["photo_id"] for scene in saved["scenes"]])
         self.assertNotIn("storyboard.json już istnieje", job["message"])
 
     def test_prepare_failure_exposes_resumable_progress(self):
