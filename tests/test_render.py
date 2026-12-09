@@ -26,6 +26,9 @@ from photo_inventory.render import (
     _credit_font_size,
     _credit_lead_gap,
     _credit_row_gap,
+    _combine_batch_plans,
+    _forced_fade_indices,
+    _split_render_plan,
     build_timeline_plan,
     inspect_image,
     layout_credits,
@@ -143,8 +146,11 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.caption_style, "cinema")
         self.assertEqual(defaults.ken_burns_zoom, 0.18)
         self.assertEqual(defaults.ken_burns_pan, 0.72)
+        self.assertEqual(defaults.ken_burns_supersample, 2)
         self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
         self.assertEqual(defaults.intro_duration_s, 3.0)
+        self.assertEqual(defaults.first_scene_fade_in_s, 1.5)
+        self.assertEqual(defaults.last_scene_fade_out_s, 2.0)
         self.assertEqual(defaults.pre_credits_black_s, 1.0)
         self.assertEqual(defaults.outro_duration_s, 3.0)
 
@@ -161,6 +167,23 @@ class RendererTests(unittest.TestCase):
         black_pause_config.write_text("render:\n  pre_credits_black_s: 1.7\n", encoding="utf-8")
         pause_settings, _profiles, _config_dir = load_render_config(black_pause_config)
         self.assertEqual(pause_settings.pre_credits_black_s, 1.7)
+
+        bracket_config = self.root / "opening-closing.yaml"
+        bracket_config.write_text(
+            "render:\n  first_scene_fade_in_s: 1.2\n  last_scene_fade_out_s: 2.4\n",
+            encoding="utf-8",
+        )
+        bracket_settings, _profiles, _config_dir = load_render_config(bracket_config)
+        self.assertEqual(bracket_settings.first_scene_fade_in_s, 1.2)
+        self.assertEqual(bracket_settings.last_scene_fade_out_s, 2.4)
+
+        supersample_config = self.root / "supersample.yaml"
+        supersample_config.write_text("render:\n  ken_burns_supersample: 3\n", encoding="utf-8")
+        supersample_settings, _profiles, _config_dir = load_render_config(supersample_config)
+        self.assertEqual(supersample_settings.ken_burns_supersample, 3)
+        supersample_config.write_text("render:\n  ken_burns_supersample: 4\n", encoding="utf-8")
+        with self.assertRaisesRegex(RenderError, "ken_burns_supersample"):
+            load_render_config(supersample_config)
 
         threaded = self.root / "threaded.yaml"
         threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
@@ -196,8 +219,8 @@ class RendererTests(unittest.TestCase):
         ]
         plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
         self.assertEqual(plan.transition_frames, 30)
-        self.assertEqual(len(plan.transitions), 5)
-        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 210, 360, 420, 600])
+        self.assertEqual(len(plan.transitions), 6)
+        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 120, 240, 390, 420, 600])
         self.assertEqual(plan.total_frames, 690)
         self.assertEqual(
             sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
@@ -205,8 +228,36 @@ class RendererTests(unittest.TestCase):
         )
         self.assertEqual(plan.duration_s, 23.0)
         self.assertEqual(plan.credits_line_count, 7)
-        self.assertEqual(plan.segments[3].kind, "pre_credits_black")
-        self.assertEqual(plan.segments[3].duration_frames / profile.fps, 2.0)
+        self.assertEqual(plan.segments[1].kind, "opening_black")
+        self.assertEqual(plan.segments[1].duration_frames / profile.fps, 1.0)
+        self.assertEqual(plan.segments[4].kind, "pre_credits_black")
+        self.assertEqual(plan.segments[4].duration_frames / profile.fps, 1.0)
+
+    def test_chunk_plans_preserve_xfade_overlaps_and_original_motion_indices(self):
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(index, self.ids[(index - 1) % 2], f"Scena {index}.", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 8)
+        ]
+        plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=8.0, credits_line_count=4)
+        batches = _split_render_plan(plan, 4)
+        self.assertEqual([(batch.start_index, batch.stop_index) for batch in batches], [(0, 4), (4, 8), (8, 12)])
+        self.assertEqual(batches[0].plan.segments[2].motion_index, 0)
+        self.assertEqual(batches[1].plan.segments[0].motion_index, 2)
+        combined, transition_indices = _combine_batch_plans(plan, batches)
+        self.assertEqual(combined.total_frames, plan.total_frames)
+        self.assertEqual(
+            sum(segment.input_frames for segment in combined.segments)
+            - combined.transition_frames * len(combined.transitions),
+            plan.total_frames,
+        )
+        self.assertEqual(transition_indices, [3, 7])
+
+        six_scene_plan = build_timeline_plan(scenes[:6], profile, RenderConfig(), credits_duration_s=8.0, credits_line_count=4)
+        six_scene_batches = _split_render_plan(six_scene_plan, 4)
+        _combined, boundary_indices = _combine_batch_plans(six_scene_plan, six_scene_batches)
+        self.assertIn(7, boundary_indices)
+        self.assertIn(7, _forced_fade_indices(six_scene_plan))
 
     def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
         image_path = self.source / "day 1.jpg"
@@ -316,7 +367,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(result["output"], str(self.project / "output_draft.mp4"))
         self.assertIn("zdjęcia pionowe: 1", output.getvalue())
         self.assertIn("Sceny: 1", output.getvalue())
-        self.assertIn("xfade INTRO → SCENA 1", output.getvalue())
+        self.assertIn("xfade INTRO → CZARNA KŁADKA OTWARCIA", output.getvalue())
         self.assertIn("Całkowity czas:", output.getvalue())
         self.assertFalse((self.project / "output_draft.mp4").exists())
         run_process.assert_not_called()
@@ -439,21 +490,25 @@ class RendererTests(unittest.TestCase):
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
         self.assertIn("zoompan=z='1+0.180000*on/", graph)
-        self.assertIn("s=7680x4320:fps=30", graph)
+        self.assertIn("s=3840x2160:fps=30", graph)
+        self.assertNotIn("s=7680x4320:fps=30", graph)
         self.assertIn("scale=1920:1080:flags=lanczos", graph)
         transitions = [
             line.split("xfade=transition=", 1)[1].split(":", 1)[0]
             for line in graph.splitlines()
             if "xfade=transition=" in line
         ]
-        self.assertEqual(transitions, ["fade", "smoothleft", "fade", "smoothright", "fade"])
+        self.assertEqual(transitions, ["fade", "fade", "fade", "fade", "fade", "smoothleft"])
+        self.assertIn("fade=t=out:st=2.200000:d=0.800000:color=black", graph)
+        self.assertIn("fade=t=in:st=0:d=1.500000:color=black", graph)
+        self.assertIn("fade=t=out:st=3.000000:d=2.000000:color=black", graph)
         self.assertEqual(graph.count("fade=t=in:st=1.150000:d=0.350000:alpha=1"), 2)
         self.assertIn("fade=t=out:st=3.500000:d=0.350000:alpha=1", graph)
         self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
         self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
-        self.assertIn("pre-credits-black", " ".join(str(item) for item in command))
-        self.assertEqual(graph.count("fps=fps=30"), 15)
-        self.assertEqual(graph.count("settb=1/30"), 15)
+        self.assertIn("pre_credits_black.png", " ".join(str(item) for item in command))
+        self.assertEqual(graph.count("fps=fps=30"), 17)
+        self.assertEqual(graph.count("settb=1/30"), 17)
 
         threaded_config = self.root / "threaded.yaml"
         threaded_config.write_text(
@@ -470,6 +525,42 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(code, 0)
         threaded_command = captured["command"]
         self.assertEqual(threaded_command[threaded_command.index("-threads:v") + 1], "4")
+
+    def test_chunked_render_uses_lossless_intermediates_and_reports_progress(self):
+        output_path = self.project / "chunked.mp4"
+        calls: list[list[str]] = []
+        callback_events: list[tuple[int, int, str]] = []
+
+        def fake_ffmpeg(command, *, check, capture_output, text):
+            calls.append(command)
+            Path(command[-1]).write_bytes(b"lossless intermediate or final mp4")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        console = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4
+        ):
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                output_path=output_path,
+                stream=console,
+                progress_callback=lambda completed, total, message: callback_events.append((completed, total, message)),
+            )
+
+        self.assertEqual(len(calls), 3)  # two small FFV1 batches, then a two-input final xfade
+        self.assertEqual(calls[0][calls[0].index("-c:v") + 1], "ffv1")
+        self.assertEqual(calls[1][calls[1].index("-c:v") + 1], "ffv1")
+        self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "libx264")
+        self.assertEqual(calls[-1].count("-i"), 2)
+        self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
+        self.assertEqual(float(calls[-1][calls[-1].index("-t") + 1]), result["duration_s"])
+        self.assertTrue(output_path.is_file())
+        self.assertIn("Renderowanie scen 1–2/2", console.getvalue())
+        self.assertIn("Łączenie segmentów i kodowanie końcowe", console.getvalue())
+        self.assertTrue(any(total == 2 and "Łączenie segmentów" in message for _done, total, message in callback_events))
+        self.assertEqual(callback_events[-1][:2], (2, 2))
 
     def test_audio_directory_is_sorted_and_track_edges_are_crossfaded(self):
         music_dir = self.root / "music"
@@ -533,6 +624,8 @@ class FfmpegIntegrationTests(unittest.TestCase):
                 "  intro_duration_s: 0.5\n"
                 "  credits_duration_s: 1.0\n"
                 "  credit_seconds_per_line: 0.1\n"
+                "  first_scene_fade_in_s: 0.2\n"
+                "  last_scene_fade_out_s: 0.2\n"
                 "  outro_duration_s: 0.5\n"
                 "  profiles:\n"
                 "    draft:\n"
@@ -545,21 +638,30 @@ class FfmpegIntegrationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             output = project / "smoke.mp4"
-            result = run_render(
-                "smoke",
-                project_dir=project,
-                config_path=config,
-                output_path=output,
-            )
+            with patch("photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4):
+                result = run_render(
+                    "smoke",
+                    project_dir=project,
+                    config_path=config,
+                    output_path=output,
+                )
             self.assertTrue(output.is_file())
             probe = subprocess.run(
-                [shutil.which("ffprobe"), "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(output)],
+                [
+                    shutil.which("ffprobe"), "-v", "error", "-count_frames",
+                    "-show_entries", "stream=nb_read_frames,r_frame_rate,duration:format=duration",
+                    "-of", "json", str(output),
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            actual_duration = float(probe.stdout.strip())
-            self.assertAlmostEqual(actual_duration, result["duration_s"], delta=0.15)
+            probe_data = json.loads(probe.stdout)
+            video_stream = next(stream for stream in probe_data["streams"] if stream.get("codec_type", "video") == "video")
+            self.assertEqual(int(video_stream["nb_read_frames"]), result["total_frames"])
+            self.assertEqual(video_stream["r_frame_rate"], "10/1")
+            self.assertAlmostEqual(float(video_stream["duration"]), result["total_frames"] / 10, delta=1e-6)
+            self.assertAlmostEqual(float(probe_data["format"]["duration"]), result["duration_s"], delta=1e-6)
 
 
 if __name__ == "__main__":

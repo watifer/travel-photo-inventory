@@ -18,7 +18,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 
@@ -67,8 +67,11 @@ class RenderConfig:
     transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
     ken_burns_zoom: float = 0.18
     ken_burns_pan: float = 0.72
+    ken_burns_supersample: int = 2
     credits_scroll_px_per_s: float = 70.0
     intro_duration_s: float = 3.0
+    first_scene_fade_in_s: float = 1.5
+    last_scene_fade_out_s: float = 2.0
     pre_credits_black_s: float = 1.0
     credits_duration_s: float = 6.0
     credit_seconds_per_line: float = 0.7
@@ -150,6 +153,7 @@ class TimelineSegment:
     duration_frames: int
     input_frames: int
     scene: RenderScene | None = None
+    motion_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +186,14 @@ class RenderPlan:
 class SegmentAsset:
     primary: Path
     secondary: Path | None = None
+    is_video: bool = False
+
+
+@dataclass(frozen=True)
+class RenderBatch:
+    start_index: int
+    stop_index: int
+    plan: RenderPlan
 
 
 def _repo_root() -> Path:
@@ -302,8 +314,11 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     transitions = _config_transitions(section)
     ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.18, 0.0, 0.5)
     ken_burns_pan = _config_float(section, "ken_burns_pan", 0.72, 0.0, 1.0)
+    ken_burns_supersample = _config_int(section, "ken_burns_supersample", 2, 1, 3)
     credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
     intro_duration_s = _config_float(section, "intro_duration_s", 3.0, 0.5, 30.0)
+    first_scene_fade_in_s = _config_float(section, "first_scene_fade_in_s", 1.5, 0.0, 30.0)
+    last_scene_fade_out_s = _config_float(section, "last_scene_fade_out_s", 2.0, 0.0, 30.0)
     pre_credits_black_s = _config_float(section, "pre_credits_black_s", 1.0, 0.1, 30.0)
     credits_duration_s = _config_float(section, "credits_duration_s", 6.0, 1.0, 120.0)
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
@@ -323,8 +338,11 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         transitions=transitions,
         ken_burns_zoom=ken_burns_zoom,
         ken_burns_pan=ken_burns_pan,
+        ken_burns_supersample=ken_burns_supersample,
         credits_scroll_px_per_s=credits_scroll_px_per_s,
         intro_duration_s=intro_duration_s,
+        first_scene_fade_in_s=first_scene_fade_in_s,
+        last_scene_fade_out_s=last_scene_fade_out_s,
         pre_credits_black_s=pre_credits_black_s,
         credits_duration_s=credits_duration_s,
         credit_seconds_per_line=credit_seconds_per_line,
@@ -980,25 +998,37 @@ def build_timeline_plan(
         raise RenderError("Po zastosowaniu --limit nie pozostały sceny do renderowania.")
     transition_frames = _round_frames(config.transition_s, profile.fps)
     specs: list[tuple[str, str, int, RenderScene | None]] = [
-        ("INTRO", "intro", _round_frames(config.intro_duration_s, profile.fps), None)
+        ("INTRO", "intro", _round_frames(config.intro_duration_s, profile.fps), None),
+        ("CZARNA KŁADKA OTWARCIA", "opening_black", transition_frames, None),
     ]
     specs.extend(
         (f"SCENA {scene.scene_order} · {scene.photo_id}", "scene", _round_frames(scene.duration_s, profile.fps), scene)
         for scene in scenes
     )
-    pre_credits_frames = _round_frames(config.pre_credits_black_s, profile.fps) + transition_frames
+    pre_credits_frames = max(_round_frames(config.pre_credits_black_s, profile.fps), transition_frames)
     specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
     specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
     specs.append(("THE END", "end", _round_frames(config.outro_duration_s, profile.fps), None))
-    if any(duration_frames <= transition_frames for _label, _kind, duration_frames, _scene in specs):
+    if any(
+        duration_frames <= transition_frames and kind not in {"opening_black", "pre_credits_black"}
+        for _label, kind, duration_frames, _scene in specs
+    ):
         raise RenderError("Każdy segment musi być dłuższy niż czas przenikania xfade.")
 
     segments: list[TimelineSegment] = []
     transitions: list[TimelineTransition] = []
     start_frame = 0
+    motion_index = 0
     for index, (label, kind, duration_frames, scene) in enumerate(specs):
         input_frames = duration_frames + transition_frames if index < len(specs) - 1 else duration_frames
-        segments.append(TimelineSegment(label, kind, start_frame, duration_frames, input_frames, scene))
+        segments.append(
+            TimelineSegment(
+                label, kind, start_frame, duration_frames, input_frames, scene,
+                motion_index if kind == "scene" else None,
+            )
+        )
+        if kind == "scene":
+            motion_index += 1
         start_frame += duration_frames
         if index < len(specs) - 1:
             transitions.append(
@@ -1015,6 +1045,107 @@ def build_timeline_plan(
         total_frames=total_frames,
         credits_line_count=credits_line_count,
     )
+
+
+def _slice_render_plan(plan: RenderPlan, start: int, stop: int) -> RenderPlan:
+    if not 0 <= start < stop <= len(plan.segments):
+        raise RenderError("Nieprawidłowy zakres paczki renderowania.")
+    source_segments = plan.segments[start:stop]
+    segments: list[TimelineSegment] = []
+    transitions: list[TimelineTransition] = []
+    start_frame = 0
+    for local_index, source in enumerate(source_segments):
+        segments.append(
+            TimelineSegment(
+                source.label,
+                source.kind,
+                start_frame,
+                source.duration_frames,
+                source.input_frames,
+                source.scene,
+                source.motion_index,
+            )
+        )
+        start_frame += source.duration_frames
+        if local_index < len(source_segments) - 1:
+            next_segment = source_segments[local_index + 1]
+            transitions.append(
+                TimelineTransition(
+                    source.label,
+                    next_segment.label,
+                    start_frame,
+                    plan.transition_frames,
+                )
+            )
+    total_frames = sum(segment.input_frames for segment in segments) - plan.transition_frames * len(transitions)
+    credits_line_count = plan.credits_line_count if any(segment.kind == "credits" for segment in segments) else 0
+    return RenderPlan(
+        profile=plan.profile,
+        segments=tuple(segments),
+        transitions=tuple(transitions),
+        transition_frames=plan.transition_frames,
+        total_frames=total_frames,
+        credits_line_count=credits_line_count,
+    )
+
+
+def _split_render_plan(plan: RenderPlan, batch_size: int) -> list[RenderBatch]:
+    if batch_size < 1:
+        raise RenderError("Rozmiar paczki renderowania musi być dodatni.")
+    return [
+        RenderBatch(start, min(start + batch_size, len(plan.segments)), _slice_render_plan(plan, start, min(start + batch_size, len(plan.segments))))
+        for start in range(0, len(plan.segments), batch_size)
+    ]
+
+
+def _combine_batch_plans(
+    source_plan: RenderPlan,
+    batches: list[RenderBatch],
+) -> tuple[RenderPlan, list[int]]:
+    segments: list[TimelineSegment] = []
+    transitions: list[TimelineTransition] = []
+    transition_indices: list[int] = []
+    start_frame = 0
+    for batch_index, batch in enumerate(batches):
+        source_segments = source_plan.segments[batch.start_index:batch.stop_index]
+        duration_frames = sum(segment.duration_frames for segment in source_segments)
+        label = f"PAKIET {batch_index + 1}"
+        segments.append(
+            TimelineSegment(
+                label,
+                "chunk",
+                start_frame,
+                duration_frames,
+                batch.plan.total_frames,
+            )
+        )
+        start_frame += duration_frames
+        if batch_index < len(batches) - 1:
+            next_label = f"PAKIET {batch_index + 2}"
+            transitions.append(
+                TimelineTransition(label, next_label, start_frame, source_plan.transition_frames)
+            )
+            transition_indices.append(batch.stop_index - 1)
+    combined = RenderPlan(
+        profile=source_plan.profile,
+        segments=tuple(segments),
+        transitions=tuple(transitions),
+        transition_frames=source_plan.transition_frames,
+        total_frames=source_plan.total_frames,
+        credits_line_count=source_plan.credits_line_count,
+    )
+    if sum(segment.input_frames for segment in segments) - combined.transition_frames * len(transitions) != combined.total_frames:
+        raise RenderError("Błąd wewnętrzny kompensacji czasu przy łączeniu paczek.")
+    return combined, transition_indices
+
+
+def _forced_fade_indices(plan: RenderPlan) -> set[int]:
+    return {
+        index
+        for index in range(len(plan.segments) - 1)
+        if plan.segments[index + 1].kind in {"opening_black", "pre_credits_black"}
+        or plan.segments[index].kind == "opening_black"
+    }
 
 
 def _within_source(project_dir: Path, source_root: Path) -> bool:
@@ -1217,6 +1348,8 @@ def _build_filter_graph(
     music: MusicPlan | None,
     config: RenderConfig,
     credits_layout: CreditsLayout,
+    transition_indices: list[int] | None = None,
+    forced_fade_indices: set[int] | None = None,
 ) -> str:
     profile = plan.profile
     width, height, fps = profile.width, profile.height, profile.fps
@@ -1229,12 +1362,22 @@ def _build_filter_graph(
         clip_labels.append(clip)
         clip_seconds = segment.input_frames / fps
         frame_count = segment.input_frames
-        if segment.kind in {"intro", "end"}:
+        if segment.kind == "chunk":
+            graph.append(
+                f"[{primary}:v]fps=fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
+                f"setsar=1,format=yuv420p,{color_metadata},settb=1/{fps}[{clip}]"
+            )
+        elif segment.kind in {"intro", "end"}:
             filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS"]
             fade_duration = min(0.8, clip_seconds / 4)
             if segment.kind == "intro":
                 filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
-                filters.append(f"fade=t=out:st={max(0.0, clip_seconds - fade_duration):.6f}:d={fade_duration:.6f}")
+                intro_end_s = segment.duration_frames / fps
+                intro_fade_out = min(0.8, intro_end_s / 3)
+                filters.append(
+                    f"fade=t=out:st={max(0.0, intro_end_s - intro_fade_out):.6f}:"
+                    f"d={intro_fade_out:.6f}:color=black"
+                )
             else:
                 filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
                 if index == len(plan.segments) - 1:
@@ -1255,7 +1398,7 @@ def _build_filter_graph(
         elif segment.kind == "scene":
             scene = segment.scene
             assert scene is not None
-            motion = index - 1  # Intro is not part of the scene motion sequence.
+            motion = segment.motion_index if segment.motion_index is not None else index - 1
             frames = max(1, frame_count - 1)
             zoom = config.ken_burns_zoom
             if motion % 2 == 0:
@@ -1263,10 +1406,9 @@ def _build_filter_graph(
             else:
                 zoom_expr = f"1+{zoom:.6f}*({frames}-on)/{frames}"
 
-            # Render the moving crop at up to 4x output resolution and then
-            # downsample with Lanczos. The cap avoids excessive working sets
-            # for 4K projects while retaining subpixel movement at every profile.
-            supersample = max(1, min(4, 7680 // width))
+            # Supersample the moving crop by the configured factor (capped at
+            # 7680 px width), then downsample with Lanczos for stable subpixels.
+            supersample = max(1, min(config.ken_burns_supersample, 7680 // width))
             output_width = width * supersample
             output_height = height * supersample
             source_width = output_width
@@ -1290,8 +1432,26 @@ def _build_filter_graph(
                 f"d=1:s={output_width}x{output_height}:fps={fps},"
                 f"scale={width}:{height}:flags=lanczos"
             )
+            scene_filters = [zoompan]
+            scene_duration_s = segment.duration_frames / fps
+            is_first_scene = motion == 0
+            is_last_scene = motion == plan.scene_count - 1
+            fade_out_end_s = scene_duration_s
+            if is_first_scene and is_last_scene:
+                first_fade = min(config.first_scene_fade_in_s, scene_duration_s)
+                last_fade = min(config.last_scene_fade_out_s, max(0.0, fade_out_end_s - first_fade))
+            else:
+                first_fade = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
+                last_fade = min(config.last_scene_fade_out_s, fade_out_end_s) if is_last_scene else 0.0
+            if first_fade > 0:
+                scene_filters.append(f"fade=t=in:st=0:d={first_fade:.6f}:color=black")
+            if last_fade > 0:
+                fade_out_start = max(0.0, fade_out_end_s - last_fade)
+                scene_filters.append(
+                    f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
+                )
             graph.append(
-                f"[{primary}:v]{zoompan},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
+                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
                 f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
             )
             caption_index = indexes[1]
@@ -1316,7 +1476,7 @@ def _build_filter_graph(
                 f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
                 f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
-        elif segment.kind == "pre_credits_black":
+        elif segment.kind in {"opening_black", "pre_credits_black"}:
             graph.append(
                 f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},"
                 f"setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
@@ -1340,16 +1500,26 @@ def _build_filter_graph(
         else:
             raise RenderError(f"Nieznany typ segmentu renderowania: {segment.kind}.")
 
+    if transition_indices is not None and len(transition_indices) != len(plan.transitions):
+        raise RenderError("Liczba indeksów przejść nie pasuje do osi czasu.")
     current = clip_labels[0]
     for transition_index, (next_clip, transition) in enumerate(zip(clip_labels[1:], plan.transitions), start=1):
         output_label = f"xf{transition_index}"
         offset_s = transition.offset_frame / fps
         duration_s = transition.duration_frames / fps
         next_segment = plan.segments[transition_index]
+        transition_cycle_index = (
+            transition_indices[transition_index - 1]
+            if transition_indices is not None
+            else transition_index - 1
+        )
+        current_segment = plan.segments[transition_index - 1]
         transition_name = (
             "fade"
-            if next_segment.kind == "pre_credits_black"
-            else config.transitions[(transition_index - 1) % len(config.transitions)]
+            if next_segment.kind in {"opening_black", "pre_credits_black"}
+            or current_segment.kind == "opening_black"
+            or (forced_fade_indices is not None and transition_cycle_index in forced_fade_indices)
+            else config.transitions[transition_cycle_index % len(config.transitions)]
         )
         graph.append(
             f"[{current}][{next_clip}]xfade=transition={transition_name}:duration={duration_s:.9f}:offset={offset_s:.9f},"
@@ -1422,6 +1592,9 @@ def build_ffmpeg_command(
     music: MusicPlan | None,
     config: RenderConfig,
     credits_layout: CreditsLayout,
+    transition_indices: list[int] | None = None,
+    forced_fade_indices: set[int] | None = None,
+    intermediate: bool = False,
 ) -> tuple[list[str], str]:
     if len(assets) != len(plan.segments):
         raise RenderError("Liczba zasobów nie pasuje do segmentów osi czasu.")
@@ -1430,7 +1603,10 @@ def build_ffmpeg_command(
     input_index = 0
     for asset in assets:
         indexes = [input_index]
-        command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.primary)])
+        if asset.is_video:
+            command.extend(["-i", str(asset.primary)])
+        else:
+            command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.primary)])
         input_index += 1
         if asset.secondary is not None:
             indexes.append(input_index)
@@ -1453,6 +1629,8 @@ def build_ffmpeg_command(
         music=music,
         config=config,
         credits_layout=credits_layout,
+        transition_indices=transition_indices,
+        forced_fade_indices=forced_fade_indices,
     )
     filter_script.parent.mkdir(parents=True, exist_ok=True)
     filter_script.write_text(graph, encoding="utf-8", newline="\n")
@@ -1464,32 +1642,48 @@ def build_ffmpeg_command(
     else:
         command.append("-an")
     profile = plan.profile
-    gop = max(1, round(profile.fps / 2))
-    command.extend(
-        [
-            "-frames:v", str(plan.total_frames),
-            "-c:v", "libx264",
-            "-profile:v", "high",
-            "-preset", profile.preset,
-            "-crf", str(profile.crf),
-            "-pix_fmt", "yuv420p",
-            "-r", str(profile.fps),
-            "-g", str(gop),
-            "-keyint_min", str(gop),
-            "-sc_threshold", "0",
-            "-flags:v", "+cgop",
-            "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-colorspace", "bt709",
-            "-fflags", "+bitexact",
-            "-map_metadata", "-1",
-            "-metadata", "creation_time=1970-01-01T00:00:00Z",
-            "-movflags", "+faststart",
-        ]
-    )
+    if intermediate:
+        command.extend(
+            [
+                "-frames:v", str(plan.total_frames),
+                "-c:v", "ffv1",
+                "-level", "3",
+                "-pix_fmt", "yuv420p",
+                "-r", str(profile.fps),
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-colorspace", "bt709",
+                "-fflags", "+bitexact",
+                "-map_metadata", "-1",
+            ]
+        )
+    else:
+        gop = max(1, round(profile.fps / 2))
+        command.extend(
+            [
+                "-frames:v", str(plan.total_frames),
+                "-c:v", "libx264",
+                "-profile:v", "high",
+                "-preset", profile.preset,
+                "-crf", str(profile.crf),
+                "-pix_fmt", "yuv420p",
+                "-r", str(profile.fps),
+                "-g", str(gop),
+                "-keyint_min", str(gop),
+                "-sc_threshold", "0",
+                "-flags:v", "+cgop",
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-colorspace", "bt709",
+                "-fflags", "+bitexact",
+                "-map_metadata", "-1",
+                "-metadata", "creation_time=1970-01-01T00:00:00Z",
+                "-movflags", "+faststart",
+            ]
+        )
     if config.threads:
         command.extend(["-threads:v", str(config.threads)])
-    if music is not None:
+    if music is not None and not intermediate:
         command.extend(
             [
                 "-c:a", "aac",
@@ -1540,8 +1734,8 @@ def _prepare_assets(
             )
             frame.close()
             assets.append(SegmentAsset(frame_path, caption_path))
-        elif segment.kind == "pre_credits_black":
-            background_path = temporary_dir / f"segment-{index:03d}-pre-credits-black.png"
+        elif segment.kind in {"opening_black", "pre_credits_black"}:
+            background_path = temporary_dir / f"segment-{index:03d}-{segment.kind}.png"
             background = Image.new("RGB", (width, height), (0, 0, 0))
             background.save(background_path, format="PNG", optimize=False)
             background.close()
@@ -1565,6 +1759,31 @@ def _prepare_assets(
     return assets
 
 
+
+_DIRECT_RENDER_SEGMENT_LIMIT = 12
+_RENDER_BATCH_SIZE = 4
+
+
+def _execute_ffmpeg(command: list[str], *, stage: str) -> None:
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        if (
+            result.returncode != 0
+            and "filter_complex" in (result.stderr or "")
+            and "Unrecognized option" in (result.stderr or "")
+            and "-/filter_complex" in command
+        ):
+            compatible_command = list(command)
+            compatible_command[compatible_command.index("-/filter_complex")] = "-filter_complex_script"
+            result = subprocess.run(compatible_command, check=False, capture_output=True, text=True)
+    except OSError as exc:
+        raise RenderError(f"Nie udało się uruchomić ffmpeg ({stage}).") from exc
+    if result.returncode != 0:
+        detail = [line.rstrip() for line in (result.stderr or "").splitlines() if line.strip()]
+        message = "\n".join(detail[-20:]) if detail else "brak szczegółów"
+        raise RenderError(f"ffmpeg zakończył pracę błędem podczas etapu `{stage}`:\n{message}")
+
+
 def run_render(
     project_id: str,
     *,
@@ -1578,7 +1797,9 @@ def run_render(
     dry_run: bool = False,
     force: bool = False,
     stream: TextIO | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
+    """Render a project; progress_callback receives (completed_scenes, total_scenes, message)."""
     output_stream = stream or sys.stdout
     slug = _safe_project_id(project_id)
     ffmpeg, ffprobe = _require_binaries()
@@ -1648,9 +1869,16 @@ def run_render(
         }
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def report_progress(message: str, completed_scenes: int) -> None:
+        print(message, file=output_stream, flush=True)
+        if progress_callback is not None:
+            progress_callback(completed_scenes, len(scenes), message)
+
     try:
         with tempfile.TemporaryDirectory(prefix="photo-inventory-render-") as temporary:
             temporary_dir = Path(temporary)
+            report_progress(f"Przygotowywanie zasobów dla {len(scenes)} scen...", 0)
             assets = _prepare_assets(
                 plan,
                 title=title,
@@ -1661,42 +1889,88 @@ def run_render(
                 font_path=font_path,
                 temporary_dir=temporary_dir,
             )
-            filter_script = temporary_dir / "filter_complex.txt"
-            descriptor, temp_name = tempfile.mkstemp(
-                prefix=f".{output_file.stem}.render-", suffix=".mp4", dir=output_file.parent
-            )
-            os.close(descriptor)
-            temp_output = Path(temp_name)
-            temp_output.unlink()
-            command, _graph = build_ffmpeg_command(
-                ffmpeg,
-                temp_output,
-                filter_script,
-                plan,
-                assets,
-                music=music,
-                config=config,
-                credits_layout=credits_layout,
-            )
-            try:
-                result = subprocess.run(command, check=False, capture_output=True, text=True)
-                if (
-                    result.returncode != 0
-                    and "filter_complex" in (result.stderr or "")
-                    and "Unrecognized option" in (result.stderr or "")
-                    and "-/filter_complex" in command
-                ):
-                    # FFmpeg releases before file-backed option syntax used this
-                    # equivalent flag for loading the graph from a script file.
-                    compatible_command = list(command)
-                    compatible_command[compatible_command.index("-/filter_complex")] = "-filter_complex_script"
-                    result = subprocess.run(compatible_command, check=False, capture_output=True, text=True)
-            except OSError as exc:
-                raise RenderError("Nie udało się uruchomić ffmpeg.") from exc
-            if result.returncode != 0:
-                detail = [line.rstrip() for line in (result.stderr or "").splitlines() if line.strip()]
-                message = "\n".join(detail[-20:]) if detail else "brak szczegółów"
-                raise RenderError(f"ffmpeg zakończył pracę błędem:\n{message}")
+            temp_output: Path
+            if len(plan.segments) > _DIRECT_RENDER_SEGMENT_LIMIT:
+                batches = _split_render_plan(plan, _RENDER_BATCH_SIZE)
+                chunk_paths: list[Path] = []
+                completed_scenes = 0
+                for batch_number, batch in enumerate(batches, start=1):
+                    batch_segments = plan.segments[batch.start_index:batch.stop_index]
+                    batch_scene_count = sum(segment.kind == "scene" for segment in batch_segments)
+                    if batch_scene_count:
+                        first_scene = completed_scenes + 1
+                        last_scene = completed_scenes + batch_scene_count
+                        stage = f"Renderowanie scen {first_scene}–{last_scene}/{len(scenes)} (pakiet {batch_number}/{len(batches)})..."
+                    else:
+                        stage = f"Renderowanie plansz końcowych (pakiet {batch_number}/{len(batches)})..."
+                    report_progress(stage, completed_scenes)
+                    chunk_path = temporary_dir / f"render-batch-{batch_number:03d}.mkv"
+                    batch_filter = temporary_dir / f"filter-batch-{batch_number:03d}.txt"
+                    batch_assets = assets[batch.start_index:batch.stop_index]
+                    batch_command, _batch_graph = build_ffmpeg_command(
+                        ffmpeg,
+                        chunk_path,
+                        batch_filter,
+                        batch.plan,
+                        batch_assets,
+                        music=None,
+                        config=config,
+                        credits_layout=credits_layout,
+                        transition_indices=list(range(batch.start_index, batch.stop_index - 1)),
+                        intermediate=True,
+                    )
+                    _execute_ffmpeg(batch_command, stage=stage)
+                    if not chunk_path.is_file() or chunk_path.stat().st_size == 0:
+                        raise RenderError(f"ffmpeg nie utworzył prawidłowego pliku pośredniego dla {stage}.")
+                    chunk_paths.append(chunk_path)
+                    completed_scenes += batch_scene_count
+                    report_progress(f"Pakiet {batch_number}/{len(batches)} gotowy — {completed_scenes}/{len(scenes)} scen.", completed_scenes)
+
+                combine_stage = "Łączenie segmentów i kodowanie końcowe..."
+                report_progress(combine_stage, completed_scenes)
+                combined_plan, transition_indices = _combine_batch_plans(plan, batches)
+                combined_assets = [SegmentAsset(path, is_video=True) for path in chunk_paths]
+                filter_script = temporary_dir / "filter-final.txt"
+                descriptor, temp_name = tempfile.mkstemp(
+                    prefix=f".{output_file.stem}.render-", suffix=".mp4", dir=output_file.parent
+                )
+                os.close(descriptor)
+                temp_output = Path(temp_name)
+                temp_output.unlink()
+                command, _graph = build_ffmpeg_command(
+                    ffmpeg,
+                    temp_output,
+                    filter_script,
+                    combined_plan,
+                    combined_assets,
+                    music=music,
+                    config=config,
+                    credits_layout=credits_layout,
+                    transition_indices=transition_indices,
+                    forced_fade_indices=_forced_fade_indices(plan),
+                )
+                _execute_ffmpeg(command, stage=combine_stage)
+            else:
+                report_progress(f"Renderowanie {len(scenes)} scen i kodowanie końcowe...", 0)
+                filter_script = temporary_dir / "filter_complex.txt"
+                descriptor, temp_name = tempfile.mkstemp(
+                    prefix=f".{output_file.stem}.render-", suffix=".mp4", dir=output_file.parent
+                )
+                os.close(descriptor)
+                temp_output = Path(temp_name)
+                temp_output.unlink()
+                command, _graph = build_ffmpeg_command(
+                    ffmpeg,
+                    temp_output,
+                    filter_script,
+                    plan,
+                    assets,
+                    music=music,
+                    config=config,
+                    credits_layout=credits_layout,
+                )
+                _execute_ffmpeg(command, stage="render i kodowanie końcowe")
+
             if not temp_output.is_file() or temp_output.stat().st_size == 0:
                 raise RenderError("ffmpeg nie utworzył prawidłowego pliku tymczasowego MP4.")
             if output_file.exists() and not force:
@@ -1707,6 +1981,7 @@ def run_render(
                 raise RenderError(
                     f"Nie można zastąpić pliku MP4 {output_file.name}; zamknij go w odtwarzaczu lub innym programie i spróbuj ponownie."
                 ) from exc
+            report_progress(f"Render zakończony — {len(scenes)}/{len(scenes)} scen.", len(scenes))
     finally:
         # If FFmpeg failed, do not leave a partial output beside the project.
         try:
