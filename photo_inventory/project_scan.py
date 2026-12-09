@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,9 @@ from PIL import Image, ImageOps
 from . import core
 
 MANIFEST_SCHEMA = "photo-story-manifest-v1"
+MOMENTS_SCHEMA = "photo-moments-v1"
+DEFAULT_MOMENT_GAP_MINUTES = 60
+DEFAULT_BURST_GAP_SECONDS = 90
 SUPPORTED_STORY_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".heic", ".heif"})
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 HASH_CHUNK_SIZE = 1024 * 1024
@@ -78,6 +82,8 @@ def _ensure_private_project_dir(project_dir: Path) -> None:
         project_dir / "manifest.json",
         project_dir / "vision_notes.json",
         project_dir / "storyboard.json",
+        project_dir / "moments.json",
+        project_dir / "story_concepts.json",
         project_dir / "previews" / ("a" * 12 + ".jpg"),
     )
     for candidate in sentinel_paths:
@@ -135,6 +141,100 @@ def _taken_at(metadata: dict[str, Any]) -> str | None:
         hours, minutes = (int(part) for part in offset[1:].split(":"))
         parsed = parsed.replace(tzinfo=timezone(sign * timedelta(hours=hours, minutes=minutes)))
     return parsed.isoformat()
+
+
+def _taken_timestamp(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def build_moments(
+    photos: list[dict[str, Any]],
+    *,
+    gap_minutes: int = DEFAULT_MOMENT_GAP_MINUTES,
+    burst_gap_seconds: int = DEFAULT_BURST_GAP_SECONDS,
+) -> dict[str, Any]:
+    """Group a flat or nested scan into time moments and short adjacent bursts."""
+    if isinstance(gap_minutes, bool) or not isinstance(gap_minutes, int) or not 5 <= gap_minutes <= 360:
+        raise ValueError("moment_gap_minutes musi mieścić się w zakresie 5–360 minut.")
+    if isinstance(burst_gap_seconds, bool) or not isinstance(burst_gap_seconds, int) or not 1 <= burst_gap_seconds <= 600:
+        raise ValueError("burst_gap_seconds musi mieścić się w zakresie 1–600 sekund.")
+
+    dated = [photo for photo in photos if _taken_timestamp(photo.get("taken_at")) is not None]
+    undated = [photo for photo in photos if _taken_timestamp(photo.get("taken_at")) is None]
+    dated.sort(key=lambda photo: (_taken_timestamp(photo.get("taken_at")) or 0, photo["relative_path"].casefold(), photo["relative_path"]))
+    groups: list[tuple[str, list[dict[str, Any]]]] = []
+    current: list[dict[str, Any]] = []
+    previous_time: float | None = None
+    for photo in dated:
+        taken = _taken_timestamp(photo.get("taken_at"))
+        if current and previous_time is not None and taken is not None and taken - previous_time > gap_minutes * 60:
+            groups.append(("dated", current))
+            current = []
+        current.append(photo)
+        previous_time = taken
+    if current:
+        groups.append(("dated", current))
+
+    # EXIF-free files are never assigned guessed dates. Keep known folder groups
+    # together; a flat undated folder remains one explicitly unknown moment.
+    undated_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for photo in sorted(undated, key=lambda item: (item["relative_path"].casefold(), item["relative_path"])):
+        parent = str(Path(photo["relative_path"]).parent).replace("\\", "/")
+        undated_by_parent.setdefault(parent, []).append(photo)
+    groups.extend(("undated", group) for _parent, group in sorted(undated_by_parent.items()))
+
+    episodes: list[dict[str, Any]] = []
+    photo_to_moment: dict[str, str] = {}
+    for moment_index, (kind, members) in enumerate(groups, start=1):
+        moment_id = f"moment-{moment_index:03d}"
+        members = sorted(members, key=lambda item: (
+            _taken_timestamp(item.get("taken_at")) if kind == "dated" else None,
+            item["relative_path"].casefold(), item["relative_path"],
+        ))
+        bursts: list[list[dict[str, Any]]] = []
+        for photo in members:
+            taken = _taken_timestamp(photo.get("taken_at")) if kind == "dated" else None
+            previous = bursts[-1][-1] if bursts else None
+            previous_taken = _taken_timestamp(previous.get("taken_at")) if previous else None
+            if not bursts or (kind == "dated" and taken is not None and previous_taken is not None and taken - previous_taken > burst_gap_seconds):
+                bursts.append([photo])
+            else:
+                bursts[-1].append(photo)
+        burst_payload = []
+        alternatives: dict[str, list[str]] = {}
+        for burst_index, burst in enumerate(bursts, start=1):
+            burst_id = f"{moment_id}-burst-{burst_index:02d}"
+            ids = [photo["photo_id"] for photo in burst]
+            burst_payload.append({"burst_id": burst_id, "photo_ids": ids})
+            for photo in burst:
+                photo_to_moment[photo["photo_id"]] = moment_id
+                alternatives[photo["photo_id"]] = [neighbor for neighbor in ids if neighbor != photo["photo_id"]]
+        moments = [photo.get("taken_at") for photo in members if photo.get("taken_at")]
+        episodes.append({
+            "moment_id": moment_id,
+            "kind": kind,
+            "taken_at_start": members[0].get("taken_at") if moments else None,
+            "taken_at_end": members[-1].get("taken_at") if moments else None,
+            "photo_ids": [photo["photo_id"] for photo in members],
+            "bursts": burst_payload,
+            "alternatives": alternatives,
+        })
+    return {
+        "schema_version": MOMENTS_SCHEMA,
+        "moment_gap_minutes": gap_minutes,
+        "burst_gap_seconds": burst_gap_seconds,
+        "episodes": episodes,
+        "photo_to_moment": photo_to_moment,
+        "vision_photo_ids": [],
+    }
 
 
 def _gps_payload(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -330,6 +430,7 @@ def scan_project(
     *,
     project_dir: str | os.PathLike[str] | None = None,
     gallery_state_path: str | os.PathLike[str] | None = None,
+    moment_gap_minutes: int = DEFAULT_MOMENT_GAP_MINUTES,
 ) -> dict[str, Any]:
     slug = safe_project_id(project_id)
     source_root = Path(source_dir).expanduser().resolve(strict=True)
@@ -425,6 +526,7 @@ def scan_project(
         for record in records
     )
     failed_previews = sum(record["preview_status"] == "failed" for record in records)
+    moments = build_moments(records, gap_minutes=moment_gap_minutes)
     manifest = {
         "schema_version": MANIFEST_SCHEMA,
         "project_id": slug,
@@ -437,8 +539,10 @@ def scan_project(
             "unsupported_heic_count": unsupported_heif,
             "failed_preview_count": failed_previews,
             "gallery_place_labels_loaded": len(place_labels),
+            "moment_count": len(moments["episodes"]),
         },
         "warnings": [warning for warning in (gallery_warning, heif_note if unsupported_heif else None) if warning],
     }
+    _atomic_write_json(target_dir / "moments.json", moments)
     _atomic_write_json(target_dir / "manifest.json", manifest)
     return manifest

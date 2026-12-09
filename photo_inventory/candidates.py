@@ -14,7 +14,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 from . import core
 
@@ -354,6 +354,100 @@ img{{display:block;width:100%;height:240px;object-fit:contain;background:#e9edf1
 <p class="summary">{_esc(f"Pozycje: {len(rows)} · Aktywne: {active_count} · Nieaktualne: {stale_count} · {dup_summary}")}</p>
 {duplicates_section}
 <div class="grid">{content}</div></main></body></html>'''
+
+
+def _technical_photo_score(path: Path) -> float:
+    """Fast local sharpness/exposure proxy for balanced Vision preselections."""
+    try:
+        with Image.open(path) as original:
+            image = ImageOps.exif_transpose(original).convert("L")
+            try:
+                image.thumbnail((192, 144), Image.Resampling.LANCZOS)
+                stats = ImageStat.Stat(image)
+                mean = stats.mean[0]
+                spread = stats.stddev[0]
+                edges = image.filter(ImageFilter.FIND_EDGES)
+                try:
+                    edge = ImageStat.Stat(edges).mean[0]
+                finally:
+                    edges.close()
+                # Reward detail and contrast; gently penalize near-black/near-white exposure.
+                exposure_penalty = abs(mean - 128.0) / 128.0
+                return edge * 1.8 + spread * 0.15 - exposure_penalty * 12.0
+            finally:
+                image.close()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return float("-inf")
+
+
+def select_vision_candidates(
+    photos: list[dict[str, Any]],
+    moments: dict[str, Any] | None,
+    *,
+    max_photos: int,
+    preview_root: Path,
+) -> list[dict[str, Any]]:
+    """Select technically strong, burst-diverse photos evenly across moments."""
+    if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
+        raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
+    if max_photos == 0 or max_photos >= len(photos):
+        return list(photos)
+    by_id = {photo["photo_id"]: photo for photo in photos}
+    episodes = (moments or {}).get("episodes", [])
+    queues: list[list[dict[str, Any]]] = []
+    seen: set[str] = set()
+    for episode in episodes if isinstance(episodes, list) else []:
+        if not isinstance(episode, dict):
+            continue
+        burst_groups = episode.get("bursts", [])
+        burst_queues: list[list[dict[str, Any]]] = []
+        for burst in burst_groups if isinstance(burst_groups, list) else []:
+            ids = burst.get("photo_ids", []) if isinstance(burst, dict) else []
+            members = [by_id[photo_id] for photo_id in ids if photo_id in by_id and photo_id not in seen]
+            for photo in members:
+                seen.add(photo["photo_id"])
+            members.sort(key=lambda photo: (
+                -_technical_photo_score(preview_root / f"{photo['photo_id']}.jpg"),
+                str(photo.get("relative_path", "")).casefold(),
+                str(photo.get("relative_path", "")),
+            ))
+            if members:
+                burst_queues.append(members)
+        # Interleave bursts so repeated near-identical frames do not dominate.
+        episode_queue: list[dict[str, Any]] = []
+        depth = 0
+        while any(depth < len(queue) for queue in burst_queues):
+            for queue in burst_queues:
+                if depth < len(queue):
+                    episode_queue.append(queue[depth])
+            depth += 1
+        if episode_queue:
+            queues.append(episode_queue)
+    leftovers = [photo for photo in photos if photo["photo_id"] not in seen]
+    leftovers.sort(key=lambda photo: (
+        -_technical_photo_score(preview_root / f"{photo['photo_id']}.jpg"),
+        str(photo.get("relative_path", "")).casefold(),
+        str(photo.get("relative_path", "")),
+    ))
+    if leftovers:
+        queues.append(leftovers)
+
+    if len(queues) > max_photos:
+        # If even one-per-moment exceeds the budget, sample moments across the
+        # full timeline rather than biasing selection toward the beginning.
+        positions = [min(len(queues) - 1, int((index + 0.5) * len(queues) / max_photos)) for index in range(max_photos)]
+        return [queues[position][0] for position in positions]
+
+    selected: list[dict[str, Any]] = []
+    depth = 0
+    while len(selected) < max_photos and any(depth < len(queue) for queue in queues):
+        for queue in queues:
+            if len(selected) >= max_photos:
+                break
+            if depth < len(queue):
+                selected.append(queue[depth])
+        depth += 1
+    return selected
 
 
 def run_candidates(source_dir: str | os.PathLike[str], output_dir: str | os.PathLike[str], report_name: str = "photo_candidates") -> tuple[Path, Path]:

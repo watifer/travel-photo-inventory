@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, TextIO
 
@@ -485,8 +485,8 @@ def _load_project(
             raise RenderError("scene_order musi być dodatnie i unikalne.")
         if not isinstance(photo_id, str) or photo_id not in photo_ids or photo_id in seen_scene_photos:
             raise RenderError(f"Storyboard wskazuje nieznane lub powtórzone photo_id: {photo_id!r}.")
-        if not isinstance(caption, str) or not caption.strip() or len(caption.strip()) > 500:
-            raise RenderError(f"Brak prawidłowego caption dla sceny {order}.")
+        if not isinstance(caption, str) or len(caption.strip()) > 500:
+            raise RenderError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= 120:
             raise RenderError(f"duration_s dla sceny {order} musi być większe od 0 i nie większe niż 120.")
         seen_orders.add(order)
@@ -1453,28 +1453,35 @@ def _build_filter_graph(
                 f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={frame_count},"
                 f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
             )
-            caption_index = indexes[1]
-            transition_s = plan.transition_frames / fps
-            scene_duration_s = segment.duration_frames / fps
-            caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
-            caption_start_s = transition_s + caption_margin_s
-            caption_end_s = scene_duration_s - caption_margin_s
-            caption_window_s = caption_end_s - caption_start_s
-            if caption_window_s <= 0:
-                graph.append(f"[{caption_index}:v]format=rgba,colorchannelmixer=aa=0[caption{index}]")
-            else:
-                fade_duration = min(0.35, caption_window_s / 2)
-                fade_out_start = caption_end_s - fade_duration
+            if len(indexes) > 1:
+                caption_index = indexes[1]
+                transition_s = plan.transition_frames / fps
+                scene_duration_s = segment.duration_frames / fps
+                caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
+                caption_start_s = transition_s + caption_margin_s
+                caption_end_s = scene_duration_s - caption_margin_s
+                caption_window_s = caption_end_s - caption_start_s
+                if caption_window_s <= 0:
+                    graph.append(f"[{caption_index}:v]format=rgba,colorchannelmixer=aa=0[caption{index}]")
+                else:
+                    fade_duration = min(0.35, caption_window_s / 2)
+                    fade_out_start = caption_end_s - fade_duration
+                    graph.append(
+                        f"[{caption_index}:v]format=rgba,fade=t=in:st={caption_start_s:.6f}:d={fade_duration:.6f}:alpha=1,"
+                        f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
+                    )
                 graph.append(
-                    f"[{caption_index}:v]format=rgba,fade=t=in:st={caption_start_s:.6f}:d={fade_duration:.6f}:alpha=1,"
-                    f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
+                    f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
+                    f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
+                    f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
+                    f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
                 )
-            graph.append(
-                f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
-                f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
-                f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
-                f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
-            )
+            else:
+                # A silent visual-breath scene has no caption PNG or overlay input.
+                graph.append(
+                    f"[base{index}]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
+                    f"trim=end_frame={frame_count}[{clip}]"
+                )
         elif segment.kind in {"opening_black", "pre_credits_black"}:
             graph.append(
                 f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={frame_count},"
@@ -1722,16 +1729,18 @@ def _prepare_assets(
             frame = prepare_scene_frame(segment.scene.image_path, width, height, config.portrait_background)
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
-            caption_path = temporary_dir / f"segment-{index:03d}-caption.png"
-            render_caption_png(
-                segment.scene.caption,
-                caption_path,
-                width=width,
-                height=height,
-                font_path=font_path,
-                style=config.caption_style,
-                background_image=frame,
-            )
+            caption_path = None
+            if segment.scene.caption.strip():
+                caption_path = temporary_dir / f"segment-{index:03d}-caption.png"
+                render_caption_png(
+                    segment.scene.caption,
+                    caption_path,
+                    width=width,
+                    height=height,
+                    font_path=font_path,
+                    style=config.caption_style,
+                    background_image=frame,
+                )
             frame.close()
             assets.append(SegmentAsset(frame_path, caption_path))
         elif segment.kind in {"opening_black", "pre_credits_black"}:
@@ -1784,6 +1793,27 @@ def _execute_ffmpeg(command: list[str], *, stage: str) -> None:
         raise RenderError(f"ffmpeg zakończył pracę błędem podczas etapu `{stage}`:\n{message}")
 
 
+def _pace_transition_seconds(storyboard_path: Path, config_path: str | os.PathLike[str] | None) -> float | None:
+    try:
+        storyboard = _load_json(storyboard_path, description="storyboard.json")
+    except RenderError:
+        return None
+    pace = storyboard.get("pace")
+    transitions = {"spokojne": 1.2, "naturalne": 1.0, "dynamiczne": 0.7}
+    if pace not in transitions:
+        return None
+    selected_config = Path(config_path).expanduser() if config_path is not None else _repo_root() / "config.yaml"
+    if selected_config.is_file():
+        try:
+            raw = _load_yaml(selected_config, description=selected_config.name)
+            render_values = raw.get("render", {}) if isinstance(raw, dict) else {}
+            if isinstance(render_values, dict) and "transition_s" in render_values:
+                return None
+        except RenderError:
+            return None
+    return transitions[pace]
+
+
 def run_render(
     project_id: str,
     *,
@@ -1815,6 +1845,9 @@ def run_render(
     if not folder.is_dir():
         raise RenderError("--project-dir musi wskazywać istniejący katalog projektu.")
     photos, storyboard_scenes, source_root, title = _load_project(slug, folder)
+    pace_transition = _pace_transition_seconds(folder / "storyboard.json", config_path)
+    if pace_transition is not None:
+        config = replace(config, transition_s=pace_transition)
     scenes = _inspect_scenes(storyboard_scenes, photos, source_root, limit=limit)
     credits = load_credits(credits_path, config)
     subtitle, year = _title_metadata(config, credits)

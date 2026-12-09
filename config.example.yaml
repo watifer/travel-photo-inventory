@@ -15,7 +15,14 @@ retry_max_delay_s: 16.0
 vision_max_output_tokens: 8192
 storyboard_max_output_tokens: 16384
 
-# Cel liczby scen Etapu B. Wartości CLI --min-scenes/--max-scenes je nadpisują.
+# Vision AI: 150 kadrów preselekcjonowanych technicznie i równomiernie z epizodów;
+# 0 analizuje wszystkie zdjęcia. CLI --max-vision-photos nadpisuje tę wartość.
+max_vision_photos: 150
+
+# Tempo bazowe storyboardu; CLI ai storyboard --pace może je nadpisać.
+pace: naturalne # spokojne | naturalne | dynamiczne
+
+# Cel liczby scen Etapu B2 (bezpieczny limit: 65). CLI nadpisuje te wartości.
 # Gdy zdjęć jest mniej niż minimum, dolna granica jest automatycznie obniżana.
 min_scenes: 25
 max_scenes: 35
@@ -28,7 +35,7 @@ render:
   # font_path: "C:/Windows/Fonts/segoeui.ttf" # opcjonalnie; domyślnie auto-wyszukiwanie
   subtitle: ""
   year: ""
-  transition_s: 1.0
+  # transition_s: 1.0 # opcjonalne jawne nadpisanie tempa storyboardu
   transitions: [fade, smoothleft, fade, smoothright] # cyklicznie stosowane przejścia xfade
   ken_burns_zoom: 0.18 # zakres zoomu: 1.00–1.18; dozwolone 0.0–0.5
   ken_burns_pan: 0.72 # zakres ujęcia w osi ruchu; dozwolone 0.0–1.0

@@ -14,12 +14,15 @@ from unittest.mock import patch
 from PIL import Image
 
 from photo_inventory.ai.client import AiError, call_with_retry
+from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA
 from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
-from photo_inventory.cli import main
+from photo_inventory.cli import _configure_utf8_streams, main
+from photo_inventory.candidates import select_vision_candidates
 from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISION_NOTES_SCHEMA,
     api_metadata,
+    run_concepts,
     run_describe,
     run_list_models,
     run_storyboard,
@@ -161,6 +164,44 @@ class ProjectScanTests(unittest.TestCase):
         self.assertIsNone(_safe_place_label("23.12345, 56.65432"))
         self.assertIsNone(_safe_place_label(r"C:\Photos\Oman"))
 
+    def test_flat_scan_groups_timestamps_bursts_and_undated_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "flat", root / "project"
+            source.mkdir()
+            dates = {
+                "IMG_001.jpg": "2026:07:01 10:00:00",
+                "IMG_002.jpg": "2026:07:01 10:00:30",
+                "IMG_003.jpg": "2026:07:01 12:00:00",
+                "IMG_004.jpg": None,
+            }
+            for index, name in enumerate(dates):
+                image = Image.new("RGB", (40 + index, 25), (index * 40, 70, 120))
+                image.save(source / name, format="JPEG")
+                image.close()
+
+            def metadata(path, *_args):
+                return {
+                    "dimensions": {"width_px": 40, "height_px": 25},
+                    "exif_orientation": 1,
+                    "orientation": "landscape",
+                    "exif_datetime": {"value": dates[path.name], "timezone": None},
+                    "gps": {"status": "brak"},
+                    "read_status": "ok",
+                    "read_error": None,
+                }
+
+            with patch("photo_inventory.project_scan.core._inspect_photo", side_effect=metadata):
+                manifest = scan_project(source, "flat-trip", project_dir=project, moment_gap_minutes=60)
+            moments = json.loads((project / "moments.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["summary"]["moment_count"], 3)
+            self.assertEqual(len(moments["episodes"]), 3)
+            first_burst_ids = moments["episodes"][0]["bursts"][0]["photo_ids"]
+            self.assertEqual(len(first_burst_ids), 2)
+            self.assertEqual(len(moments["episodes"][0]["alternatives"][first_burst_ids[0]]), 1)
+            self.assertEqual(moments["episodes"][-1]["kind"], "undated")
+            self.assertEqual(len(moments["episodes"][-1]["photo_ids"]), 1)
+
 
 class AiPipelineTests(unittest.TestCase):
     def setUp(self):
@@ -195,6 +236,70 @@ class AiPipelineTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_large_candidate_pool_is_balanced_across_moments_and_bursts(self):
+        photos = []
+        episodes = []
+        for episode_index in range(6):
+            ids = []
+            bursts = []
+            for burst_index in range(5):
+                burst_ids = []
+                for frame_index in range(10):
+                    index = episode_index * 50 + burst_index * 10 + frame_index + 1
+                    photo_id = f"{index:012x}"
+                    ids.append(photo_id)
+                    burst_ids.append(photo_id)
+                    photos.append({"photo_id": photo_id, "relative_path": f"IMG_{index:04d}.jpg"})
+                bursts.append({"burst_id": f"m{episode_index}-b{burst_index}", "photo_ids": burst_ids})
+            episodes.append({"moment_id": f"m{episode_index}", "photo_ids": ids, "bursts": bursts})
+        with patch("photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16) % 97)):
+            selected = select_vision_candidates(photos, {"episodes": episodes}, max_photos=60, preview_root=self.project / "previews")
+        selected_ids = {photo["photo_id"] for photo in selected}
+        self.assertEqual(len(selected), 60)
+        self.assertEqual(len(selected_ids), 60)
+        per_episode = [sum(photo_id in selected_ids for photo_id in episode["photo_ids"]) for episode in episodes]
+        self.assertEqual(per_episode, [10] * 6)
+        for episode in episodes:
+            burst_counts = [sum(photo_id in selected_ids for photo_id in burst["photo_ids"]) for burst in episode["bursts"]]
+            self.assertTrue(all(count > 0 for count in burst_counts))
+
+        one_photo_moments = [{"moment_id": f"one-{i}", "photo_ids": [photo["photo_id"]], "bursts": [{"photo_ids": [photo["photo_id"]]}]} for i, photo in enumerate(photos)]
+        with patch("photo_inventory.candidates._technical_photo_score", return_value=1.0):
+            spread = select_vision_candidates(photos, {"episodes": one_photo_moments}, max_photos=10, preview_root=self.project / "previews")
+        spread_indexes = [int(photo["photo_id"], 16) for photo in spread]
+        self.assertEqual(len(spread), 10)
+        self.assertGreater(spread_indexes[0], 1)
+        self.assertLess(spread_indexes[-1], 300)
+        self.assertTrue(all(right - left >= 20 for left, right in zip(spread_indexes, spread_indexes[1:])))
+
+    def test_facts_are_optional_and_plain_notes_do_not_require_fact_tags(self):
+        empty = load_film_facts()
+        self.assertEqual(empty.text, "")
+        self.assertEqual(empty.ids, frozenset())
+        blank_file = self.root / "blank-facts.md"
+        blank_file.write_text("\n", encoding="utf-8")
+        self.assertEqual(load_film_facts(blank_file).text, "")
+        self.assertEqual(resolve_topic_tone(empty, None, None), ("osobista opowieść z podróży", "naturalny, lekki i rzeczowy"))
+        notes = self.root / "ordinary-notes.txt"
+        notes.write_text("W drodze zgubiliśmy parasol.\nPogoda zmieniała się co godzinę.", encoding="utf-8")
+        loose = load_film_facts(notes)
+        self.assertEqual(loose.text, "W drodze zgubiliśmy parasol.\nPogoda zmieniała się co godzinę.")
+        self.assertEqual(loose.ids, frozenset())
+
+    def test_cli_streams_are_reconfigured_to_utf8_when_supported(self):
+        class FakeStream:
+            def __init__(self):
+                self.calls = []
+
+            def reconfigure(self, **kwargs):
+                self.calls.append(kwargs)
+
+        stdout, stderr = FakeStream(), FakeStream()
+        with patch("photo_inventory.cli.sys.stdout", stdout), patch("photo_inventory.cli.sys.stderr", stderr):
+            _configure_utf8_streams()
+        self.assertEqual(stdout.calls, [{"encoding": "utf-8", "errors": "replace"}])
+        self.assertEqual(stderr.calls, [{"encoding": "utf-8", "errors": "replace"}])
 
     def test_local_dotenv_key_precedes_environment_and_environment_is_fallback(self):
         dotenv_path = self.root / ".env"
@@ -234,10 +339,15 @@ class AiPipelineTests(unittest.TestCase):
     def test_scene_count_settings_are_loaded_and_order_checked(self):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
+        self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
         invalid = self.root / "invalid-scene-config.yaml"
         invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
             load_ai_config(invalid)
+        unsafe = self.root / "unsafe-scene-config.yaml"
+        unsafe.write_text("model: models/mock-model\nmax_scenes: 66\n", encoding="utf-8")
+        with self.assertRaisesRegex(AiError, "max_scenes.*65"):
+            load_ai_config(unsafe)
 
     def write_project(self, count: int = 1, *, with_vision_notes: bool = False) -> list[str]:
         previews = self.project / "previews"
@@ -311,6 +421,35 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
         self.assertIn(ids[0], output.getvalue())
 
+    def test_describe_preselects_large_pool_and_persists_same_moment_alternatives(self):
+        ids = self.write_project(12)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16))
+        ):
+            result = run_describe(
+                "test-project",
+                config_path=self.config,
+                project_dir=self.project,
+                max_vision_photos=4,
+                execute=True,
+                client=fake,
+                sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+        sent_ids = [
+            json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            for part in fake.models.calls[0]["contents"]
+            if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+        ]
+        self.assertEqual(len(sent_ids), 4)
+        self.assertEqual(result["completed_count"], 4)
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(moments["vision_photo_ids"], sent_ids)
+        alternatives = moments["episodes"][0]["alternatives"]
+        self.assertTrue(alternatives[sent_ids[0]])
+        self.assertEqual(len(alternatives[sent_ids[0]]), 11)
+
     def test_describe_saves_each_batch_and_resumes_after_failure(self):
         ids = self.write_project(11)
 
@@ -377,16 +516,19 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("rodzinna podróż", prompt)
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
-            self.assertIn("Twórz podpisy lekkie, naturalne i dowcipne", prompt)
-            self.assertIn("Nie wymyślaj ani nie dopowiadaj żadnych faktów", prompt)
-            self.assertIn("dokładnie temu wpisowi vision_notes", prompt)
-            self.assertIn("3.5–6.0 sekundy proporcjonalnie do długości caption", prompt)
+            self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
+            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            self.assertIn("nie przenoś detali między zdjęciami", prompt)
+            self.assertIn("25–35% caption równych pustemu stringowi", prompt)
             self.assertNotIn("latitude_decimal_degrees", prompt)
             self.assertNotIn("longitude_decimal_degrees", prompt)
             self.assertNotIn("relative_path", prompt)
             self.assertNotIn("source_root", prompt)
-            payload = json.loads(prompt.split("Dane wejściowe JSON:\n", 1)[1])
-            self.assertEqual(set(payload), {"topic", "tone", "facts_md", "vision_notes"})
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            self.assertEqual(set(payload), {
+                "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
+                "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
+            })
             self.assertEqual(set(payload["vision_notes"][0]), {
                 "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes"
             })
@@ -435,6 +577,95 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("https://", preview)
         self.assertNotIn("<script", preview.lower())
 
+    def test_concepts_storyboard_answers_feedback_and_visual_breath_round_trip(self):
+        ids = self.write_project(1, with_vision_notes=True)
+        caption_schema = STORYBOARD_RESPONSE_SCHEMA["properties"]["scenes"]["items"]["properties"]["caption"]
+        self.assertEqual(caption_schema["minLength"], 0)
+        concepts_response = {
+            "questions": ["Jak nazywał się widoczny targ?"],
+            "concepts": [
+                {"id": index, "working_title": f"Koncepcja {index}", "narrative_approach": "Chronologiczny spacer. Zaczynamy szeroko. Potem zaglądamy w detale."}
+                for index in (1, 2, 3)
+            ],
+        }
+        concepts_client = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=json.dumps(concepts_response)))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            concept_result = run_concepts(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=concepts_client, stream=io.StringIO(),
+            )
+        self.assertEqual(concept_result["concept_count"], 3)
+        self.assertTrue((self.project / "story_concepts.json").is_file())
+
+        prompts = []
+        def story_response(kwargs, call):
+            prompt = kwargs["contents"]
+            prompts.append(prompt)
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            if call == 1:
+                self.assertEqual(payload["selected_concept"]["id"], 2)
+                self.assertIn("Targ przy rzece", payload["answers_to_questions"])
+                caption, duration = "", 2.8
+            else:
+                self.assertEqual(payload["user_feedback"], "mniej patosu")
+                self.assertEqual(payload["existing_storyboard_to_revise"]["scenes"][0]["caption"], "")
+                caption, duration = "Spokojny kadr przy straganach.", 4.0
+            return SimpleNamespace(text=json.dumps({
+                "title": "Ulica i światło",
+                "scenes": [{
+                    "scene_order": 1, "photo_id": ids[0], "caption": caption,
+                    "duration_s": duration, "uncertain": False, "facts_used": [],
+                }],
+            }))
+
+        storyboard_client = FakeClient(story_response)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            first = run_storyboard(
+                "test-project", config_path=self.config, project_dir=self.project,
+                concept=2, answers="Targ przy rzece", pace="dynamiczne",
+                min_scenes=1, max_scenes=1, execute=True, client=storyboard_client,
+                stream=io.StringIO(),
+            )
+            self.assertEqual(first["pace"], "dynamiczne")
+            initial = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(initial["scenes"][0]["caption"], "")
+            self.assertEqual(initial["pace"], "dynamiczne")
+            preview = (self.project / "storyboard_preview.html").read_text(encoding="utf-8")
+            self.assertIn("[bez napisu — oddech wizualny]", preview)
+            revised = run_storyboard(
+                "test-project", config_path=self.config, project_dir=self.project,
+                feedback="mniej patosu", pace="naturalne", min_scenes=1, max_scenes=1,
+                execute=True, client=storyboard_client, stream=io.StringIO(),
+            )
+        self.assertEqual(revised["scene_count"], 1)
+        self.assertIn("existing_storyboard_to_revise", prompts[1])
+        self.assertEqual(len(storyboard_client.models.calls), 2)
+
+    def test_storyboard_accepts_ordinary_freeform_notes(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        notes_path = self.root / "story-notes.txt"
+        notes_text = "W górach mocno wiało.\nZgubiliśmy parasol, ale wszyscy się śmiali."
+        notes_path.write_text(notes_text, encoding="utf-8")
+
+        def response(kwargs, _call):
+            prompt = kwargs["contents"]
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            self.assertEqual(payload["facts_md"], notes_text)
+            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            return SimpleNamespace(text=json.dumps({
+                "title": "Wiatr w górach",
+                "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],
+            }))
+
+        fake = FakeClient(response)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", facts_path=notes_path, config_path=self.config,
+                project_dir=self.project, min_scenes=1, max_scenes=1,
+                execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(result["scene_count"], 1)
+
     def test_storyboard_scene_targets_are_configurable_and_scale_to_photo_count(self):
         self.write_project(2, with_vision_notes=True)
         output = io.StringIO()
@@ -464,9 +695,12 @@ class AiPipelineTests(unittest.TestCase):
                 "--facts", str(self.facts),
                 "--min-scenes", "2",
                 "--max-scenes", "4",
+                "--answers", "Widzieliśmy stary most.",
+                "--pace", "dynamiczne",
             ])
         self.assertEqual(status, 0)
         self.assertIn("Docelowa liczba scen: 2–4", output.getvalue())
+        self.assertIn("Tempo: dynamiczne", output.getvalue())
 
     def test_existing_storyboard_is_not_overwritten_without_force_or_api_call(self):
         self.write_project(1, with_vision_notes=True)

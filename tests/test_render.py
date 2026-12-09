@@ -28,6 +28,7 @@ from photo_inventory.render import (
     _credit_row_gap,
     _combine_batch_plans,
     _forced_fade_indices,
+    _pace_transition_seconds,
     _split_render_plan,
     build_timeline_plan,
     inspect_image,
@@ -210,6 +211,20 @@ class RendererTests(unittest.TestCase):
         md_credits = load_credits(markdown, defaults)
         self.assertEqual((md_credits.subtitle, md_credits.year), ("Światło i droga", "2027"))
         self.assertEqual(md_credits.sections[0].lines, ("Stare miasto",))
+
+    def test_storyboard_pace_sets_default_transition_but_respects_custom_config(self):
+        storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        storyboard["pace"] = "dynamiczne"
+        (self.project / "storyboard.json").write_text(json.dumps(storyboard), encoding="utf-8")
+        default_config = self.root / "pace-default.yaml"
+        default_config.write_text("render:\n  profiles:\n    draft:\n      fps: 30\n", encoding="utf-8")
+        self.assertEqual(_pace_transition_seconds(self.project / "storyboard.json", default_config), 0.7)
+        explicit_config = self.root / "pace-explicit.yaml"
+        explicit_config.write_text("render:\n  transition_s: 1.4\n", encoding="utf-8")
+        self.assertIsNone(_pace_transition_seconds(self.project / "storyboard.json", explicit_config))
+        explicit_default = self.root / "pace-explicit-default.yaml"
+        explicit_default.write_text("render:\n  transition_s: 1.0\n", encoding="utf-8")
+        self.assertIsNone(_pace_transition_seconds(self.project / "storyboard.json", explicit_default))
 
     def test_timeline_compensates_exactly_for_each_xfade_overlap(self):
         profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
@@ -589,6 +604,31 @@ class RendererTests(unittest.TestCase):
         self.assertIn("Łączenie segmentów i kodowanie końcowe", console.getvalue())
         self.assertTrue(any(total == 2 and "Łączenie segmentów" in message for _done, total, message in callback_events))
         self.assertEqual(callback_events[-1][:2], (2, 2))
+
+    def test_blank_caption_skips_caption_asset_and_overlay(self):
+        storyboard_path = self.project / "storyboard.json"
+        storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        storyboard["scenes"][0]["caption"] = "   \t"
+        storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        captured = {}
+
+        def fake_ffmpeg(command, *, check, capture_output, text):
+            captured["command"] = command
+            script = Path(command[command.index("-/filter_complex") + 1])
+            captured["graph"] = script.read_text(encoding="utf-8")
+            Path(command[-1]).write_bytes(b"mp4")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+            run_render(
+                "render-test", project_dir=self.project, config_path=self.config,
+                output_path=self.project / "visual-breath.mp4", stream=io.StringIO(),
+            )
+        graph = captured["graph"]
+        self.assertIn("[base2]fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
+        self.assertNotIn("[base2][caption2]overlay", graph)
+        self.assertEqual(graph.count("overlay=x=0"), 1)
+        self.assertNotIn("segment-002-caption.png", " ".join(captured["command"]))
 
     def test_audio_directory_is_sorted_and_track_edges_are_crossfaded(self):
         music_dir = self.root / "music"
