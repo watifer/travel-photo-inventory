@@ -1364,11 +1364,11 @@ def _build_filter_graph(
         frame_count = segment.input_frames
         if segment.kind == "chunk":
             graph.append(
-                f"[{primary}:v]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
-                f"setpts=PTS-STARTPTS,trim=end_frame={frame_count},{color_metadata}[{clip}]"
+                f"[{primary}:v]setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},setsar=1,"
+                f"format=yuv420p,trim=end_frame={frame_count},{color_metadata}[{clip}]"
             )
         elif segment.kind in {"intro", "end"}:
-            filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS"]
+            filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps=fps={fps},trim=end_frame={frame_count}"]
             fade_duration = min(0.8, clip_seconds / 4)
             if segment.kind == "intro":
                 filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
@@ -1384,7 +1384,6 @@ def _build_filter_graph(
                     fade_duration = min(0.8, segment.duration_frames / fps / 4)
                     filters.append(f"fade=t=out:st={max(0.0, segment.duration_frames / fps - fade_duration):.6f}:d={fade_duration:.6f}")
             filters.extend([
-                "setpts=PTS-STARTPTS",
                 "setsar=1",
                 "format=yuv420p",
                 color_metadata,
@@ -1427,10 +1426,10 @@ def _build_filter_graph(
                 x_expr = "(iw-ow/zoom)*0.5"
                 y_expr = f"(ih-oh/zoom)*({start:.6f}+{delta:.6f}*{progress})"
             zoompan = (
-                f"scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+                f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
                 f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
                 f"d=1:s={output_width}x{output_height}:fps={fps},"
-                f"scale={width}:{height}:flags=lanczos"
+                f"scale={width}:{height}:flags=lanczos,fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p"
             )
             scene_filters = [zoompan]
             scene_duration_s = segment.duration_frames / fps
@@ -1451,7 +1450,7 @@ def _build_filter_graph(
                     f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
                 )
             graph.append(
-                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
+                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={frame_count},"
                 f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
             )
             caption_index = indexes[1]
@@ -1472,20 +1471,20 @@ def _build_filter_graph(
                 )
             graph.append(
                 f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
-                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
                 f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
                 f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
         elif segment.kind in {"opening_black", "pre_credits_black"}:
             graph.append(
-                f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},"
-                f"setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={frame_count},"
+                f"setsar=1,format=yuv420p,{color_metadata},"
                 f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f},fps=fps={fps},"
                 f"trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
         elif segment.kind == "credits":
             credits_index = indexes[1]
-            graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS[creditbg{index}]")
+            graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={frame_count}[creditbg{index}]")
             # Begin exactly below the frame, and finish with the full transparent
             # credits canvas above it at the scheduled end of this segment.
             scroll_duration_s = segment.duration_frames / fps
@@ -1493,7 +1492,7 @@ def _build_filter_graph(
             graph.append(
                 f"[{credits_index}:v]format=rgba[credittext{index}];"
                 f"[creditbg{index}][credittext{index}]overlay=x=(W-w)/2:y='{y}':eval=frame:shortest=1,"
-                f"trim=end_frame={frame_count},setpts=PTS-STARTPTS,setsar=1,format=yuv420p,{color_metadata},"
+                f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
                 f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
                 f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
             )
@@ -1523,7 +1522,7 @@ def _build_filter_graph(
         )
         graph.append(
             f"[{current}][{next_clip}]xfade=transition={transition_name}:duration={duration_s:.9f}:offset={offset_s:.9f},"
-            f"fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS,"
+            f"setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
             f"{color_metadata}[{output_label}]"
         )
         current = output_label

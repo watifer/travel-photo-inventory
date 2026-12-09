@@ -489,6 +489,19 @@ class RendererTests(unittest.TestCase):
         graph = captured["graph"]
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
+        self.assertIn("setpts=PTS-STARTPTS,scale=3840:2160", graph)
+        self.assertIn("d=1:s=3840x2160:fps=30,scale=1920:1080:flags=lanczos,fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
+        scene_source = next(line for line in graph.splitlines() if "zoompan=" in line)
+        self.assertLess(scene_source.index("setpts=PTS-STARTPTS"), scene_source.index("zoompan="))
+        scene_output = next(line for line in graph.splitlines() if "overlay=x=0" in line)
+        self.assertNotIn("setpts=PTS-STARTPTS", scene_output)
+        canonical_xfade_output = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
+        self.assertEqual(graph.count(canonical_xfade_output), 6)
+        self.assertEqual(graph.count(canonical_xfade_output), graph.count("xfade=transition="))
+        self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", graph)
+        for filter_chain in graph.splitlines():
+            if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
+                self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
         self.assertIn("zoompan=z='1+0.180000*on/", graph)
         self.assertIn("s=3840x2160:fps=30", graph)
         self.assertNotIn("s=7680x4320:fps=30", graph)
@@ -507,8 +520,8 @@ class RendererTests(unittest.TestCase):
         self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
         self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
         self.assertIn("pre_credits_black.png", " ".join(str(item) for item in command))
-        self.assertEqual(graph.count("fps=fps=30"), 17)
-        self.assertEqual(graph.count("settb=1/30"), 17)
+        self.assertEqual(graph.count("fps=fps=30"), 21)
+        self.assertEqual(graph.count("settb=1/30"), 19)
 
         threaded_config = self.root / "threaded.yaml"
         threaded_config.write_text(
@@ -557,10 +570,18 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "libx264")
         self.assertEqual(calls[-1].count("-i"), 3)
         final_graph = graphs[-1]
-        cfr_normalization = "fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS"
+        cfr_normalization = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
         self.assertIn(f"[0:v]{cfr_normalization},trim=", final_graph)
         self.assertIn(f"[1:v]{cfr_normalization},trim=", final_graph)
         self.assertEqual(final_graph.count(cfr_normalization), 5)  # three inputs plus two successive xfade outputs
+        self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", final_graph)
+        for batch_graph in graphs:
+            self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", batch_graph)
+            for filter_chain in batch_graph.splitlines():
+                if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
+                    self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
+        for batch_graph in graphs[:-1]:
+            self.assertEqual(batch_graph.count(cfr_normalization), batch_graph.count("xfade=transition="))
         self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
         self.assertEqual(float(calls[-1][calls[-1].index("-t") + 1]), result["duration_s"])
         self.assertTrue(output_path.is_file())
