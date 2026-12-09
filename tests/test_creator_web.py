@@ -135,6 +135,7 @@ class CreatorWebTests(unittest.TestCase):
         self.assertTrue(image)
         status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
         self.assertEqual(json.loads(body)["photos"][0]["photo_id"], self.ids[1])
+        self.assertIn("similar_photos", json.loads(body))
         status, _type, body = self.request(f"/api/project/{self.project_id}/scene", data={"action": "update", "index": 0, "duration_s": 7, "caption": "Nad morzem"})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["total_duration_s"], 7)
@@ -147,6 +148,68 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn(status, {400, 404})
         with self.assertRaises(ValueError):
             self.app._project_dir("../outside")
+
+    def test_alternatives_have_same_burst_and_local_similar_groups_with_burst_context(self):
+        extra_ids = ["000000000003", "000000000004", "000000000005"]
+        manifest = self.app._manifest(self.project)
+        for index, photo_id in enumerate(extra_ids, start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({
+                "photo_id": photo_id, "relative_path": f"day{index}/frame.jpg",
+                "preview_path": f"previews/{photo_id}.jpg", "taken_at": None,
+            })
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "morning", "photo_ids": self.ids, "bursts": [{"burst_id": "morning-burst", "photo_ids": self.ids}]},
+            {"moment_id": "evening", "photo_ids": extra_ids[:2], "bursts": [{"burst_id": "evening-burst", "photo_ids": extra_ids[:2]}]},
+            {"moment_id": "city", "photo_ids": extra_ids[2:], "bursts": [{"burst_id": "city-burst", "photo_ids": [extra_ids[2]]}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Widać rodzinę spacerującą po piaszczystych wydmach na pustyni."},
+            {"photo_id": extra_ids[0], "vision_notes": "Piaszczyste wydmy na pustyni o zachodzie słońca."},
+            {"photo_id": extra_ids[2], "vision_notes": "Jasne mury miasta i ludzie na ulicy."},
+        ]})
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
+        similar_ids = [photo["photo_id"] for photo in response["similar_photos"]]
+        self.assertIn(extra_ids[0], similar_ids)
+        self.assertIn(extra_ids[1], similar_ids, "A burst representative's description should enrich its sibling frame")
+        self.assertNotIn(self.ids[0], similar_ids)
+        self.assertNotIn(self.ids[1], similar_ids)
+        self.assertNotIn(extra_ids[2], similar_ids)
+        self.assertEqual(response["similar_photos"], sorted(response["similar_photos"], key=lambda photo: -photo["similarity"]))
+
+    def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn(".alt-panel{grid-column:1/-1", html)
+        self.assertIn("alt-panel-head", html)
+        self.assertIn("Ten sam moment", html)
+        self.assertIn("Podobny temat / kadr", html)
+        self.assertIn("max-height:92vh", html)
+        self.assertIn("max-height:62vh", html)
+        self.assertIn("Zamknij alternatywy", html)
+        self.assertIn("sceneNumberForPhoto", html)
+        self.assertIn("sceneEditInFlight=false", html)
+        self.assertIn("el.dataset.conflictDisabled==='true'", html)
+        self.assertIn("Nie udało się zapisać zmiany", html)
+        self.assertIn("Nie udało się wczytać alternatyw", html)
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/scene", data={
+            "action": "add", "photo_id": self.ids[0], "index": 0, "caption": "",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("Każda scena musi wskazywać inne zdjęcie".encode(), body)
+
+    def test_narrator_mode_is_saved_and_validated_in_creator_state(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"narrator_mode": "we"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["narrator_mode"], "we")
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"narrator_mode": "random"})
+        self.assertEqual(status, 400)
+        self.assertIn("narrator_mode".encode(), body)
 
     def test_project_creation_is_backgrounded_and_originals_remain_read_only(self):
         source = self.root / "source"
@@ -415,13 +478,13 @@ class CreatorWebTests(unittest.TestCase):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        self.assertIn("flex:0 0 190px", html)
-        self.assertIn("width:174px;height:124px", html)
-        self.assertIn("img.onclick=e=>{e.preventDefault();e.stopPropagation();openLightbox", html)
+        self.assertIn(".alt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))", html)
+        self.assertIn("img.onclick=event=>{event.preventDefault();event.stopPropagation();const actions=used?", html)
         self.assertIn("function openLightbox(photoId,label,actions=null)", html)
         self.assertIn("function closePhotoLightbox()", html)
         self.assertIn("lightboxPrimaryAction", html)
-        self.assertIn("add.onclick=e=>{e.preventDefault();e.stopPropagation();addPhotoToStoryboard", html)
+        self.assertIn("replace.onclick=event=>{event.preventDefault();event.stopPropagation();replaceAlternative", html)
+        self.assertIn("add.onclick=event=>{event.preventDefault();event.stopPropagation();addPhotoToStoryboard", html)
 
     def test_original_photo_path_and_system_open_endpoint(self):
         path = self.app.original_photo_path(self.project_id, self.ids[0])

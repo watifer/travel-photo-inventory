@@ -584,6 +584,8 @@ def _print_storyboard_plan(
     user_context: bool = False,
     ordering_mode: str = "auto",
     focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    narrator_voice: str = "impersonal",
 ) -> None:
     if execute:
         print("TRYB EXECUTE — jawnie zezwolono na wywołanie Gemini API dla tego etapu.", file=stream)
@@ -604,6 +606,7 @@ def _print_storyboard_plan(
     else:
         print("Notatki użytkownika: brak; scenariusz ma opierać się wyłącznie na zdjęciach.", file=stream)
     print(f"Preferowany układ: {ordering_mode}" + (f" · bohater: {focus_person}" if focus_person else ""), file=stream)
+    print(f"Narracja: {narrator_mode} → {narrator_voice} · {_narrator_guidance(narrator_voice)}", file=stream)
     print(f"Zdjęcia/vision_notes: {len(vision_notes)}.", file=stream)
     for index, photo in enumerate(vision_notes, start=1):
         print(f"  [{index}/{len(vision_notes)}] {json.dumps(photo, ensure_ascii=False)}", file=stream)
@@ -632,7 +635,11 @@ def _story_prompt(
     moments: dict[str, Any] | None = None,
     ordering_mode: str = "auto",
     focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    narrator_voice: str | None = None,
+    participants: str | None = None,
 ) -> str:
+    narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
     pace_guidance = {
         "spokojne": "podpisane 5.5–6.5 s, bez podpisu około 4.5 s, przejście 1.2 s; pełniejsze zdania",
         "naturalne": "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s, przejście 1.0 s",
@@ -651,6 +658,9 @@ def _story_prompt(
         "pace": pace,
         "ordering_mode": ordering_mode,
         "focus_person": focus_person,
+        "narrator_mode": narrator_mode,
+        "narrator_voice": narrator_voice,
+        "people_present": participants or "",
     }
     action = (
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
@@ -663,6 +673,7 @@ def _story_prompt(
         "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
         "Nazwy miejsc, fakty i kontekst jawnie podane przez użytkownika w answers_to_questions lub user_feedback są wiarygodnymi notatkami i wolno używać ich w podpisach nawet bez facts_md. Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw, osób ani faktów. "
         "Preferowany układ historii: auto proponuje różne ujęcia chronologiczne, tematyczne i skupione na klimacie/ludziach; chronological trzyma się czasu zdjęć; thematic grupuje tematy; person prowadzi narrację wokół focus_person. Zachowaj wskazaną preferencję. "
+        "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
         'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
         "Kadr bez podpisu trwa krócej. W całym filmie najwyżej 1–2 mosty narracyjne, tylko gdy kolejne zdjęcia naturalnie do siebie pasują; wzorzec: "
@@ -740,6 +751,29 @@ def _vision_notes_with_burst_ids(
     ]
 
 
+NARRATOR_MODES = {"auto", "we", "i", "impersonal"}
+
+
+def _resolve_narrator_mode(narrator_mode: str | None, participants: str | None) -> str:
+    mode = narrator_mode or "auto"
+    if not isinstance(mode, str) or mode not in NARRATOR_MODES:
+        raise AiError("--narrator musi być auto, we, i albo impersonal.")
+    if mode != "auto":
+        return mode
+    names = [part.strip() for part in re.split(r"\s*(?:,|;|&|\+|\bi\b|\boraz\b|\band\b)\s*", participants or "", flags=re.IGNORECASE) if part.strip()]
+    if not names:
+        return "impersonal"
+    return "we" if len(names) >= 2 else "i"
+
+
+def _narrator_guidance(mode: str) -> str:
+    return {
+        "we": "Narruj konsekwentnie w pierwszej osobie liczby mnogiej: my, nas, nam, nasze. Bohatera wskazanego w focus_person nazywaj po imieniu w ramach wspólnej historii; nigdy nie przeskakuj na ja.",
+        "i": "Narruj konsekwentnie w pierwszej osobie liczby pojedynczej: ja, mnie, mój. Nie przechodź na my.",
+        "impersonal": "Prowadź film bezosobowo i filmowo; nie używaj zaimków ja ani my i nie sugeruj osobistego narratora.",
+    }[mode]
+
+
 def _validate_story_preferences(ordering_mode: str, focus_person: str | None) -> tuple[str, str | None]:
     if ordering_mode not in ORDERING_MODES:
         raise AiError("--ordering musi być auto, chronological, thematic albo person.")
@@ -787,6 +821,8 @@ def run_concepts(
     project_dir: str | Path | None = None,
     ordering_mode: str = "auto",
     focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    participants: str | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -795,6 +831,9 @@ def run_concepts(
 ) -> dict[str, Any]:
     output = stream or sys.stdout
     ordering_mode, focus_person = _validate_story_preferences(ordering_mode, focus_person)
+    if participants is not None and (not isinstance(participants, str) or len(participants) > 180):
+        raise AiError("Pole Kto był ma nieprawidłowy lub przekracza 180 znaków.")
+    narrator_voice = _resolve_narrator_mode(narrator_mode, participants)
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
     _manifest, all_photos = _read_manifest(slug, folder)
@@ -817,6 +856,10 @@ def run_concepts(
         "vision_notes": vision_notes,
         "ordering_mode": ordering_mode,
         "focus_person": focus_person,
+        "narrator_mode": narrator_mode,
+        "narrator_voice": narrator_voice,
+        "people_present": participants or "",
+        "narrator_guidance": _narrator_guidance(narrator_voice),
         "ordering_guidance": (
             "Zaproponuj 3 różne ujęcia: chronologiczne, tematyczne oraz skupione na klimacie/ludziach."
             if ordering_mode == "auto" else f"Preferuj układ {ordering_mode} i różnicuj same koncepcje narracyjne."
@@ -995,6 +1038,8 @@ def run_storyboard(
     pace: str | None = None,
     ordering_mode: str | None = None,
     focus_person: str | None = None,
+    narrator_mode: str | None = None,
+    participants: str | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -1037,6 +1082,15 @@ def run_storyboard(
         saved_focus = existing_storyboard.get("focus_person")
         focus_person = saved_focus if isinstance(saved_focus, str) else None
     ordering_mode, focus_person = _validate_story_preferences(ordering_mode, focus_person)
+    if narrator_mode is None:
+        inherited_narrator = existing_storyboard.get("narrator_mode") if feedback_text and existing_storyboard else None
+        narrator_mode = inherited_narrator if inherited_narrator in NARRATOR_MODES else "auto"
+    if participants is None and feedback_text and existing_storyboard:
+        saved_participants = existing_storyboard.get("participants")
+        participants = saved_participants if isinstance(saved_participants, str) else None
+    if participants is not None and (not isinstance(participants, str) or len(participants) > 180):
+        raise AiError("Pole Kto był ma nieprawidłowy lub przekracza 180 znaków.")
+    narrator_voice = _resolve_narrator_mode(narrator_mode, participants)
 
     effective_concept = concept
     if feedback_text and effective_concept is None and existing_storyboard is not None:
@@ -1105,6 +1159,8 @@ def run_storyboard(
         user_context=bool(answer_text or feedback_text),
         ordering_mode=ordering_mode,
         focus_person=focus_person,
+        narrator_mode=narrator_mode,
+        narrator_voice=narrator_voice,
     )
     print(f"Tempo: {selected_pace}.", file=output)
     if not execute:
@@ -1142,6 +1198,9 @@ def run_storyboard(
         moments=moments,
         ordering_mode=ordering_mode,
         focus_person=focus_person,
+        narrator_mode=narrator_mode,
+        narrator_voice=narrator_voice,
+        participants=participants,
     )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
@@ -1163,6 +1222,9 @@ def run_storyboard(
     storyboard["concept_id"] = effective_concept
     storyboard["ordering_mode"] = ordering_mode
     storyboard["focus_person"] = focus_person
+    storyboard["narrator_mode"] = narrator_mode
+    storyboard["narrator_voice"] = narrator_voice
+    storyboard["participants"] = participants or ""
     if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)

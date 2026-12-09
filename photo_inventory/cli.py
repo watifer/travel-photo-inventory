@@ -149,6 +149,8 @@ def _ai_main(argv: list[str]) -> int:
     concepts.add_argument("--facts", help="Opcjonalny plik zwykłych notatek lub faktów z [F1].")
     concepts.add_argument("--ordering", choices=("auto", "chronological", "thematic", "person"), default="auto")
     concepts.add_argument("--focus-person", help="Opcjonalny opis bohatera dla układu person.")
+    concepts.add_argument("--narrator", choices=("auto", "we", "i", "impersonal"), default="auto", help="Spójny podmiot narracji (domyślnie auto).")
+    concepts.add_argument("--participants", help="Osoby z pola ‘Kto był’ do wyboru narracji auto.")
     concepts.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     concepts.add_argument("--force", action="store_true", help="Pozwala zastąpić istniejące story_concepts.json.")
 
@@ -167,6 +169,8 @@ def _ai_main(argv: list[str]) -> int:
     storyboard.add_argument("--pace", choices=("spokojne", "naturalne", "dynamiczne"), help="Tempo filmu (domyślnie z config.yaml lub naturalne).")
     storyboard.add_argument("--ordering", choices=("auto", "chronological", "thematic", "person"), default=None)
     storyboard.add_argument("--focus-person", help="Opcjonalny opis bohatera dla układu person.")
+    storyboard.add_argument("--narrator", choices=("auto", "we", "i", "impersonal"), default=None, help="Spójny podmiot narracji; --feedback domyślnie zachowuje poprzedni wybór.")
+    storyboard.add_argument("--participants", help="Osoby z pola ‘Kto był’ do wyboru narracji auto.")
     storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
 
@@ -206,6 +210,8 @@ def _ai_main(argv: list[str]) -> int:
                 project_dir=args.project_dir,
                 ordering_mode=args.ordering,
                 focus_person=args.focus_person,
+                narrator_mode=args.narrator,
+                participants=args.participants,
                 execute=args.execute,
                 force=args.force,
             )
@@ -225,6 +231,8 @@ def _ai_main(argv: list[str]) -> int:
                 pace=args.pace,
                 ordering_mode=args.ordering,
                 focus_person=args.focus_person,
+                narrator_mode=args.narrator,
+                participants=args.participants,
                 execute=args.execute,
                 force=args.force,
             )

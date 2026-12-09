@@ -739,7 +739,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(set(payload), {
                 "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
                 "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
-                "ordering_mode", "focus_person",
+                "ordering_mode", "focus_person", "narrator_mode", "narrator_voice", "people_present",
             })
             self.assertEqual(set(payload["vision_notes"][0]), {
                 "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
@@ -805,6 +805,10 @@ class AiPipelineTests(unittest.TestCase):
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
             self.assertEqual(payload["ordering_mode"], "auto")
+            self.assertEqual(payload["narrator_mode"], "auto")
+            self.assertEqual(payload["narrator_voice"], "we")
+            self.assertEqual(payload["people_present"], "Ania i Tomek")
+            self.assertIn("pierwszej osobie liczby mnogiej", payload["narrator_guidance"])
             self.assertIn("3 różne ujęcia", payload["ordering_guidance"])
             return SimpleNamespace(text=json.dumps(concepts_response))
 
@@ -812,6 +816,7 @@ class AiPipelineTests(unittest.TestCase):
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             concept_result = run_concepts(
                 "test-project", config_path=self.config, project_dir=self.project,
+                narrator_mode="auto", participants="Ania i Tomek",
                 execute=True, client=concepts_client, stream=io.StringIO(),
             )
         self.assertEqual(concept_result["concept_count"], 3)
@@ -828,12 +833,19 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertIn("Gdańsku", payload["answers_to_questions"])
                 self.assertEqual(payload["ordering_mode"], "person")
                 self.assertEqual(payload["focus_person"], "Ania")
+                self.assertEqual(payload["narrator_mode"], "auto")
+                self.assertEqual(payload["narrator_voice"], "we")
+                self.assertEqual(payload["people_present"], "Ania i Tomek")
+                self.assertIn("nigdy nie przeskakuj na ja", prompt)
                 self.assertIn("wolno używać ich w podpisach nawet bez facts_md", prompt)
                 caption, duration = "", 2.8
             else:
                 self.assertEqual(payload["user_feedback"], "mniej patosu, scena w Gdańsku")
                 self.assertEqual(payload["ordering_mode"], "person")
                 self.assertEqual(payload["focus_person"], "Ania")
+                self.assertEqual(payload["narrator_mode"], "auto")
+                self.assertEqual(payload["narrator_voice"], "we")
+                self.assertEqual(payload["people_present"], "Ania i Tomek")
                 self.assertEqual(payload["existing_storyboard_to_revise"]["scenes"][0]["caption"], "")
                 self.assertEqual(payload["pace"], "dynamiczne")
                 self.assertEqual(payload["selected_concept"]["id"], 2)
@@ -851,7 +863,7 @@ class AiPipelineTests(unittest.TestCase):
             first = run_storyboard(
                 "test-project", config_path=self.config, project_dir=self.project,
                 concept=2, answers="Targ przy rzece w Gdańsku", pace="dynamiczne",
-                ordering_mode="person", focus_person="Ania",
+                ordering_mode="person", focus_person="Ania", narrator_mode="auto", participants="Ania i Tomek",
                 min_scenes=1, max_scenes=1, execute=True, client=storyboard_client,
                 stream=io.StringIO(),
             )
@@ -873,6 +885,45 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(revised_storyboard["concept_id"], 2)
         self.assertIn("existing_storyboard_to_revise", prompts[1])
         self.assertEqual(len(storyboard_client.models.calls), 2)
+
+    def test_narrator_modes_are_passed_into_stage_b2_generation_prompts(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        cases = [
+            ("auto", "Ania i Tomek", "we"),
+            ("auto", "Ania", "i"),
+            ("auto", "", "impersonal"),
+            ("we", "Ania", "we"),
+            ("i", "Ania i Tomek", "i"),
+            ("impersonal", "Ania", "impersonal"),
+        ]
+        for setting, participants, expected_voice in cases:
+            def response(kwargs, _call):
+                prompt = kwargs["contents"]
+                payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+                self.assertEqual(payload["narrator_mode"], setting)
+                self.assertEqual(payload["narrator_voice"], expected_voice)
+                self.assertEqual(payload["people_present"], participants)
+                self.assertIn("Podmiot narracji przez cały film ma być identyczny", prompt)
+                if expected_voice == "we":
+                    self.assertIn("pierwszej osobie liczby mnogiej", prompt)
+                elif expected_voice == "i":
+                    self.assertIn("pierwszej osobie liczby pojedynczej", prompt)
+                else:
+                    self.assertIn("bezosobowo i filmowo", prompt)
+                return SimpleNamespace(text=json.dumps({
+                    "title": "Jedna spójna opowieść",
+                    "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Kadr.", "duration_s": 4, "uncertain": False, "facts_used": []}],
+                }))
+
+            fake = FakeClient(response)
+            with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+                result = run_storyboard(
+                    "test-project", config_path=self.config, project_dir=self.project,
+                    narrator_mode=setting, participants=participants,
+                    min_scenes=1, max_scenes=1, execute=True, force=True,
+                    client=fake, stream=io.StringIO(),
+                )
+            self.assertEqual(result["scene_count"], 1)
 
     def test_storyboard_accepts_ordinary_freeform_notes(self):
         photo_ids = self.write_project(1, with_vision_notes=True)
@@ -968,10 +1019,13 @@ class AiPipelineTests(unittest.TestCase):
                 "--max-scenes", "4",
                 "--answers", "Widzieliśmy stary most.",
                 "--pace", "dynamiczne",
+                "--narrator", "we",
+                "--participants", "Ania i Tomek",
             ])
         self.assertEqual(status, 0)
         self.assertIn("Docelowa liczba scen: 2–4", output.getvalue())
         self.assertIn("Tempo: dynamiczne", output.getvalue())
+        self.assertIn("Narracja: we → we", output.getvalue())
 
     def test_existing_storyboard_is_not_overwritten_without_force_or_api_call(self):
         self.write_project(1, with_vision_notes=True)
