@@ -149,7 +149,7 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app._project_dir("../outside")
 
-    def test_alternatives_have_same_burst_and_local_similar_groups_with_burst_context(self):
+    def test_alternatives_require_explicit_description_and_limit_to_one_per_burst(self):
         extra_ids = ["000000000003", "000000000004", "000000000005"]
         manifest = self.app._manifest(self.project)
         for index, photo_id in enumerate(extra_ids, start=3):
@@ -175,11 +175,44 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
         similar_ids = [photo["photo_id"] for photo in response["similar_photos"]]
         self.assertIn(extra_ids[0], similar_ids)
-        self.assertIn(extra_ids[1], similar_ids, "A burst representative's description should enrich its sibling frame")
+        self.assertNotIn(extra_ids[1], similar_ids, "An inherited burst description must not make an undescribed sibling eligible")
         self.assertNotIn(self.ids[0], similar_ids)
         self.assertNotIn(self.ids[1], similar_ids)
         self.assertNotIn(extra_ids[2], similar_ids)
         self.assertEqual(response["similar_photos"], sorted(response["similar_photos"], key=lambda photo: -photo["similarity"]))
+
+    def test_alternatives_filter_people_and_car_interiors_and_ignore_generic_photo_words(self):
+        extra_ids = [f"{number:012d}" for number in range(3, 8)]
+        manifest = self.app._manifest(self.project)
+        for index, photo_id in enumerate(extra_ids, start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({"photo_id": photo_id, "relative_path": f"day{index}/frame.jpg", "preview_path": f"previews/{photo_id}.jpg", "taken_at": None})
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "coast", "photo_ids": [self.ids[0]], "bursts": [{"burst_id": "coast-base", "photo_ids": [self.ids[0]]}]},
+            {"moment_id": "related", "photo_ids": extra_ids, "bursts": [{"burst_id": "related-burst", "photo_ids": extra_ids}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Widok morza, fale i skalisty brzeg; krajobraz z niebem i chmurami."},
+            {"photo_id": extra_ids[0], "vision_notes": "Portret kobiety na tle morza, fale i brzeg; widoczny kadr krajobrazu."},
+            {"photo_id": extra_ids[1], "vision_notes": "Selfie pary na tle oceanu, fale i skalisty brzeg; widok zdjęcia."},
+            {"photo_id": extra_ids[2], "vision_notes": "Wnętrze samochodu, szyby i siedzenia; widok morza oraz fal za oknem."},
+            {"photo_id": extra_ids[3], "vision_notes": "Morze, fale i skalisty brzeg pod niebem z chmurami."},
+            {"photo_id": extra_ids[4], "vision_notes": "Morze i fale, widoczny kadr z chmurami oraz niebem."},
+        ]})
+        response = self.app.alternatives(self.project_id, self.ids[0])
+        similar_ids = [card["photo_id"] for card in response["similar"]]
+        self.assertEqual(similar_ids, [extra_ids[3]], "People/selfie and car interior should be filtered; only one described frame per burst is allowed")
+
+        # A car-interior base must not be matched to a landscape merely because
+        # a window view mentions the same sea vocabulary.
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Wnętrze auta: kokpit, kierownica, siedzenia i lusterko."},
+            {"photo_id": extra_ids[0], "vision_notes": "Krajobraz morza, fale i klify pod niebem z chmurami."},
+            {"photo_id": extra_ids[1], "vision_notes": "Wnętrze samochodu, kokpit i siedzenia obok kierownicy."},
+        ]})
+        response = self.app.alternatives(self.project_id, self.ids[0])
+        self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
 
     def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
         status, _content_type, page = self.request("/")
@@ -403,7 +436,11 @@ class CreatorWebTests(unittest.TestCase):
         self.assertNotIn("blob:", script)
         self.assertIn("loading='lazy'", script)
         self.assertIn("Podmień to zdjęcie", script)
-        self.assertIn("Dołóż obok", script)
+        self.assertIn("insertBelowLabel(index)", script)
+        self.assertIn("Wstaw poniżej (po scenie ${index+1})", script)
+        self.assertIn("secondary:{label:insertBelowLabel(index)", script)
+        self.assertIn("add.textContent=insertBelowLabel(index)", script)
+        self.assertNotIn("Dołóż obok", script)
         self.assertIn("Dodano zdjęcie jako Scena", script)
         self.assertIn("Czy na pewno usunąć Scenę", script)
         self.assertNotIn("Odśwież podgląd", html)
@@ -482,6 +519,10 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("img.onclick=event=>{event.preventDefault();event.stopPropagation();const actions=used?", html)
         self.assertIn("function openLightbox(photoId,label,actions=null)", html)
         self.assertIn("function closePhotoLightbox()", html)
+        self.assertIn("if(fromLightbox)closePhotoLightbox()", html)
+        self.assertIn("const keepPanel=!!oldCard?.querySelector('.alt-panel')", html)
+        self.assertIn("if(keepPanel)await showAlternatives(index,photo.photo_id)", html)
+        self.assertIn("scroll-margin-top:92px", html)
         self.assertIn("lightboxPrimaryAction", html)
         self.assertIn("replace.onclick=event=>{event.preventDefault();event.stopPropagation();replaceAlternative", html)
         self.assertIn("add.onclick=event=>{event.preventDefault();event.stopPropagation();addPhotoToStoryboard", html)
