@@ -248,6 +248,18 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(plan.segments[4].kind, "pre_credits_black")
         self.assertEqual(plan.segments[4].duration_frames / profile.fps, 1.0)
 
+    def test_no_credits_keeps_fade_pause_and_clean_the_end(self):
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scene = RenderScene(1, self.ids[0], "Kadr", 4.0, self.source / "day 1.jpg", "day 1.jpg", 40, 80)
+        config = RenderConfig(include_credits=False)
+        plan = build_timeline_plan([scene], profile, config, credits_duration_s=30.0, credits_line_count=8)
+        kinds = [segment.kind for segment in plan.segments]
+        self.assertIn("pre_credits_black", kinds)
+        self.assertNotIn("credits", kinds)
+        self.assertEqual(kinds[-1], "end")
+        self.assertEqual(plan.credits_line_count, 0)
+        self.assertEqual(len(plan.transitions), len(plan.segments) - 1)
+
     def test_chunk_plans_preserve_xfade_overlaps_and_original_motion_indices(self):
         profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
         scenes = [

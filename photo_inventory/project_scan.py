@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageOps
 
@@ -431,6 +431,7 @@ def scan_project(
     project_dir: str | os.PathLike[str] | None = None,
     gallery_state_path: str | os.PathLike[str] | None = None,
     moment_gap_minutes: int = DEFAULT_MOMENT_GAP_MINUTES,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     slug = safe_project_id(project_id)
     source_root = Path(source_dir).expanduser().resolve(strict=True)
@@ -452,6 +453,8 @@ def scan_project(
     paths = [path for path in discovered if path.suffix.casefold() in SUPPORTED_STORY_EXTENSIONS]
     if not paths:
         raise ValueError("Nie znaleziono zdjęć JPG/JPEG, PNG ani HEIC/HEIF w katalogu źródłowym.")
+    if progress_callback is not None:
+        progress_callback(0, len(paths), f"Znaleziono {len(paths)} zdjęć; przygotowuję skan i podglądy.")
 
     heif_ready, heif_note = core._enable_heif()
     if gallery_state_path is not None:
@@ -463,7 +466,7 @@ def scan_project(
     records: list[dict[str, Any]] = []
     seen_ids: dict[str, tuple[str, str]] = {}
     duplicate_paths: list[tuple[str, str, str]] = []
-    for path in paths:
+    for path_index, path in enumerate(paths, start=1):
         relative_path = path.relative_to(source_root).as_posix()
         try:
             before = path.stat()
@@ -485,6 +488,8 @@ def scan_project(
                     "manifest nie został zmieniony."
                 )
             duplicate_paths.append((photo_id, previous_path, relative_path))
+            if progress_callback is not None:
+                progress_callback(path_index, len(paths), f"Skanowanie {path_index}/{len(paths)} zdjęć…")
             continue
         seen_ids[photo_id] = (full_sha256, relative_path)
 
@@ -512,6 +517,8 @@ def scan_project(
             "preview_error": preview_error,
         }
         records.append(record)
+        if progress_callback is not None:
+            progress_callback(path_index, len(paths), f"Skanowanie i podglądy: {path_index}/{len(paths)} zdjęć.")
 
     if duplicate_paths:
         details = "; ".join(f"{photo_id}: {first} == {second}" for photo_id, first, second in duplicate_paths[:5])

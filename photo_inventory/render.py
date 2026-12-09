@@ -80,6 +80,7 @@ class RenderConfig:
     music_fade_out_s: float = 2.8
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
+    include_credits: bool = True
     threads: int = 0
     profiles: dict[str, RenderProfile] | None = None
 
@@ -243,6 +244,13 @@ def _config_float(section: dict[str, Any], key: str, default: float, low: float,
     return float(value)
 
 
+def _config_bool(section: dict[str, Any], key: str, default: bool) -> bool:
+    value = section.get(key, default)
+    if not isinstance(value, bool):
+        raise RenderError(f"Pole `{key}` musi mieć wartość logiczną true albo false.")
+    return value
+
+
 def _config_text(section: dict[str, Any], key: str, default: str | None = None) -> str | None:
     value = section.get(key, default)
     if value is None:
@@ -328,6 +336,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
     threads = _config_int(section, "threads", 0, 0, 256)
+    include_credits = _config_bool(section, "include_credits", True)
     config = RenderConfig(
         portrait_background=portrait_background,
         caption_style=caption_style,
@@ -351,6 +360,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         music_fade_out_s=music_fade_out_s,
         music_volume=music_volume,
         music_crossfade_s=music_crossfade_s,
+        include_credits=include_credits,
         threads=threads,
         profiles=profiles,
     )
@@ -1007,7 +1017,8 @@ def build_timeline_plan(
     )
     pre_credits_frames = max(_round_frames(config.pre_credits_black_s, profile.fps), transition_frames)
     specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
-    specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
+    if config.include_credits:
+        specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
     specs.append(("THE END", "end", _round_frames(config.outro_duration_s, profile.fps), None))
     if any(
         duration_frames <= transition_frames and kind not in {"opening_black", "pre_credits_black"}
@@ -1043,7 +1054,7 @@ def build_timeline_plan(
         transitions=tuple(transitions),
         transition_frames=transition_frames,
         total_frames=total_frames,
-        credits_line_count=credits_line_count,
+        credits_line_count=credits_line_count if config.include_credits else 0,
     )
 
 
@@ -1822,6 +1833,7 @@ def run_render(
     profile: str = "draft",
     music_path: str | os.PathLike[str] | None = None,
     credits_path: str | os.PathLike[str] | None = None,
+    include_credits: bool | None = None,
     output_path: str | os.PathLike[str] | None = None,
     limit: int | None = None,
     dry_run: bool = False,
@@ -1834,6 +1846,10 @@ def run_render(
     slug = _safe_project_id(project_id)
     ffmpeg, ffprobe = _require_binaries()
     config, profiles, config_dir = load_render_config(config_path)
+    if include_credits is not None and not isinstance(include_credits, bool):
+        raise RenderError("include_credits musi mieć wartość logiczną.")
+    if include_credits is not None:
+        config = replace(config, include_credits=include_credits)
     if profile not in profiles:
         raise RenderError("--profile musi mieć wartość `draft` albo `final`.")
     render_profile = profiles[profile]
@@ -2043,6 +2059,7 @@ def build_render_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=("draft", "final"), default="draft")
     parser.add_argument("--music", help="Plik MP3/WAV/M4A albo katalog z utworami.")
     parser.add_argument("--credits", help="Lokalny plik credits YAML lub Markdown.")
+    parser.add_argument("--no-credits", action="store_true", help="Pomiń segment napisów końcowych.")
     parser.add_argument("--output", help="Docelowy plik MP4; domyślnie output_<profile>.mp4 w katalogu projektu.")
     parser.add_argument("--limit", type=int, help="Renderuj pierwsze N scen (intro, napisy końcowe i THE END pozostają).")
     parser.add_argument("--dry-run", action="store_true", help="Sprawdza wejścia, narzędzia i oś czasu bez kodowania MP4.")
@@ -2060,6 +2077,7 @@ def render_main(argv: list[str]) -> int:
             profile=args.profile,
             music_path=args.music,
             credits_path=args.credits,
+            include_credits=False if args.no_credits else None,
             output_path=args.output,
             limit=args.limit,
             dry_run=args.dry_run,

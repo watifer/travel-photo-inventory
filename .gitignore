@@ -22,6 +22,7 @@ __pycache__/
 
 # Lokalne dane galerii i nowego potoku (GPS, ścieżki, notatki, wyniki i podglądy)
 data/local_gallery/
+data/creator_secrets.json
 data/
 photos/
 reports/

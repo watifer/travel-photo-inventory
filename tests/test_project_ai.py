@@ -324,6 +324,16 @@ class AiPipelineTests(unittest.TestCase):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "process-environment-key"}):
             self.assertEqual(load_api_key(dotenv_path), "process-environment-key")
 
+    def test_creator_secret_is_fallback_when_environment_and_dotenv_are_absent(self):
+        secret_root = self.root / "repo"
+        (secret_root / "data").mkdir(parents=True)
+        (secret_root / "data" / "creator_secrets.json").write_text(
+            json.dumps({"GEMINI_API_KEY": "creator-local-key"}), encoding="utf-8"
+        )
+        absent_env = self.root / "missing.env"
+        with patch("photo_inventory.ai.config.repository_root", return_value=secret_root), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(load_api_key(absent_env), "creator-local-key")
+
     def test_facts_parser_accepts_heading_levels_suffixes_and_unique_ids(self):
         path = self.root / "flexible-fakty.md"
         path.write_text(
@@ -716,7 +726,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
-            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
             self.assertIn("nie przenoś detali między zdjęciami", prompt)
             self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
             self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
@@ -729,6 +739,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(set(payload), {
                 "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
                 "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
+                "ordering_mode", "focus_person",
             })
             self.assertEqual(set(payload["vision_notes"][0]), {
                 "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
@@ -793,6 +804,8 @@ class AiPipelineTests(unittest.TestCase):
         def concepts_response_for_project(kwargs, _call):
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
+            self.assertEqual(payload["ordering_mode"], "auto")
+            self.assertIn("3 różne ujęcia", payload["ordering_guidance"])
             return SimpleNamespace(text=json.dumps(concepts_response))
 
         concepts_client = FakeClient(concepts_response_for_project)
@@ -812,9 +825,15 @@ class AiPipelineTests(unittest.TestCase):
             if call == 1:
                 self.assertEqual(payload["selected_concept"]["id"], 2)
                 self.assertIn("Targ przy rzece", payload["answers_to_questions"])
+                self.assertIn("Gdańsku", payload["answers_to_questions"])
+                self.assertEqual(payload["ordering_mode"], "person")
+                self.assertEqual(payload["focus_person"], "Ania")
+                self.assertIn("wolno używać ich w podpisach nawet bez facts_md", prompt)
                 caption, duration = "", 2.8
             else:
-                self.assertEqual(payload["user_feedback"], "mniej patosu")
+                self.assertEqual(payload["user_feedback"], "mniej patosu, scena w Gdańsku")
+                self.assertEqual(payload["ordering_mode"], "person")
+                self.assertEqual(payload["focus_person"], "Ania")
                 self.assertEqual(payload["existing_storyboard_to_revise"]["scenes"][0]["caption"], "")
                 self.assertEqual(payload["pace"], "dynamiczne")
                 self.assertEqual(payload["selected_concept"]["id"], 2)
@@ -831,7 +850,8 @@ class AiPipelineTests(unittest.TestCase):
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             first = run_storyboard(
                 "test-project", config_path=self.config, project_dir=self.project,
-                concept=2, answers="Targ przy rzece", pace="dynamiczne",
+                concept=2, answers="Targ przy rzece w Gdańsku", pace="dynamiczne",
+                ordering_mode="person", focus_person="Ania",
                 min_scenes=1, max_scenes=1, execute=True, client=storyboard_client,
                 stream=io.StringIO(),
             )
@@ -843,7 +863,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("[bez napisu — oddech wizualny]", preview)
             revised = run_storyboard(
                 "test-project", config_path=self.config, project_dir=self.project,
-                feedback="mniej patosu", min_scenes=1, max_scenes=1,
+                feedback="mniej patosu, scena w Gdańsku", min_scenes=1, max_scenes=1,
                 execute=True, client=storyboard_client, stream=io.StringIO(),
             )
         self.assertEqual(revised["scene_count"], 1)
@@ -864,7 +884,7 @@ class AiPipelineTests(unittest.TestCase):
             prompt = kwargs["contents"]
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             self.assertEqual(payload["facts_md"], notes_text)
-            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
             return SimpleNamespace(text=json.dumps({
                 "title": "Wiatr w górach",
                 "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],

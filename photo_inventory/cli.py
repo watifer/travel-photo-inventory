@@ -147,6 +147,8 @@ def _ai_main(argv: list[str]) -> int:
     concepts.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
     concepts.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
     concepts.add_argument("--facts", help="Opcjonalny plik zwykłych notatek lub faktów z [F1].")
+    concepts.add_argument("--ordering", choices=("auto", "chronological", "thematic", "person"), default="auto")
+    concepts.add_argument("--focus-person", help="Opcjonalny opis bohatera dla układu person.")
     concepts.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     concepts.add_argument("--force", action="store_true", help="Pozwala zastąpić istniejące story_concepts.json.")
 
@@ -163,6 +165,8 @@ def _ai_main(argv: list[str]) -> int:
     storyboard.add_argument("--answers", help="Odpowiedzi jako ścieżka do pliku lub krótki tekst.")
     storyboard.add_argument("--feedback", help="Zwykły feedback do istniejącego storyboardu.")
     storyboard.add_argument("--pace", choices=("spokojne", "naturalne", "dynamiczne"), help="Tempo filmu (domyślnie z config.yaml lub naturalne).")
+    storyboard.add_argument("--ordering", choices=("auto", "chronological", "thematic", "person"), default=None)
+    storyboard.add_argument("--focus-person", help="Opcjonalny opis bohatera dla układu person.")
     storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
 
@@ -200,6 +204,8 @@ def _ai_main(argv: list[str]) -> int:
                 facts_path=args.facts,
                 config_path=args.config,
                 project_dir=args.project_dir,
+                ordering_mode=args.ordering,
+                focus_person=args.focus_person,
                 execute=args.execute,
                 force=args.force,
             )
@@ -217,6 +223,8 @@ def _ai_main(argv: list[str]) -> int:
                 answers=args.answers,
                 feedback=args.feedback,
                 pace=args.pace,
+                ordering_mode=args.ordering,
+                focus_person=args.focus_person,
                 execute=args.execute,
                 force=args.force,
             )
@@ -229,6 +237,10 @@ def _ai_main(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     _configure_utf8_streams()
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "creator":
+        from .creator_web import creator_main
+
+        return creator_main(arguments[1:])
     if arguments and arguments[0] == "render":
         from .render import render_main
 

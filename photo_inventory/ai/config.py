@@ -1,6 +1,7 @@
 """Private Gemini configuration and facts-file helpers."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -138,9 +139,18 @@ def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:
     from_environment = os.environ.get("GEMINI_API_KEY", "").strip()
     if from_environment:
         return from_environment
+    creator_secret_path = repository_root() / "data" / "creator_secrets.json"
+    if creator_secret_path.is_file():
+        try:
+            secret_data = json.loads(creator_secret_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AiError("Nie można odczytać lokalnego klucza Kreatora; zapisz go ponownie w Ustawieniach.") from exc
+        local_key = secret_data.get("GEMINI_API_KEY") if isinstance(secret_data, dict) else None
+        if isinstance(local_key, str) and local_key.strip():
+            return local_key.strip()
     raise AiError(
         "Brak klucza Gemini. Dodaj GEMINI_API_KEY=... do lokalnego .env "
-        "(plik jest ignorowany przez Git) albo ustaw zmienną środowiskową GEMINI_API_KEY."
+        "(plik jest ignorowany przez Git), ustaw zmienną środowiskową albo zapisz klucz w Ustawieniach Kreatora."
     )
 
 
