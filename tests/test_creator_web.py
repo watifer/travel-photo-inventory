@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -12,6 +13,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image
 
+from photo_inventory.ai.config import load_ai_config
 from photo_inventory.creator_web import CreatorApp, create_server
 
 
@@ -92,7 +94,8 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(json.loads(body)["model"], "gemini-test")
         saved = json.loads(self.app.secret_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["GEMINI_API_KEY"], key)
-        self.assertEqual(self.app.secret_path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(self.app.secret_path.stat().st_mode & 0o777, 0o600)
         status, _content_type, body = self.request("/api/projects")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["projects"][0]["project_id"], self.project_id)
@@ -113,9 +116,20 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(result["state"]["selected_concept"], 2)
 
     def test_story_edits_alternatives_duration_preview_and_traversal(self):
+        projects_status, _projects_type, projects_body = self.request("/api/projects")
+        self.assertEqual(projects_status, 200)
+        cover_url = json.loads(projects_body)["projects"][0]["cover_url"]
+        for image_url in (cover_url, f"/api/project/{self.project_id}/thumb/{self.ids[0]}", f"/api/project/{self.project_id}/thumb/{self.ids[1]}"):
+            status, content_type, image = self.request(image_url)
+            self.assertEqual(status, 200)
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertTrue(image, "Thumbnail endpoint must return image bytes")
+        manifest = self.app._manifest(self.project)
+        manifest["photos"][0]["preview_path"] = f"previews\\{self.ids[0]}.jpg"
+        self.write_json("manifest.json", manifest)
         status, content_type, image = self.request(f"/api/project/{self.project_id}/thumb/{self.ids[0]}")
-        self.assertEqual(status, 200)
-        self.assertEqual(content_type, "image/jpeg")
+        self.assertEqual((status, content_type), (200, "image/jpeg"))
+        self.assertTrue(image)
         status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
         self.assertEqual(json.loads(body)["photos"][0]["photo_id"], self.ids[1])
         status, _type, body = self.request(f"/api/project/{self.project_id}/scene", data={"action": "update", "index": 0, "duration_s": 7, "caption": "Nad morzem"})
@@ -153,6 +167,117 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(image.read_bytes(), original)
         self.assertTrue((self.app.project_root / project_id / "creator_state.json").is_file())
         self.assertTrue((self.app.project_root / project_id / "user_notes.txt").is_file())
+
+    def test_creator_ai_jobs_receive_saved_notes_and_story_preferences(self):
+        notes = "Alicja prowadziła nas przez pustynne szlaki; wieczorem dołączyliśmy do rodziny."
+        vision_path = self.project / "vision_notes.json"
+        vision_path.write_text(json.dumps({"photos": [{"photo_id": self.ids[0], "vision_notes": "Droga przez pustynię."}]}), encoding="utf-8")
+        response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/state", data={
+            "notes": notes, "ordering_mode": "person", "focus_person": "Alicja, moja żona, blondynka",
+        })
+        self.assertEqual(response_status, 200)
+        state = json.loads(response_body)["state"]
+        self.assertEqual(state["ordering_mode"], "person")
+        self.assertTrue(vision_path.exists(), "Saving settings must not clear completed Vision work")
+        expected_concepts = {"schema_version": "story-concepts-v1", "questions": [], "concepts": []}
+
+        def fake_concepts(project_id, **kwargs):
+            (self.project / "story_concepts.json").write_text(json.dumps(expected_concepts), encoding="utf-8")
+            return {"concept_count": 3}
+
+        with patch("photo_inventory.ai.pipeline.run_concepts", side_effect=fake_concepts) as concepts:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/concepts", data={})
+            self.assertEqual(response_status, 200)
+            concepts_job = json.loads(response_body)["job_id"]
+            self.assertEqual(self.wait_job(concepts_job)["status"], "done")
+            concept_kwargs = concepts.call_args.kwargs
+            self.assertEqual(concept_kwargs["ordering_mode"], "person")
+            self.assertEqual(concept_kwargs["focus_person"], "Alicja, moja żona, blondynka")
+            self.assertEqual(Path(concept_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
+
+        with patch("photo_inventory.ai.pipeline.run_storyboard", return_value={"scene_count": 1}) as storyboard:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/storyboard", data={
+                "feedback": "Zachowaj udział Alicji i dodaj scenę przy wydmach.",
+                "ordering_mode": "person", "focus_person": "Alicja, moja żona, blondynka",
+            })
+            self.assertEqual(response_status, 200)
+            storyboard_job = json.loads(response_body)["job_id"]
+            self.assertEqual(self.wait_job(storyboard_job)["status"], "done")
+            story_kwargs = storyboard.call_args.kwargs
+            self.assertEqual(story_kwargs["feedback"], "Zachowaj udział Alicji i dodaj scenę przy wydmach.")
+            self.assertEqual(story_kwargs["ordering_mode"], "person")
+            self.assertEqual(story_kwargs["focus_person"], "Alicja, moja żona, blondynka")
+            self.assertEqual(Path(story_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
+        self.assertTrue(vision_path.exists())
+
+    def test_prepare_job_runs_missing_describe_then_concepts(self):
+        order = []
+        concepts = {"schema_version": "story-concepts-v1", "questions": [], "concepts": [
+            {"id": i, "working_title": f"Opowieść {i}", "narrative_approach": "Inna perspektywa"} for i in (1, 2, 3)
+        ]}
+        def fake_describe(project_id, **kwargs):
+            order.append("describe")
+            kwargs["progress_callback"](2, 2, "Opisano 2 z 2 zdjęć")
+            return {"completed_count": 2, "skipped_count": 0}
+        def fake_concepts(project_id, **kwargs):
+            order.append("concepts")
+            (self.project / "story_concepts.json").write_text(json.dumps(concepts), encoding="utf-8")
+            return {"concept_count": 3}
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=fake_describe), patch("photo_inventory.ai.pipeline.run_concepts", side_effect=fake_concepts) as concept_mock:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/prepare", data={})
+            self.assertEqual(response_status, 200)
+            job_id = json.loads(response_body)["job_id"]
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "done", job.get("message"))
+        self.assertEqual(order, ["describe", "concepts"])
+        self.assertEqual(job["result"]["concepts"]["concepts"][0]["id"], 1)
+        self.assertEqual(concept_mock.call_args.kwargs["ordering_mode"], "auto")
+
+    def test_prepare_failure_exposes_resumable_progress(self):
+        def temporary_failure(project_id, **kwargs):
+            kwargs["progress_callback"](100, 150, "Zapisano 100 z 150 opisów")
+            raise RuntimeError("HTTP 503 Service Unavailable")
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=temporary_failure):
+            job_id = self.app.start_ai_job(self.project_id, "prepare", {})
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["phase"], "describe")
+        self.assertEqual(job["completed"], 100)
+        self.assertEqual(job["total"], 150)
+        self.assertIn("503", job["message"])
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=lambda _project_id, **kwargs: (
+            kwargs["progress_callback"](100, 150, "Zapisano 100 z 150 opisów"),
+            (_ for _ in ()).throw(RuntimeError("429 RESOURCE_EXHAUSTED per minute")),
+        )[1]):
+            retry_id = self.app.start_ai_job(self.project_id, "prepare", {})
+            retry_job = self.wait_job(retry_id)
+        self.assertEqual((retry_job["completed"], retry_job["total"]), (100, 150))
+        self.assertIn("liczbę zapytań", retry_job["message"])
+        self.assertIn("Ustawienia", retry_job["message"])
+
+    def test_settings_model_names_read_and_match_with_models_prefix(self):
+        self.app.config_path.write_text("model: gemini-3.8-flash\nvision_model: gemini-3.5-flash-lite\n", encoding="utf-8")
+        status, _content_type, body = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        settings = json.loads(body)
+        self.assertEqual(settings["model"], "gemini-3.8-flash")
+        self.assertEqual(settings["vision_model"], "gemini-3.5-flash-lite")
+        cli_config = load_ai_config(self.app.config_path)
+        self.assertEqual(cli_config.model, settings["model"])
+        self.assertEqual(cli_config.vision_model, settings["vision_model"])
+        with patch("photo_inventory.ai.pipeline.run_list_models", return_value=[
+            ("models/gemini-3.8-flash", "Flash", None, None),
+            ("models/gemini-3.5-flash-lite", "Flash Lite", None, None),
+        ]):
+            job_id = self.app.start_models_job()
+            job = self.wait_job(job_id)
+        self.assertEqual([model["name"] for model in job["result"]["models"]], ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+        saved = self.app.save_settings({"model": "models/gemini-3.8-flash", "vision_model": "models/gemini-3.5-flash-lite"})
+        self.assertEqual(saved["model"], "gemini-3.8-flash")
+        self.assertEqual(saved["vision_model"], "gemini-3.5-flash-lite")
+        contents = self.app.config_path.read_text(encoding="utf-8")
+        self.assertIn("model: gemini-3.8-flash", contents)
+        self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
     def test_background_ai_and_render_jobs_report_completion(self):
         with patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}), patch("photo_inventory.render.run_render") as render:

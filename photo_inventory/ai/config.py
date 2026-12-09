@@ -26,6 +26,12 @@ MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
 MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 
 
+def normalize_model_name(name: str) -> str:
+    """Return the canonical bare Gemini model name used by config and the UI."""
+    value = name.strip()
+    return value.removeprefix("models/")
+
+
 @dataclass(frozen=True)
 class AiConfig:
     model: str
@@ -75,6 +81,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             f"Ustaw prawidłową nazwę modelu (np. `models/gemini-...`) w {config_path.name}; "
             "sprawdź dostępne modele poleceniem `python -m photo_inventory ai --list-models`."
         )
+    model = normalize_model_name(model)
     vision_model = raw.get("vision_model")
     if isinstance(vision_model, str) and not vision_model.strip():
         vision_model = None
@@ -85,7 +92,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
     ):
         raise AiError(f"Pole `vision_model` w {config_path.name} musi być pustym tekstem albo prawidłową nazwą modelu.")
     if isinstance(vision_model, str):
-        vision_model = vision_model.strip()
+        vision_model = normalize_model_name(vision_model)
 
     def integer(name: str, default: int, low: int, high: int) -> int:
         value = raw.get(name, default)

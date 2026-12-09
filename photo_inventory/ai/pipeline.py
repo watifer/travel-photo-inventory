@@ -436,6 +436,8 @@ def run_describe(
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
     batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
+    if progress_callback is not None:
+        progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
     request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
     api_calls = 0
 

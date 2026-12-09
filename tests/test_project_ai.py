@@ -369,7 +369,7 @@ class AiPipelineTests(unittest.TestCase):
             "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
             encoding="utf-8",
         )
-        self.assertEqual(load_ai_config(vision_config).vision_model, "models/gemini-3.5-flash-lite")
+        self.assertEqual(load_ai_config(vision_config).vision_model, "gemini-3.5-flash-lite")
         invalid = self.root / "invalid-scene-config.yaml"
         invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
@@ -445,7 +445,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["batches"], 2)
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
-        self.assertIn("model Vision z config.yaml: models/mock-model", output.getvalue())
+        self.assertIn("model Vision z config.yaml: mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
         self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
@@ -507,7 +507,7 @@ class AiPipelineTests(unittest.TestCase):
                 execute=True, client=FakeClient(record_model), sleep=lambda _delay: None,
                 stream=io.StringIO(),
             )
-        self.assertEqual(requested_models, ["models/mock-model", "models/gemini-3.5-flash-lite"])
+        self.assertEqual(requested_models, ["mock-model", "gemini-3.5-flash-lite"])
 
     def test_stage_b_keeps_main_model_when_vision_model_is_configured(self):
         ids = self.write_project(1, with_vision_notes=True)
@@ -548,7 +548,7 @@ class AiPipelineTests(unittest.TestCase):
                 min_scenes=1, max_scenes=1, execute=True,
                 client=FakeClient(storyboard_response), stream=io.StringIO(),
             )
-        self.assertEqual(models_used, ["models/main-flash", "models/main-flash"])
+        self.assertEqual(models_used, ["main-flash", "main-flash"])
 
     def test_describe_saves_partial_batch_and_repairs_single_misidentified_photo(self):
         ids = self.write_project(10)
