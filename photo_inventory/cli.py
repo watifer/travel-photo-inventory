@@ -15,7 +15,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Galeria: python -m photo_inventory gallery --source FOLDER --trip-id ID\n"
             "Nowy skan: python -m photo_inventory scan --source FOLDER --project-id ID\n"
-            "Dry-run AI: python -m photo_inventory ai describe --project-id ID"
+            "Dry-run AI: python -m photo_inventory ai describe --project-id ID\n"
+            "Render MP4: python -m photo_inventory render --project-id ID --dry-run"
         ),
     )
     parser.add_argument("--source", required=True, help="Lokalny folder źródłowy ze zdjęciami.")
@@ -187,6 +188,10 @@ def _ai_main(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "render":
+        from .render import render_main
+
+        return render_main(arguments[1:])
     if arguments and arguments[0] == "gallery":
         return _gallery_main(arguments[1:])
     if arguments and arguments[0] == "scan":

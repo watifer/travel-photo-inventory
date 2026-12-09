@@ -1,0 +1,696 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image, ImageFont
+
+from photo_inventory.cli import main
+from photo_inventory.render import (
+    MANIFEST_SCHEMA,
+    STORYBOARD_SCHEMA,
+    CreditsData,
+    CreditsSection,
+    RenderConfig,
+    RenderError,
+    RenderProfile,
+    RenderScene,
+    _credit_duration,
+    _credit_font_size,
+    _credit_lead_gap,
+    _credit_row_gap,
+    _combine_batch_plans,
+    _forced_fade_indices,
+    _split_render_plan,
+    build_timeline_plan,
+    inspect_image,
+    layout_credits,
+    load_credits,
+    load_render_config,
+    prepare_scene_frame,
+    render_caption_png,
+    run_render,
+    wrap_text,
+)
+
+
+def _write_jpeg(path: Path, *, size: tuple[int, int] = (80, 40), orientation: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", size, (190, 80, 25))
+    exif = Image.Exif()
+    if orientation is not None:
+        exif[274] = orientation
+    image.save(path, format="JPEG", exif=exif)
+    image.close()
+
+
+def _font_path() -> Path:
+    candidates = (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
+        Path("C:/Windows/Fonts/segoeui.ttf"),
+        Path("C:/Windows/Fonts/arial.ttf"),
+    )
+    return next(path for path in candidates if path.is_file())
+
+
+class RendererTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.source = self.root / "originals"
+        self.project = self.root / "project"
+        self.source.mkdir()
+        self.project.mkdir()
+        self.config = self.root / "config.yaml"
+        self.config.write_text(
+            "render:\n"
+            "  transition_s: 1.0\n"
+            "  intro_duration_s: 3.0\n"
+            "  credits_duration_s: 6.0\n"
+            "  credit_seconds_per_line: 0.7\n"
+            "  outro_duration_s: 3.0\n"
+            "  profiles:\n"
+            "    draft:\n"
+            "      width: 1920\n"
+            "      height: 1080\n"
+            "      fps: 30\n"
+            "      preset: superfast\n"
+            "      crf: 25\n"
+            "      audio_bitrate: 192k\n",
+            encoding="utf-8",
+        )
+        self.ids = ["000000000001", "000000000002"]
+        _write_jpeg(self.source / "day 1.jpg", size=(80, 40), orientation=6)
+        _write_jpeg(self.source / "day 2.jpg", size=(40, 80))
+        photos = [
+            {"photo_id": self.ids[0], "relative_path": "day 1.jpg"},
+            {"photo_id": self.ids[1], "relative_path": "day 2.jpg"},
+        ]
+        (self.project / "manifest.json").write_text(
+            json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "render-test",
+                "source_root": str(self.source),
+                "photos": photos,
+            }),
+            encoding="utf-8",
+        )
+        (self.project / "storyboard.json").write_text(
+            json.dumps({
+                "schema_version": STORYBOARD_SCHEMA,
+                "title": "Zażółć gęślą jaźń",
+                "scenes": [
+                    {
+                        "scene_order": 1,
+                        "photo_id": self.ids[0],
+                        "caption": "Pierwsza scena podróży — światło i spokój.",
+                        "duration_s": 4.0,
+                        "uncertain": False,
+                        "facts_used": [],
+                    },
+                    {
+                        "scene_order": 2,
+                        "photo_id": self.ids[1],
+                        "caption": "Drugi kadr: trochę koloru, dużo wspomnień.",
+                        "duration_s": 5.0,
+                        "uncertain": True,
+                        "facts_used": ["F1"],
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _mock_binaries(self):
+        return patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}")
+
+    def test_profile_defaults_and_configurable_final_4k_and_credits_formats(self):
+        defaults, profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+        self.assertEqual((profiles["draft"].width, profiles["draft"].height, profiles["draft"].fps), (1920, 1080, 30))
+        self.assertEqual((profiles["final"].width, profiles["final"].height, profiles["final"].audio_bitrate), (2560, 1440, "384k"))
+        self.assertEqual(defaults.portrait_background, "blur")
+        self.assertEqual(defaults.threads, 0)
+        self.assertEqual(defaults.transition_s, 1.0)
+        self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
+        self.assertEqual(defaults.caption_style, "cinema")
+        self.assertEqual(defaults.ken_burns_zoom, 0.18)
+        self.assertEqual(defaults.ken_burns_pan, 0.72)
+        self.assertEqual(defaults.ken_burns_supersample, 2)
+        self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
+        self.assertEqual(defaults.intro_duration_s, 3.0)
+        self.assertEqual(defaults.first_scene_fade_in_s, 1.5)
+        self.assertEqual(defaults.last_scene_fade_out_s, 2.0)
+        self.assertEqual(defaults.pre_credits_black_s, 1.0)
+        self.assertEqual(defaults.outro_duration_s, 3.0)
+
+        transition_config = self.root / "transitions.yaml"
+        transition_config.write_text(
+            "render:\n  transition_s: 1.2\n  transitions: [fade, smoothleft]\n",
+            encoding="utf-8",
+        )
+        transition_settings, _profiles, _config_dir = load_render_config(transition_config)
+        self.assertEqual(transition_settings.transition_s, 1.2)
+        self.assertEqual(transition_settings.transitions, ("fade", "smoothleft"))
+
+        black_pause_config = self.root / "black-pause.yaml"
+        black_pause_config.write_text("render:\n  pre_credits_black_s: 1.7\n", encoding="utf-8")
+        pause_settings, _profiles, _config_dir = load_render_config(black_pause_config)
+        self.assertEqual(pause_settings.pre_credits_black_s, 1.7)
+
+        bracket_config = self.root / "opening-closing.yaml"
+        bracket_config.write_text(
+            "render:\n  first_scene_fade_in_s: 1.2\n  last_scene_fade_out_s: 2.4\n",
+            encoding="utf-8",
+        )
+        bracket_settings, _profiles, _config_dir = load_render_config(bracket_config)
+        self.assertEqual(bracket_settings.first_scene_fade_in_s, 1.2)
+        self.assertEqual(bracket_settings.last_scene_fade_out_s, 2.4)
+
+        supersample_config = self.root / "supersample.yaml"
+        supersample_config.write_text("render:\n  ken_burns_supersample: 3\n", encoding="utf-8")
+        supersample_settings, _profiles, _config_dir = load_render_config(supersample_config)
+        self.assertEqual(supersample_settings.ken_burns_supersample, 3)
+        supersample_config.write_text("render:\n  ken_burns_supersample: 4\n", encoding="utf-8")
+        with self.assertRaisesRegex(RenderError, "ken_burns_supersample"):
+            load_render_config(supersample_config)
+
+        threaded = self.root / "threaded.yaml"
+        threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
+        configured, _profiles, _config_dir = load_render_config(threaded)
+        self.assertEqual(configured.threads, 4)
+
+        four_k = self.root / "4k.yaml"
+        four_k.write_text("render:\n  profiles:\n    final:\n      width: 3840\n      height: 2160\n", encoding="utf-8")
+        _config, configured_profiles, _config_dir = load_render_config(four_k)
+        self.assertEqual((configured_profiles["final"].width, configured_profiles["final"].height), (3840, 2160))
+
+        yaml_credits = self.root / "credits.yaml"
+        yaml_credits.write_text(
+            "subtitle: \"Droga do domu\"\nyear: 2026\n"
+            "sections:\n  - heading: WYSTĄPILI\n    lines:\n      - Ala\n",
+            encoding="utf-8",
+        )
+        credits = load_credits(yaml_credits, defaults)
+        self.assertEqual((credits.subtitle, credits.year), ("Droga do domu", "2026"))
+        self.assertEqual(credits.sections[0].heading, "WYSTĄPILI")
+
+        markdown = self.root / "credits.md"
+        markdown.write_text("# Światło i droga\nRok: 2027\n## MIEJSCA\n- Stare miasto\n", encoding="utf-8")
+        md_credits = load_credits(markdown, defaults)
+        self.assertEqual((md_credits.subtitle, md_credits.year), ("Światło i droga", "2027"))
+        self.assertEqual(md_credits.sections[0].lines, ("Stare miasto",))
+
+    def test_timeline_compensates_exactly_for_each_xfade_overlap(self):
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(1, self.ids[0], "Pierwsza scena.", 4.0, self.source / "day 1.jpg", "day 1.jpg", 40, 80),
+            RenderScene(2, self.ids[1], "Druga scena.", 5.0, self.source / "day 2.jpg", "day 2.jpg", 40, 80),
+        ]
+        plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=7)
+        self.assertEqual(plan.transition_frames, 30)
+        self.assertEqual(len(plan.transitions), 6)
+        self.assertEqual([item.offset_frame for item in plan.transitions], [90, 120, 240, 390, 420, 600])
+        self.assertEqual(plan.total_frames, 690)
+        self.assertEqual(
+            sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
+            plan.total_frames,
+        )
+        self.assertEqual(plan.duration_s, 23.0)
+        self.assertEqual(plan.credits_line_count, 7)
+        self.assertEqual(plan.segments[1].kind, "opening_black")
+        self.assertEqual(plan.segments[1].duration_frames / profile.fps, 1.0)
+        self.assertEqual(plan.segments[4].kind, "pre_credits_black")
+        self.assertEqual(plan.segments[4].duration_frames / profile.fps, 1.0)
+
+    def test_chunk_plans_preserve_xfade_overlaps_and_original_motion_indices(self):
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(index, self.ids[(index - 1) % 2], f"Scena {index}.", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 8)
+        ]
+        plan = build_timeline_plan(scenes, profile, RenderConfig(), credits_duration_s=8.0, credits_line_count=4)
+        batches = _split_render_plan(plan, 4)
+        self.assertEqual([(batch.start_index, batch.stop_index) for batch in batches], [(0, 4), (4, 8), (8, 12)])
+        self.assertEqual(batches[0].plan.segments[2].motion_index, 0)
+        self.assertEqual(batches[1].plan.segments[0].motion_index, 2)
+        combined, transition_indices = _combine_batch_plans(plan, batches)
+        self.assertEqual(combined.total_frames, plan.total_frames)
+        self.assertEqual(
+            sum(segment.input_frames for segment in combined.segments)
+            - combined.transition_frames * len(combined.transitions),
+            plan.total_frames,
+        )
+        self.assertEqual(transition_indices, [3, 7])
+
+        six_scene_plan = build_timeline_plan(scenes[:6], profile, RenderConfig(), credits_duration_s=8.0, credits_line_count=4)
+        six_scene_batches = _split_render_plan(six_scene_plan, 4)
+        _combined, boundary_indices = _combine_batch_plans(six_scene_plan, six_scene_batches)
+        self.assertIn(7, boundary_indices)
+        self.assertIn(7, _forced_fade_indices(six_scene_plan))
+
+    def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
+        image_path = self.source / "day 1.jpg"
+        self.assertEqual(inspect_image(image_path), (40, 80))
+
+        black = prepare_scene_frame(image_path, 160, 90, "black")
+        self.assertEqual(black.size, (160, 90))
+        self.assertEqual(black.getpixel((0, 0)), (0, 0, 0))
+        self.assertNotEqual(black.getpixel((80, 45)), (0, 0, 0))
+        black.close()
+
+        blurred = prepare_scene_frame(image_path, 160, 90, "blur")
+        self.assertEqual(blurred.size, (160, 90))
+        self.assertNotEqual(blurred.getpixel((0, 0)), (0, 0, 0))
+        self.assertNotEqual(blurred.getpixel((0, 0)), blurred.getpixel((80, 45)))
+        blurred.close()
+
+    def test_caption_wraps_polish_and_renders_transparent_png(self):
+        font_file = _font_path()
+        font = ImageFont.truetype(str(font_file), 26)
+        caption = "Zażółć gęślą jaźń — podróż przez piękne, słoneczne uliczki i spokojne plaże."
+        lines = wrap_text(caption, font, max_width=270, max_lines=3)
+        self.assertLessEqual(len(lines), 3)
+        self.assertTrue(any("Zażółć" in line for line in lines))
+        self.assertTrue(all(font.getlength(line) <= 270 for line in lines))
+
+        png = self.root / "caption.png"
+        render_caption_png(caption, png, width=640, height=360, font_path=font_file, style="shadow")
+        with Image.open(png) as rendered:
+            self.assertEqual(rendered.mode, "RGBA")
+            self.assertEqual(rendered.size, (640, 360))
+            self.assertGreater(rendered.getchannel("A").getbbox()[3], 0)
+
+        bright_source = self.root / "bright-caption-background.jpg"
+        dark_source = self.root / "dark-caption-background.jpg"
+        for source_path, color in ((bright_source, (248, 248, 248)), (dark_source, (22, 22, 22))):
+            source_image = Image.new("RGB", (640, 360), color)
+            source_image.save(source_path, format="JPEG", quality=100)
+            source_image.close()
+        bright = prepare_scene_frame(bright_source, 640, 360, "black")
+        dark = prepare_scene_frame(dark_source, 640, 360, "black")
+        for style in ("cinema", "adaptive"):
+            for label, background in (("bright", bright), ("dark", dark)):
+                styled_path = self.root / f"caption-{style}-{label}.png"
+                render_caption_png(
+                    "Jasne światło nad morzem", styled_path, width=640, height=360,
+                    font_path=font_file, style=style, background_image=background,
+                )
+                with Image.open(styled_path) as rendered:
+                    self.assertEqual(rendered.getpixel((5, 355))[3], 0, f"{style} must not draw a rectangle")
+                    opaque_pixels = [
+                        pixel[:3] for pixel in rendered.get_flattened_data() if pixel[3] > 245
+                    ]
+                    if style == "adaptive" and label == "bright":
+                        self.assertTrue(any(max(color) < 80 for color in opaque_pixels), "bright zone should use dark text")
+                    else:
+                        self.assertTrue(any(min(color) > 220 for color in opaque_pixels), "dark zone/cinema should use white text")
+        bright.close()
+        dark.close()
+
+    def test_credits_have_clear_section_hierarchy_and_height_based_scroll_timing(self):
+        font_file = _font_path()
+        short = CreditsData(None, None, (CreditsSection("MIEJSCA", ("Gdańsk", "Kraków")),))
+        long = CreditsData(
+            None,
+            None,
+            (
+                CreditsSection("MIEJSCA", ("Gdańsk", "Kraków")),
+                CreditsSection("WSPOMNIENIA", ("Poranny spacer", "Wieczorny widok")),
+            ),
+        )
+        short_layout = layout_credits("Podróż", short, width=1920, font_path=font_file)
+        long_layout = layout_credits("Podróż", long, width=1920, font_path=font_file)
+        config, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+
+        self.assertGreater(_credit_font_size("heading", 1.0), _credit_font_size("body", 1.0))
+        self.assertGreater(_credit_row_gap("heading", 44), _credit_row_gap("body", 30))
+        self.assertGreater(_credit_lead_gap("heading", "year", 44), _credit_row_gap("year", 27))
+        self.assertEqual(_credit_lead_gap("heading", "body", 44), 0)
+        short_time = _credit_duration(short_layout, config, width=1920, height=1080)
+        long_time = _credit_duration(long_layout, config, width=1920, height=1080)
+        speed_1080 = config.credits_scroll_px_per_s
+        expected_scroll = (1080 + short_layout.image_height) / speed_1080
+        self.assertAlmostEqual(short_time, max(config.credits_duration_s, short_layout.line_count * config.credit_seconds_per_line, expected_scroll))
+        self.assertGreater(long_layout.image_height, short_layout.image_height)
+        self.assertGreater(long_time, short_time)
+
+        final_layout = layout_credits("Podróż", short, width=2560, font_path=font_file)
+        final_time = _credit_duration(final_layout, config, width=2560, height=1440)
+        expected_1440 = (1440 + final_layout.image_height) / (speed_1080 * 1440 / 1080)
+        self.assertAlmostEqual(final_time, max(config.credits_duration_s, final_layout.line_count * config.credit_seconds_per_line, expected_1440))
+        self.assertAlmostEqual(_credit_font_size("body", 2560 / 1920) / _credit_font_size("body", 1.0), 4 / 3, delta=0.02)
+
+    def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
+        output = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run") as run_process:
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                limit=1,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["scene_count"], 1)
+        self.assertEqual(result["output"], str(self.project / "output_draft.mp4"))
+        self.assertIn("zdjęcia pionowe: 1", output.getvalue())
+        self.assertIn("Sceny: 1", output.getvalue())
+        self.assertIn("xfade INTRO → CZARNA KŁADKA OTWARCIA", output.getvalue())
+        self.assertIn("Całkowity czas:", output.getvalue())
+        self.assertFalse((self.project / "output_draft.mp4").exists())
+        run_process.assert_not_called()
+
+    def test_dry_run_probes_audio_length_and_reports_looping(self):
+        music = self.root / "short.mp3"
+        music.write_bytes(b"synthetic; ffprobe is mocked")
+        output = io.StringIO()
+        probe_output = json.dumps({"streams": [{"duration": "5.0", "sample_rate": "44100"}], "format": {"duration": "5.0"}})
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=probe_output, stderr=""),
+        ) as run_process:
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                music_path=music,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(run_process.call_count, 1)
+        command = run_process.call_args.args[0]
+        self.assertIn("ffprobe", command[0])
+        self.assertIn("5.00 s; zapętlenie", output.getvalue())
+
+    def test_ffmpeg_error_includes_last_twenty_nonempty_stderr_lines(self):
+        diagnostics = [f"old diagnostic {index}" for index in range(8)]
+        diagnostics += ["[Parsed_xfade_66] The inputs needs to be a constant frame rate"]
+        diagnostics += [f"tail diagnostic {index}" for index in range(14)]
+        stderr = "\n\n".join(diagnostics)
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr=stderr),
+        ):
+            with self.assertRaises(RenderError) as raised:
+                run_render(
+                    "render-test",
+                    project_dir=self.project,
+                    config_path=self.config,
+                    output_path=self.project / "failed.mp4",
+                )
+        message = str(raised.exception)
+        self.assertNotIn("old diagnostic 0", message)
+        self.assertIn("old diagnostic 4", message)
+        self.assertIn("[Parsed_xfade_66] The inputs needs to be a constant frame rate", message)
+        self.assertIn("tail diagnostic 13", message)
+
+    def test_missing_ffmpeg_has_actionable_error(self):
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffmpeg" else "/mock/ffprobe"):
+            with self.assertRaisesRegex(RenderError, "Nie znaleziono `ffmpeg`"):
+                run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True)
+
+    def test_missing_ffprobe_has_actionable_error(self):
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffprobe" else "/mock/ffmpeg"):
+            with self.assertRaisesRegex(RenderError, "Nie znaleziono `ffprobe`"):
+                run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True)
+
+    def test_cli_routes_render_and_force_controls_existing_output(self):
+        output_path = self.project / "custom.mp4"
+        output_path.write_bytes(b"old file")
+        stderr = io.StringIO()
+        with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}"), patch(
+            "photo_inventory.render.subprocess.run"
+        ) as run_process:
+            with patch("sys.stderr", stderr):
+                code = main([
+                    "render", "--project-id", "render-test",
+                    "--project-dir", str(self.project), "--config", str(self.config),
+                    "--output", str(output_path),
+                ])
+        self.assertEqual(code, 2)
+        self.assertIn("Dodaj --force", stderr.getvalue())
+        run_process.assert_not_called()
+
+        captured: dict[str, object] = {}
+
+        def fake_ffmpeg(command, *, check, capture_output, text):
+            captured["command"] = command
+            script = Path(command[command.index("-/filter_complex") + 1])
+            captured["graph"] = script.read_text(encoding="utf-8")
+            Path(command[-1]).write_bytes(b"synthetic MP4 data")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render.os.replace", wraps=os.replace
+        ) as replace_file:
+            code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(self.config),
+                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "2",
+            ])
+        self.assertEqual(code, 0)
+        replace_file.assert_called_once()
+        self.assertEqual(Path(replace_file.call_args.args[1]), output_path)
+        self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
+
+        stderr = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render.os.replace", side_effect=PermissionError("file is locked")
+        ), patch("sys.stderr", stderr):
+            locked_code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(self.config),
+                "--output", str(output_path), "--profile", "draft", "--force", "--limit", "2",
+            ])
+        self.assertEqual(locked_code, 2)
+        self.assertIn("zamknij go w odtwarzaczu", stderr.getvalue())
+        self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
+
+        command = captured["command"]
+        self.assertIn("libx264", command)
+        self.assertIn("high", command)
+        self.assertIn("+faststart", command)
+        self.assertNotIn("-threads", command)
+        self.assertNotIn("-threads:v", command)
+        self.assertNotIn("-threads:a", command)
+        graph = captured["graph"]
+        self.assertIn("1920", graph)
+        self.assertIn("zoompan=", graph)
+        self.assertIn("setpts=PTS-STARTPTS,scale=3840:2160", graph)
+        self.assertIn("d=1:s=3840x2160:fps=30,scale=1920:1080:flags=lanczos,fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
+        scene_source = next(line for line in graph.splitlines() if "zoompan=" in line)
+        self.assertLess(scene_source.index("setpts=PTS-STARTPTS"), scene_source.index("zoompan="))
+        scene_output = next(line for line in graph.splitlines() if "overlay=x=0" in line)
+        self.assertNotIn("setpts=PTS-STARTPTS", scene_output)
+        canonical_xfade_output = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
+        self.assertEqual(graph.count(canonical_xfade_output), 6)
+        self.assertEqual(graph.count(canonical_xfade_output), graph.count("xfade=transition="))
+        self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", graph)
+        for filter_chain in graph.splitlines():
+            if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
+                self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
+        self.assertIn("zoompan=z='1+0.180000*on/", graph)
+        self.assertIn("s=3840x2160:fps=30", graph)
+        self.assertNotIn("s=7680x4320:fps=30", graph)
+        self.assertIn("scale=1920:1080:flags=lanczos", graph)
+        transitions = [
+            line.split("xfade=transition=", 1)[1].split(":", 1)[0]
+            for line in graph.splitlines()
+            if "xfade=transition=" in line
+        ]
+        self.assertEqual(transitions, ["fade", "fade", "fade", "fade", "fade", "smoothleft"])
+        self.assertIn("fade=t=out:st=2.200000:d=0.800000:color=black", graph)
+        self.assertIn("fade=t=in:st=0:d=1.500000:color=black", graph)
+        self.assertIn("fade=t=out:st=3.000000:d=2.000000:color=black", graph)
+        self.assertEqual(graph.count("fade=t=in:st=1.150000:d=0.350000:alpha=1"), 2)
+        self.assertIn("fade=t=out:st=3.500000:d=0.350000:alpha=1", graph)
+        self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
+        self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
+        self.assertIn("pre_credits_black.png", " ".join(str(item) for item in command))
+        self.assertEqual(graph.count("fps=fps=30"), 21)
+        self.assertEqual(graph.count("settb=1/30"), 19)
+
+        threaded_config = self.root / "threaded.yaml"
+        threaded_config.write_text(
+            self.config.read_text(encoding="utf-8").replace("render:\n", "render:\n  threads: 4\n", 1),
+            encoding="utf-8",
+        )
+        threaded_output = self.project / "threaded.mp4"
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+            code = main([
+                "render", "--project-id", "render-test",
+                "--project-dir", str(self.project), "--config", str(threaded_config),
+                "--output", str(threaded_output), "--limit", "1",
+            ])
+        self.assertEqual(code, 0)
+        threaded_command = captured["command"]
+        self.assertEqual(threaded_command[threaded_command.index("-threads:v") + 1], "4")
+
+    def test_chunked_render_uses_lossless_intermediates_and_reports_progress(self):
+        output_path = self.project / "chunked.mp4"
+        calls: list[list[str]] = []
+        graphs: list[str] = []
+        callback_events: list[tuple[int, int, str]] = []
+
+        def fake_ffmpeg(command, *, check, capture_output, text):
+            calls.append(command)
+            filter_script = Path(command[command.index("-/filter_complex") + 1])
+            graphs.append(filter_script.read_text(encoding="utf-8"))
+            Path(command[-1]).write_bytes(b"lossless intermediate or final mp4")
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        console = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+            "photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4
+        ), patch("photo_inventory.render._RENDER_BATCH_SIZE", 3):
+            result = run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                output_path=output_path,
+                stream=console,
+                progress_callback=lambda completed, total, message: callback_events.append((completed, total, message)),
+            )
+
+        self.assertEqual(len(calls), 4)  # three small FFV1 batches, then final xfade encoding
+        self.assertTrue(all(command[command.index("-c:v") + 1] == "ffv1" for command in calls[:-1]))
+        self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "libx264")
+        self.assertEqual(calls[-1].count("-i"), 3)
+        final_graph = graphs[-1]
+        cfr_normalization = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
+        self.assertIn(f"[0:v]{cfr_normalization},trim=", final_graph)
+        self.assertIn(f"[1:v]{cfr_normalization},trim=", final_graph)
+        self.assertEqual(final_graph.count(cfr_normalization), 5)  # three inputs plus two successive xfade outputs
+        self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", final_graph)
+        for batch_graph in graphs:
+            self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", batch_graph)
+            for filter_chain in batch_graph.splitlines():
+                if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
+                    self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
+        for batch_graph in graphs[:-1]:
+            self.assertEqual(batch_graph.count(cfr_normalization), batch_graph.count("xfade=transition="))
+        self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
+        self.assertEqual(float(calls[-1][calls[-1].index("-t") + 1]), result["duration_s"])
+        self.assertTrue(output_path.is_file())
+        self.assertIn("Renderowanie scen 1–1/2", console.getvalue())
+        self.assertIn("Łączenie segmentów i kodowanie końcowe", console.getvalue())
+        self.assertTrue(any(total == 2 and "Łączenie segmentów" in message for _done, total, message in callback_events))
+        self.assertEqual(callback_events[-1][:2], (2, 2))
+
+    def test_audio_directory_is_sorted_and_track_edges_are_crossfaded(self):
+        music_dir = self.root / "music"
+        music_dir.mkdir()
+        (music_dir / "B.wav").write_bytes(b"b")
+        (music_dir / "a.mp3").write_bytes(b"a")
+        probe_output = json.dumps({"streams": [{"duration": "10", "sample_rate": "48000"}], "format": {"duration": "10"}})
+        with self._mock_binaries(), patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=probe_output, stderr=""),
+        ) as run_process:
+            output = io.StringIO()
+            run_render(
+                "render-test",
+                project_dir=self.project,
+                config_path=self.config,
+                music_path=music_dir,
+                dry_run=True,
+                stream=output,
+            )
+        self.assertEqual(run_process.call_count, 2)
+        self.assertIn("a.mp3", run_process.call_args_list[0].args[0][-1])
+        self.assertIn("B.wav", run_process.call_args_list[1].args[0][-1])
+        self.assertIn("19.50 s", output.getvalue())
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")
+class FfmpegIntegrationTests(unittest.TestCase):
+    def test_two_synthetic_images_render_to_mp4_with_expected_duration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            project = root / "project"
+            source.mkdir()
+            project.mkdir()
+            _write_jpeg(source / "first.jpg", size=(64, 36))
+            _write_jpeg(source / "second.jpg", size=(36, 64))
+            ids = ["100000000001", "100000000002"]
+            photos = [
+                {"photo_id": ids[0], "relative_path": "first.jpg"},
+                {"photo_id": ids[1], "relative_path": "second.jpg"},
+            ]
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "smoke",
+                "source_root": str(source),
+                "photos": photos,
+            }), encoding="utf-8")
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA,
+                "title": "Test podróży",
+                "scenes": [
+                    {"scene_order": i + 1, "photo_id": photo_id, "caption": f"Kadr {i + 1}", "duration_s": 0.6, "uncertain": False, "facts_used": []}
+                    for i, photo_id in enumerate(ids)
+                ],
+            }), encoding="utf-8")
+            config = root / "fast.yaml"
+            config.write_text(
+                "render:\n"
+                "  transition_s: 0.1\n"
+                "  intro_duration_s: 0.5\n"
+                "  credits_duration_s: 1.0\n"
+                "  credit_seconds_per_line: 0.1\n"
+                "  first_scene_fade_in_s: 0.2\n"
+                "  last_scene_fade_out_s: 0.2\n"
+                "  outro_duration_s: 0.5\n"
+                "  profiles:\n"
+                "    draft:\n"
+                "      width: 320\n"
+                "      height: 180\n"
+                "      fps: 10\n"
+                "      preset: superfast\n"
+                "      crf: 35\n"
+                "      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "smoke.mp4"
+            with patch("photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4):
+                result = run_render(
+                    "smoke",
+                    project_dir=project,
+                    config_path=config,
+                    output_path=output,
+                )
+            self.assertTrue(output.is_file())
+            probe = subprocess.run(
+                [
+                    shutil.which("ffprobe"), "-v", "error", "-count_frames",
+                    "-show_entries", "stream=nb_read_frames,r_frame_rate,duration:format=duration",
+                    "-of", "json", str(output),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            probe_data = json.loads(probe.stdout)
+            video_stream = next(stream for stream in probe_data["streams"] if stream.get("codec_type", "video") == "video")
+            self.assertEqual(int(video_stream["nb_read_frames"]), result["total_frames"])
+            self.assertEqual(video_stream["r_frame_rate"], "10/1")
+            self.assertAlmostEqual(float(video_stream["duration"]), result["total_frames"] / 10, delta=1e-6)
+            self.assertAlmostEqual(float(probe_data["format"]["duration"]), result["duration_s"], delta=1e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()
