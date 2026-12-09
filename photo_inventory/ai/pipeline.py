@@ -323,30 +323,60 @@ def _response_json(response: Any) -> dict[str, Any]:
     return parsed
 
 
-def _validate_vision_response(response: dict[str, Any], batch: list[dict[str, Any]]) -> dict[str, str]:
+def _parse_vision_response(
+    response: dict[str, Any],
+    batch: list[dict[str, Any]],
+    *,
+    allow_single_id_correction: bool = False,
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Keep valid entries and report missing IDs instead of rejecting a whole batch."""
     entries = response.get("photos")
-    expected = {photo["photo_id"] for photo in batch}
+    expected_ids = [photo["photo_id"] for photo in batch]
+    expected = set(expected_ids)
     if not isinstance(entries, list):
-        raise AiError("Odpowiedź Etapu A nie zawiera tablicy photos.")
+        return {}, expected_ids, ["odpowiedź nie zawiera tablicy photos"]
+
     notes: dict[str, str] = {}
+    diagnostics: list[str] = []
+    unknown_ids: list[str] = []
+    duplicate_ids: list[str] = []
+    invalid_entries = 0
     for item in entries:
         if not isinstance(item, dict):
-            raise AiError("Nieprawidłowy element photos w odpowiedzi Etapu A.")
+            invalid_entries += 1
+            continue
         photo_id = item.get("photo_id")
         note = item.get("vision_notes")
+        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600 or _contains_private_location_data(note):
+            invalid_entries += 1
+            continue
         if not isinstance(photo_id, str) or photo_id not in expected:
-            raise AiError("Gemini zwrócił photo_id spoza bieżącej partii; partia nie została zapisana.")
+            if isinstance(photo_id, str):
+                unknown_ids.append(photo_id)
+            else:
+                unknown_ids.append("<brak photo_id>")
+            if allow_single_id_correction and len(expected_ids) == 1 and len(entries) == 1 and isinstance(photo_id, str):
+                photo_id = expected_ids[0]
+                diagnostics.append(f"skorygowano przekręcone photo_id {item.get('photo_id')!r} dla jedynego wysłanego zdjęcia")
+            else:
+                continue
         if photo_id in notes:
-            raise AiError("Gemini zwrócił powtórzone photo_id; partia nie została zapisana.")
-        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600:
-            raise AiError(f"Brak krótkiego opisu dla {photo_id}; partia nie została zapisana.")
-        if _contains_private_location_data(note):
-            raise AiError(f"Opis {photo_id} zawiera współrzędne lub ścieżkę dyskową; partia nie została zapisana.")
+            duplicate_ids.append(photo_id)
+            continue
         notes[photo_id] = note.strip()
-    if set(notes) != expected:
-        missing = ", ".join(sorted(expected - set(notes)))
-        raise AiError(f"Brakuje opisów dla photo_id: {missing}; partia nie została zapisana.")
-    return notes
+
+    missing_ids = [photo_id for photo_id in expected_ids if photo_id not in notes]
+    if len(entries) != len(expected_ids):
+        diagnostics.append(f"model zwrócił {len(entries)}/{len(expected_ids)} elementów")
+    if unknown_ids:
+        diagnostics.append("nieznane photo_id: " + ", ".join(unknown_ids[:5]))
+    if duplicate_ids:
+        diagnostics.append("zduplikowane photo_id: " + ", ".join(dict.fromkeys(duplicate_ids)))
+    if invalid_entries:
+        diagnostics.append(f"nieprawidłowe wpisy/opisy: {invalid_entries}")
+    if missing_ids:
+        diagnostics.append("brak opisów dla: " + ", ".join(missing_ids))
+    return notes, missing_ids, diagnostics
 
 
 def run_describe(
@@ -372,6 +402,9 @@ def run_describe(
     selected = select_vision_candidates(photos, moments, max_photos=max_photos, preview_root=folder / "previews")
     if not selected:
         raise AiError("Brak zdjęć do analizy Vision AI.")
+    # Candidate selection balances moments; restore chronological context before
+    # forming batches so each API request contains nearby dates together.
+    selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     _set_vision_selection(moments, selected, folder)
     _ready_photos(folder, selected)
     notes_path = folder / "vision_notes.json"
@@ -400,7 +433,10 @@ def run_describe(
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
     batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
-    for batch_number, batch in enumerate(batches, start=1):
+    request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
+    api_calls = 0
+
+    def request_batch(batch: list[dict[str, Any]]) -> Any:
         contents: list[Any] = [types.Part.from_text(text=(
             "Opisz każde zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
             "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu podglądem JPEG. "
@@ -410,8 +446,7 @@ def run_describe(
             metadata = api_metadata(photo)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
             contents.append(types.Part.from_bytes(data=_read_preview_bytes(folder, photo), mime_type="image/jpeg"))
-        request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
-        response = call_with_retry(
+        return call_with_retry(
             lambda: gemini.models.generate_content(model=config.model, contents=contents, config=request_config),
             max_retries=config.max_retries,
             initial_delay_s=config.retry_initial_delay_s,
@@ -419,11 +454,72 @@ def run_describe(
             sleep=sleep,
             model=config.model,
         )
-        returned = _validate_vision_response(_response_json(response), batch)
-        completed.update(returned)
+
+    def save_completed() -> None:
         _atomic_write_json(notes_path, _vision_document(selected, completed))
-        print(f"Zapisano partię {batch_number}/{len(batches)} ({len(completed)}/{len(photos)} opisów).", file=output)
-    return {"dry_run": False, "completed_count": len(completed), "api_calls": len(batches)}
+
+    for batch_number, batch in enumerate(batches, start=1):
+        response = request_batch(batch)
+        api_calls += 1
+        try:
+            response_data = _response_json(response)
+            returned, missing_ids, diagnostics = _parse_vision_response(response_data, batch)
+        except AiError as exc:
+            returned = {}
+            missing_ids = [photo["photo_id"] for photo in batch]
+            diagnostics = [str(exc)]
+
+        if returned:
+            completed.update(returned)
+            save_completed()
+        if diagnostics:
+            print(f"Ostrzeżenie: odpowiedź partii {batch_number} — {'; '.join(diagnostics)}.", file=output)
+
+        # Retry only the omitted photos, one image per request, at most twice.
+        for missing_id in missing_ids:
+            photo = next(photo for photo in batch if photo["photo_id"] == missing_id)
+            recovered = False
+            last_diagnostics: list[str] = []
+            for attempt in range(1, 3):
+                try:
+                    response = request_batch([photo])
+                    api_calls += 1
+                    response_data = _response_json(response)
+                    single_notes, still_missing, single_diagnostics = _parse_vision_response(
+                        response_data, [photo], allow_single_id_correction=True,
+                    )
+                except AiError as exc:
+                    single_notes = {}
+                    still_missing = [missing_id]
+                    single_diagnostics = [str(exc)]
+                last_diagnostics = single_diagnostics
+                if missing_id in single_notes and not still_missing:
+                    completed.update(single_notes)
+                    save_completed()
+                    recovered = True
+                    if single_diagnostics:
+                        print(f"Informacja: {missing_id} — {'; '.join(single_diagnostics)}.", file=output)
+                    break
+                print(
+                    f"Ostrzeżenie: brak poprawnego opisu dla {missing_id} w próbie pojedynczej {attempt}/2"
+                    + (f" ({'; '.join(single_diagnostics)})." if single_diagnostics else "."),
+                    file=output,
+                )
+            if not recovered:
+                detail = f"; {'; '.join(last_diagnostics)}" if last_diagnostics else ""
+                print(f"Ostrzeżenie: pominięto zdjęcie {missing_id} po 2 próbach{detail}.", file=output)
+
+        print(
+            f"Zapisano partię {batch_number}/{len(batches)} "
+            f"({len(completed)}/{len(selected)} wybranych zdjęć; w projekcie: {len(photos)}).",
+            file=output,
+        )
+    return {
+        "dry_run": False,
+        "completed_count": len(completed),
+        "skipped_count": len(selected) - len(completed),
+        "api_calls": api_calls,
+    }
 
 
 def _clean_vision_document(path: Path, photos: list[dict[str, Any]]) -> list[dict[str, Any]]:

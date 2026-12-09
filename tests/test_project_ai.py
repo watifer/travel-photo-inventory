@@ -436,6 +436,7 @@ class AiPipelineTests(unittest.TestCase):
     def test_describe_preselects_large_pool_and_persists_same_moment_alternatives(self):
         ids = self.write_project(12)
         fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
             "photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16))
         ):
@@ -447,7 +448,7 @@ class AiPipelineTests(unittest.TestCase):
                 execute=True,
                 client=fake,
                 sleep=lambda _delay: None,
-                stream=io.StringIO(),
+                stream=output,
             )
         sent_ids = [
             json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
@@ -456,22 +457,125 @@ class AiPipelineTests(unittest.TestCase):
         ]
         self.assertEqual(len(sent_ids), 4)
         self.assertEqual(result["completed_count"], 4)
+        self.assertIn("4/4 wybranych zdjęć; w projekcie: 12", output.getvalue())
         moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
         self.assertEqual(moments["vision_photo_ids"], sent_ids)
         alternatives = moments["episodes"][0]["alternatives"]
         self.assertTrue(alternatives[sent_ids[0]])
         self.assertEqual(len(alternatives[sent_ids[0]]), 11)
 
-    def test_describe_saves_each_batch_and_resumes_after_failure(self):
-        ids = self.write_project(11)
+    def test_describe_saves_partial_batch_and_repairs_single_misidentified_photo(self):
+        ids = self.write_project(10)
+        missing_id = ids[4]
 
-        def fail_second_batch(kwargs, _call):
-            batch_ids = [
+        def partial_then_corrected(kwargs, call_number):
+            sent_ids = [
                 json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
                 for part in kwargs["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
-            if batch_ids == ids[:10]:
+            if call_number == 1:
+                response = json.loads(self.describe_response(kwargs).text)
+                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                return SimpleNamespace(text=json.dumps(response))
+            self.assertEqual(sent_ids, [missing_id])
+            saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["photos"]), 9, "valid batch entries are persisted before the individual retry")
+            return SimpleNamespace(text=json.dumps({
+                "photos": [{"photo_id": missing_id[:-1] + "x", "vision_notes": "Uzupełniony opis pojedynczego kadru."}]
+            }))
+
+        fake = FakeClient(partial_then_corrected)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["skipped_count"], 0)
+        self.assertEqual(result["api_calls"], 2)
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        self.assertEqual({item["photo_id"] for item in saved["photos"]}, set(ids))
+        self.assertIn("skorygowano przekręcone photo_id", output.getvalue())
+        self.assertIn("9/10 elementów", output.getvalue())
+
+    def test_describe_skips_unrecoverable_photo_and_continues_remaining_batches(self):
+        self.write_project(11)
+        missing_id = None
+
+        def omit_one_then_finish(kwargs, call_number):
+            nonlocal missing_id
+            sent_ids = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+                for part in kwargs["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            if call_number == 1:
+                missing_id = sent_ids[0]
+                response = json.loads(self.describe_response(kwargs).text)
+                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                return SimpleNamespace(text=json.dumps(response))
+            if call_number in (2, 3):
+                self.assertEqual(sent_ids, [missing_id])
+                return SimpleNamespace(text=json.dumps({"photos": []}))
+            return self.describe_response(kwargs)
+
+        fake = FakeClient(omit_one_then_finish)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertEqual(result["api_calls"], 4)
+        self.assertIn(f"pominięto zdjęcie {missing_id} po 2 próbach", output.getvalue())
+        saved_ids = {item["photo_id"] for item in json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))["photos"]}
+        self.assertNotIn(missing_id, saved_ids)
+        self.assertEqual(len(saved_ids), 10)
+
+    def test_describe_sorts_selected_photos_chronologically_before_batching(self):
+        self.write_project(12)
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for index, photo in enumerate(manifest["photos"]):
+            photo["taken_at"] = f"2026-12-{12 - index:02d}T10:00:00+00:00"
+            photo["relative_path"] = f"trip/{12 - index:02d}.jpg"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        chronological = sorted(manifest["photos"], key=lambda photo: (photo["taken_at"], photo["relative_path"]))
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline.select_vision_candidates", return_value=list(reversed(manifest["photos"])),
+        ):
+            run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                max_vision_photos=12, execute=True, client=fake,
+                sleep=lambda _delay: None, stream=io.StringIO(),
+            )
+        batches = []
+        for call in fake.models.calls:
+            batches.append([
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+                for part in call["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ])
+        expected_ids = [photo["photo_id"] for photo in chronological]
+        self.assertEqual(batches, [expected_ids[:10], expected_ids[10:]])
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(moments["vision_photo_ids"], expected_ids)
+
+    def test_describe_saves_each_batch_and_resumes_after_failure(self):
+        self.write_project(11)
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        expected_retry_ids = [
+            photo["photo_id"]
+            for photo in sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))[10:]
+        ]
+
+        def fail_second_batch(kwargs, call_number):
+            if call_number == 1:
                 return self.describe_response(kwargs)
             raise FakeHttpError(503)
 
@@ -517,7 +621,7 @@ class AiPipelineTests(unittest.TestCase):
             for part in resumed_client.models.calls[0]["contents"]
             if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
         ]
-        self.assertEqual(resumed_ids, [ids[-1]])
+        self.assertEqual(resumed_ids, expected_retry_ids)
 
     def test_storyboard_sends_text_only_allowlisted_metadata_and_validates_fact_ids(self):
         ids = self.write_project(1, with_vision_notes=True)
