@@ -529,17 +529,20 @@ class RendererTests(unittest.TestCase):
     def test_chunked_render_uses_lossless_intermediates_and_reports_progress(self):
         output_path = self.project / "chunked.mp4"
         calls: list[list[str]] = []
+        graphs: list[str] = []
         callback_events: list[tuple[int, int, str]] = []
 
         def fake_ffmpeg(command, *, check, capture_output, text):
             calls.append(command)
+            filter_script = Path(command[command.index("-/filter_complex") + 1])
+            graphs.append(filter_script.read_text(encoding="utf-8"))
             Path(command[-1]).write_bytes(b"lossless intermediate or final mp4")
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
         console = io.StringIO()
         with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
             "photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4
-        ):
+        ), patch("photo_inventory.render._RENDER_BATCH_SIZE", 3):
             result = run_render(
                 "render-test",
                 project_dir=self.project,
@@ -549,15 +552,19 @@ class RendererTests(unittest.TestCase):
                 progress_callback=lambda completed, total, message: callback_events.append((completed, total, message)),
             )
 
-        self.assertEqual(len(calls), 3)  # two small FFV1 batches, then a two-input final xfade
-        self.assertEqual(calls[0][calls[0].index("-c:v") + 1], "ffv1")
-        self.assertEqual(calls[1][calls[1].index("-c:v") + 1], "ffv1")
+        self.assertEqual(len(calls), 4)  # three small FFV1 batches, then final xfade encoding
+        self.assertTrue(all(command[command.index("-c:v") + 1] == "ffv1" for command in calls[:-1]))
         self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "libx264")
-        self.assertEqual(calls[-1].count("-i"), 2)
+        self.assertEqual(calls[-1].count("-i"), 3)
+        final_graph = graphs[-1]
+        cfr_normalization = "fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS"
+        self.assertIn(f"[0:v]{cfr_normalization},trim=", final_graph)
+        self.assertIn(f"[1:v]{cfr_normalization},trim=", final_graph)
+        self.assertEqual(final_graph.count(cfr_normalization), 5)  # three inputs plus two successive xfade outputs
         self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
         self.assertEqual(float(calls[-1][calls[-1].index("-t") + 1]), result["duration_s"])
         self.assertTrue(output_path.is_file())
-        self.assertIn("Renderowanie scen 1–2/2", console.getvalue())
+        self.assertIn("Renderowanie scen 1–1/2", console.getvalue())
         self.assertIn("Łączenie segmentów i kodowanie końcowe", console.getvalue())
         self.assertTrue(any(total == 2 and "Łączenie segmentów" in message for _done, total, message in callback_events))
         self.assertEqual(callback_events[-1][:2], (2, 2))

@@ -1364,8 +1364,8 @@ def _build_filter_graph(
         frame_count = segment.input_frames
         if segment.kind == "chunk":
             graph.append(
-                f"[{primary}:v]fps=fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS,"
-                f"setsar=1,format=yuv420p,{color_metadata},settb=1/{fps}[{clip}]"
+                f"[{primary}:v]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
+                f"setpts=PTS-STARTPTS,trim=end_frame={frame_count},{color_metadata}[{clip}]"
             )
         elif segment.kind in {"intro", "end"}:
             filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,fps={fps},trim=end_frame={frame_count},setpts=PTS-STARTPTS"]
@@ -1523,7 +1523,8 @@ def _build_filter_graph(
         )
         graph.append(
             f"[{current}][{next_clip}]xfade=transition={transition_name}:duration={duration_s:.9f}:offset={offset_s:.9f},"
-            f"setsar=1,format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[{output_label}]"
+            f"fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS,"
+            f"{color_metadata}[{output_label}]"
         )
         current = output_label
     graph.append(
