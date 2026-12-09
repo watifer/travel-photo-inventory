@@ -220,6 +220,23 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(Path(story_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
         self.assertTrue(vision_path.exists())
 
+    def test_blank_intro_title_keeps_selected_concept_title_from_ai(self):
+        self.app._save_state(self.project, {"project_name": "Wyjazd", "title": "", "selected_concept": 2})
+
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({"title": "Opowieść z koncepcji", "scenes": [
+                {"photo_id": self.ids[0], "caption": "Scena", "duration_s": 5},
+            ]}), encoding="utf-8")
+            return {"scene_count": 1}
+
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard):
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/storyboard", data={"concept": 2, "force": True})
+            self.assertEqual(status, 200)
+            job = self.wait_job(json.loads(body)["job_id"])
+        self.assertEqual(job["status"], "done", job.get("message"))
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["title"], "Opowieść z koncepcji")
+
     def test_step_one_custom_title_updates_existing_storyboard_title(self):
         status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"title": "Alicja w bezdrożach Omanu"})
         self.assertEqual(status, 200)
@@ -341,6 +358,70 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("Content-Type"), "image/jpeg")
             self.assertTrue(response.read())
+
+    def test_music_volume_is_normalized_for_step_one_resave_and_legacy_zero(self):
+        for legacy, expected in ((0.0, 0.4), (0.2, 0.2), (0.35, 0.4), (0.5, 0.4), (0.65, 0.65)):
+            self.write_json("creator_state.json", {"schema_version": "creator-state-v1", "state": {
+                "title": "Trip name", "subtitle": "Intro title", "music_volume": legacy,
+            }})
+            loaded = self.app.project(self.project_id)["state"]
+            self.assertEqual(loaded["music_volume"], expected)
+            self.assertGreater(loaded["music_volume"], 0)
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={
+                "project_name": "Trip name", "title": "Intro title", "music_volume": 0.2,
+            })
+            self.assertEqual(status, 200)
+            saved = json.loads(body)["state"]
+            self.assertEqual(saved["music_volume"], 0.2)
+            self.assertGreater(saved["music_volume"], 0)
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"music_volume": 0.0})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["music_volume"], 0.4)
+        render_config = (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
+        self.assertIn("music_volume: 0.4", render_config)
+
+    def test_step_one_project_name_and_intro_title_are_distinct(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={
+            "project_name": "Wakacje rodzinne", "title": "Podróż przez Oman", "subtitle": "Oman", "year": "2026",
+        })
+        self.assertEqual(status, 200)
+        state = json.loads(body)["state"]
+        self.assertEqual(state["project_name"], "Wakacje rodzinne")
+        self.assertEqual(state["title"], "Podróż przez Oman")
+        self.assertEqual(state["subtitle"], "Oman")
+        self.assertEqual(state["year"], "2026")
+        self.assertEqual(self.app.project(self.project_id)["title"], "Wakacje rodzinne")
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Podróż przez Oman")
+
+    def test_mp4_download_is_an_attachment_with_safe_filename(self):
+        (self.project / "output_final.mp4").write_bytes(b"mock mp4")
+        self.write_json("storyboard.json", {"title": "Wakacje: Łódź / 2026", "scenes": [
+            {"photo_id": self.ids[0], "caption": "", "duration_s": 5},
+        ]})
+        request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=final", headers={"X-Creator-Token": self.token})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "video/mp4")
+            disposition = response.headers.get("Content-Disposition", "")
+            self.assertIn("attachment", disposition)
+            self.assertIn('filename="Wakacje-Lodz-2026.mp4"', disposition)
+            self.assertEqual(response.read(), b"mock mp4")
+        with self.assertRaises(HTTPError) as invalid:
+            request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=../../etc/passwd", headers={"X-Creator-Token": self.token})
+            urlopen(request, timeout=4)
+        self.assertEqual(invalid.exception.code, 400)
+
+    def test_alternative_thumbnails_open_lightbox_without_action_click_bubbling(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn("flex:0 0 190px", html)
+        self.assertIn("width:174px;height:124px", html)
+        self.assertIn("img.onclick=e=>{e.preventDefault();e.stopPropagation();openLightbox", html)
+        self.assertIn("function openLightbox(photoId,label,actions=null)", html)
+        self.assertIn("function closePhotoLightbox()", html)
+        self.assertIn("lightboxPrimaryAction", html)
+        self.assertIn("add.onclick=e=>{e.preventDefault();e.stopPropagation();addPhotoToStoryboard", html)
 
     def test_original_photo_path_and_system_open_endpoint(self):
         path = self.app.original_photo_path(self.project_id, self.ids[0])
