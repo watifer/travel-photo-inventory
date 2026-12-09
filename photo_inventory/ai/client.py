@@ -1,8 +1,13 @@
 """Thin Gemini SDK adapter with explicit, bounded retry handling."""
 from __future__ import annotations
 
+import json
+import math
+import re
 import time
 from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 
@@ -42,6 +47,113 @@ def http_status_code(error: BaseException) -> int | None:
     return None
 
 
+def _response_header(error: BaseException, name: str) -> str | None:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) or getattr(error, "headers", None)
+    if not headers:
+        return None
+    try:
+        value = headers.get(name)
+        if value is None:
+            value = headers.get(name.lower())
+        if value is None:
+            for key, candidate in headers.items():
+                if str(key).casefold() == name.casefold():
+                    value = candidate
+                    break
+    except (AttributeError, TypeError):
+        return None
+    return str(value).strip() if value is not None else None
+
+
+def _retry_after_seconds(error: BaseException) -> float | None:
+    value = _response_header(error, "Retry-After")
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(seconds):
+        return None
+    if seconds < 0:
+        seconds = 0
+    return min(seconds, 65.0)
+
+
+_SECRET_VALUE_RE = re.compile(r"(?i)\b(?:api[_ -]?key|access[_ -]?token|authorization)\b\s*[:=]\s*[^\s,;]+")
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:key|api_key|access_token)=)[^&\s]+")
+_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+
+
+def _safe_429_reason(error: BaseException) -> str:
+    """Extract a short, scrubbed reason without stringifying a possibly secret URL."""
+    candidates: list[str] = []
+    response = getattr(error, "response", None)
+    payload: Any = None
+    json_reader = getattr(response, "json", None)
+    if callable(json_reader):
+        try:
+            payload = json_reader()
+        except Exception:
+            payload = None
+
+    allowed_keys = {
+        "message", "reason", "description", "quota_metric", "quotametric",
+        "quota_id", "quotaid", "quota_value", "quotavalue", "limit", "status",
+    }
+
+    def collect(value: Any, parent_key: str = "") -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                key_text = str(key).casefold().replace("-", "_")
+                if key_text in allowed_keys and isinstance(nested, (str, int, float)):
+                    candidates.append(str(nested))
+                elif isinstance(nested, (dict, list)):
+                    collect(nested, key_text)
+        elif isinstance(value, list):
+            for nested in value:
+                collect(nested, parent_key)
+
+    collect(payload)
+    for attribute in ("message", "reason"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, str) and value.strip():
+            candidates.append(value.strip())
+    if not candidates:
+        body = getattr(response, "text", None)
+        if isinstance(body, str) and body.strip():
+            candidates.append(body.strip())
+    if not candidates:
+        return "Gemini nie podał szczegółowego powodu."
+
+    reason = " — ".join(dict.fromkeys(candidates))
+    reason = _QUERY_SECRET_RE.sub(r"\1[ukryto]", reason)
+    reason = _SECRET_VALUE_RE.sub("[ukryto]", reason)
+    reason = _GOOGLE_KEY_RE.sub("[ukryto]", reason)
+    reason = " ".join(reason.split())
+    return reason[:240] + ("…" if len(reason) > 240 else "")
+
+
+def _quota_hint(reason: str) -> str:
+    normalized = reason.casefold().replace("_", " ").replace("-", " ")
+    daily = any(token in normalized for token in ("per day", "daily", "requests per day", "rpd"))
+    minute = any(token in normalized for token in ("per minute", "minute", "requests per minute", "rpm"))
+    if daily and minute:
+        return "Odpowiedź wskazuje na limity dzienne (RPD) i minutowe (RPM)."
+    if daily:
+        return "Odpowiedź wskazuje na dzienny limit RPD."
+    if minute:
+        return "Odpowiedź wskazuje na minutowy limit RPM."
+    return "Sprawdź, czy wyczerpał się limit minutowy (RPM) czy dzienny (RPD)."
+
+
 def call_with_retry(
     operation: Callable[[], Any],
     *,
@@ -59,7 +171,9 @@ def call_with_retry(
             status = http_status_code(exc)
             retryable = status == 429 or (status is not None and 500 <= status <= 599)
             if retryable and retries < max_retries:
-                delay = min(initial_delay_s * (2**retries), max_delay_s)
+                delay = _retry_after_seconds(exc) if status == 429 else None
+                if delay is None:
+                    delay = min(initial_delay_s * (2**retries), max_delay_s)
                 retries += 1
                 sleep(delay)
                 continue
@@ -73,6 +187,13 @@ def call_with_retry(
             if status in {401, 403}:
                 raise AiError(
                     f"Gemini odrzucił klucz lub dostęp (HTTP {status}). Sprawdź GEMINI_API_KEY i dostęp modelu na koncie."
+                ) from exc
+            if status == 429:
+                reason = _safe_429_reason(exc)
+                raise AiError(
+                    f"Gemini zwraca HTTP 429 po {retries + 1} próbach. Powód: {reason}. "
+                    f"{_quota_hint(reason)} Możesz przełączyć model główny lub `vision_model` w config.yaml; "
+                    "dla Etapu A ustaw lżejszy model w `vision_model`. Zapisane wcześniej partie vision_notes.json zachowano."
                 ) from exc
             if retryable:
                 raise AiError(

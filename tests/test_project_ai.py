@@ -14,23 +14,27 @@ from unittest.mock import patch
 from PIL import Image
 
 from photo_inventory.ai.client import AiError, call_with_retry
+from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA
 from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
-from photo_inventory.cli import main
+from photo_inventory.cli import _configure_utf8_streams, main
+from photo_inventory.candidates import select_vision_candidates
 from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISION_NOTES_SCHEMA,
     api_metadata,
+    run_concepts,
     run_describe,
     run_list_models,
     run_storyboard,
 )
-from photo_inventory.project_scan import MANIFEST_SCHEMA, scan_project
+from photo_inventory.project_scan import MANIFEST_SCHEMA, MOMENTS_SCHEMA, scan_project
 
 
 class FakeHttpError(Exception):
-    def __init__(self, code: int):
+    def __init__(self, code: int, response=None):
         super().__init__(f"synthetic HTTP {code}")
         self.code = code
+        self.response = response
 
 
 class FakeModels:
@@ -161,6 +165,44 @@ class ProjectScanTests(unittest.TestCase):
         self.assertIsNone(_safe_place_label("23.12345, 56.65432"))
         self.assertIsNone(_safe_place_label(r"C:\Photos\Oman"))
 
+    def test_flat_scan_groups_timestamps_bursts_and_undated_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "flat", root / "project"
+            source.mkdir()
+            dates = {
+                "IMG_001.jpg": "2026:07:01 10:00:00",
+                "IMG_002.jpg": "2026:07:01 10:00:30",
+                "IMG_003.jpg": "2026:07:01 12:00:00",
+                "IMG_004.jpg": None,
+            }
+            for index, name in enumerate(dates):
+                image = Image.new("RGB", (40 + index, 25), (index * 40, 70, 120))
+                image.save(source / name, format="JPEG")
+                image.close()
+
+            def metadata(path, *_args):
+                return {
+                    "dimensions": {"width_px": 40, "height_px": 25},
+                    "exif_orientation": 1,
+                    "orientation": "landscape",
+                    "exif_datetime": {"value": dates[path.name], "timezone": None},
+                    "gps": {"status": "brak"},
+                    "read_status": "ok",
+                    "read_error": None,
+                }
+
+            with patch("photo_inventory.project_scan.core._inspect_photo", side_effect=metadata):
+                manifest = scan_project(source, "flat-trip", project_dir=project, moment_gap_minutes=60)
+            moments = json.loads((project / "moments.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["summary"]["moment_count"], 3)
+            self.assertEqual(len(moments["episodes"]), 3)
+            first_burst_ids = moments["episodes"][0]["bursts"][0]["photo_ids"]
+            self.assertEqual(len(first_burst_ids), 2)
+            self.assertEqual(len(moments["episodes"][0]["alternatives"][first_burst_ids[0]]), 1)
+            self.assertEqual(moments["episodes"][-1]["kind"], "undated")
+            self.assertEqual(len(moments["episodes"][-1]["photo_ids"]), 1)
+
 
 class AiPipelineTests(unittest.TestCase):
     def setUp(self):
@@ -195,6 +237,82 @@ class AiPipelineTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_large_candidate_pool_is_balanced_across_moments_and_bursts(self):
+        photos = []
+        episodes = []
+        for episode_index in range(6):
+            ids = []
+            bursts = []
+            for burst_index in range(5):
+                burst_ids = []
+                for frame_index in range(10):
+                    index = episode_index * 50 + burst_index * 10 + frame_index + 1
+                    photo_id = f"{index:012x}"
+                    ids.append(photo_id)
+                    burst_ids.append(photo_id)
+                    photos.append({"photo_id": photo_id, "relative_path": f"IMG_{index:04d}.jpg"})
+                bursts.append({"burst_id": f"m{episode_index}-b{burst_index}", "photo_ids": burst_ids})
+            episodes.append({"moment_id": f"m{episode_index}", "photo_ids": ids, "bursts": bursts})
+        with patch("photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16) % 97)):
+            selected = select_vision_candidates(photos, {"episodes": episodes}, max_photos=60, preview_root=self.project / "previews")
+        selected_ids = {photo["photo_id"] for photo in selected}
+        self.assertEqual(len(selected), 60)
+        self.assertEqual(len(selected_ids), 60)
+        per_episode = [sum(photo_id in selected_ids for photo_id in episode["photo_ids"]) for episode in episodes]
+        self.assertEqual(per_episode, [10] * 6)
+        for episode in episodes:
+            burst_counts = [sum(photo_id in selected_ids for photo_id in burst["photo_ids"]) for burst in episode["bursts"]]
+            self.assertTrue(all(count > 0 for count in burst_counts))
+
+        one_photo_moments = [{"moment_id": f"one-{i}", "photo_ids": [photo["photo_id"]], "bursts": [{"photo_ids": [photo["photo_id"]]}]} for i, photo in enumerate(photos)]
+        with patch("photo_inventory.candidates._technical_photo_score", return_value=1.0):
+            spread = select_vision_candidates(photos, {"episodes": one_photo_moments}, max_photos=10, preview_root=self.project / "previews")
+        spread_indexes = [int(photo["photo_id"], 16) for photo in spread]
+        self.assertEqual(len(spread), 10)
+        self.assertGreater(spread_indexes[0], 1)
+        self.assertLess(spread_indexes[-1], 300)
+        self.assertTrue(all(right - left >= 20 for left, right in zip(spread_indexes, spread_indexes[1:])))
+
+    def test_facts_are_optional_and_plain_notes_do_not_require_fact_tags(self):
+        # An unrelated global facts file must not leak into a project that did
+        # not explicitly opt in with --facts.
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as cwd:
+            try:
+                os.chdir(cwd)
+                Path("fakty.md").write_text(
+                    "# Prywatne fakty do storyboardu\n\n## Kontekst\n- Temat: poprzednia podróż\n- [F1] Stary fakt.\n",
+                    encoding="utf-8",
+                )
+                empty = load_film_facts()
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(empty.text, "")
+        self.assertEqual(empty.ids, frozenset())
+        blank_file = self.root / "blank-facts.md"
+        blank_file.write_text("\n", encoding="utf-8")
+        self.assertEqual(load_film_facts(blank_file).text, "")
+        self.assertEqual(resolve_topic_tone(empty, None, None), ("osobista opowieść z podróży", "naturalny, lekki i rzeczowy"))
+        notes = self.root / "ordinary-notes.txt"
+        notes.write_text("W drodze zgubiliśmy parasol.\nPogoda zmieniała się co godzinę.", encoding="utf-8")
+        loose = load_film_facts(notes)
+        self.assertEqual(loose.text, "W drodze zgubiliśmy parasol.\nPogoda zmieniała się co godzinę.")
+        self.assertEqual(loose.ids, frozenset())
+
+    def test_cli_streams_are_reconfigured_to_utf8_when_supported(self):
+        class FakeStream:
+            def __init__(self):
+                self.calls = []
+
+            def reconfigure(self, **kwargs):
+                self.calls.append(kwargs)
+
+        stdout, stderr = FakeStream(), FakeStream()
+        with patch("photo_inventory.cli.sys.stdout", stdout), patch("photo_inventory.cli.sys.stderr", stderr):
+            _configure_utf8_streams()
+        self.assertEqual(stdout.calls, [{"encoding": "utf-8", "errors": "replace"}])
+        self.assertEqual(stderr.calls, [{"encoding": "utf-8", "errors": "replace"}])
 
     def test_local_dotenv_key_precedes_environment_and_environment_is_fallback(self):
         dotenv_path = self.root / ".env"
@@ -234,10 +352,22 @@ class AiPipelineTests(unittest.TestCase):
     def test_scene_count_settings_are_loaded_and_order_checked(self):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
+        self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
+        self.assertIsNone(config.vision_model, "legacy config without vision_model falls back to model")
+        vision_config = self.root / "vision-model-config.yaml"
+        vision_config.write_text(
+            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(load_ai_config(vision_config).vision_model, "models/gemini-3.5-flash-lite")
         invalid = self.root / "invalid-scene-config.yaml"
         invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
             load_ai_config(invalid)
+        unsafe = self.root / "unsafe-scene-config.yaml"
+        unsafe.write_text("model: models/mock-model\nmax_scenes: 66\n", encoding="utf-8")
+        with self.assertRaisesRegex(AiError, "max_scenes.*65"):
+            load_ai_config(unsafe)
 
     def write_project(self, count: int = 1, *, with_vision_notes: bool = False) -> list[str]:
         previews = self.project / "previews"
@@ -305,22 +435,223 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["batches"], 2)
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
-        self.assertIn("model z config.yaml: models/mock-model", output.getvalue())
+        self.assertIn("model Vision z config.yaml: models/mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
         self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
         self.assertIn(ids[0], output.getvalue())
 
-    def test_describe_saves_each_batch_and_resumes_after_failure(self):
-        ids = self.write_project(11)
+    def test_describe_preselects_large_pool_and_persists_same_moment_alternatives(self):
+        ids = self.write_project(12)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16))
+        ):
+            result = run_describe(
+                "test-project",
+                config_path=self.config,
+                project_dir=self.project,
+                max_vision_photos=4,
+                execute=True,
+                client=fake,
+                sleep=lambda _delay: None,
+                stream=output,
+            )
+        sent_ids = [
+            json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            for part in fake.models.calls[0]["contents"]
+            if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+        ]
+        self.assertEqual(len(sent_ids), 4)
+        self.assertEqual(result["completed_count"], 4)
+        self.assertIn("4/4 wybranych zdjęć; w projekcie: 12", output.getvalue())
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(moments["vision_photo_ids"], sent_ids)
+        alternatives = moments["episodes"][0]["alternatives"]
+        self.assertTrue(alternatives[sent_ids[0]])
+        self.assertEqual(len(alternatives[sent_ids[0]]), 11)
 
-        def fail_second_batch(kwargs, _call):
-            batch_ids = [
+    def test_describe_uses_optional_vision_model_with_legacy_fallback(self):
+        self.write_project(1)
+        requested_models = []
+
+        def record_model(kwargs, _call):
+            requested_models.append(kwargs["model"])
+            return self.describe_response(kwargs)
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(record_model), sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+            (self.project / "vision_notes.json").unlink()
+            vision_config = self.root / "vision-model-config.yaml"
+            vision_config.write_text(
+                "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+                encoding="utf-8",
+            )
+            run_describe(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                execute=True, client=FakeClient(record_model), sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+        self.assertEqual(requested_models, ["models/mock-model", "models/gemini-3.5-flash-lite"])
+
+    def test_stage_b_keeps_main_model_when_vision_model_is_configured(self):
+        ids = self.write_project(1, with_vision_notes=True)
+        vision_config = self.root / "vision-model-config.yaml"
+        vision_config.write_text(
+            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+            encoding="utf-8",
+        )
+        models_used = []
+
+        def concepts_response(kwargs, _call):
+            models_used.append(kwargs["model"])
+            return SimpleNamespace(text=json.dumps({
+                "questions": [],
+                "concepts": [
+                    {"id": index, "working_title": f"Pomysł {index}", "narrative_approach": "Pierwsze zdanie. Drugie zdanie. Trzecie zdanie."}
+                    for index in (1, 2, 3)
+                ],
+            }))
+
+        def storyboard_response(kwargs, _call):
+            models_used.append(kwargs["model"])
+            return SimpleNamespace(text=json.dumps({
+                "title": "Krótka podróż",
+                "scenes": [{
+                    "scene_order": 1, "photo_id": ids[0], "caption": "Światło na ulicy.",
+                    "duration_s": 5, "uncertain": False, "facts_used": [],
+                }],
+            }))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_concepts(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                execute=True, client=FakeClient(concepts_response), stream=io.StringIO(),
+            )
+            run_storyboard(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                min_scenes=1, max_scenes=1, execute=True,
+                client=FakeClient(storyboard_response), stream=io.StringIO(),
+            )
+        self.assertEqual(models_used, ["models/main-flash", "models/main-flash"])
+
+    def test_describe_saves_partial_batch_and_repairs_single_misidentified_photo(self):
+        ids = self.write_project(10)
+        missing_id = ids[4]
+
+        def partial_then_corrected(kwargs, call_number):
+            sent_ids = [
                 json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
                 for part in kwargs["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
-            if batch_ids == ids[:10]:
+            if call_number == 1:
+                response = json.loads(self.describe_response(kwargs).text)
+                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                return SimpleNamespace(text=json.dumps(response))
+            self.assertEqual(sent_ids, [missing_id])
+            saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["photos"]), 9, "valid batch entries are persisted before the individual retry")
+            return SimpleNamespace(text=json.dumps({
+                "photos": [{"photo_id": missing_id[:-1] + "x", "vision_notes": "Uzupełniony opis pojedynczego kadru."}]
+            }))
+
+        fake = FakeClient(partial_then_corrected)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["skipped_count"], 0)
+        self.assertEqual(result["api_calls"], 2)
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        self.assertEqual({item["photo_id"] for item in saved["photos"]}, set(ids))
+        self.assertIn("skorygowano przekręcone photo_id", output.getvalue())
+        self.assertIn("9/10 elementów", output.getvalue())
+
+    def test_describe_skips_unrecoverable_photo_and_continues_remaining_batches(self):
+        self.write_project(11)
+        missing_id = None
+
+        def omit_one_then_finish(kwargs, call_number):
+            nonlocal missing_id
+            sent_ids = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+                for part in kwargs["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            if call_number == 1:
+                missing_id = sent_ids[0]
+                response = json.loads(self.describe_response(kwargs).text)
+                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                return SimpleNamespace(text=json.dumps(response))
+            if call_number in (2, 3):
+                self.assertEqual(sent_ids, [missing_id])
+                return SimpleNamespace(text=json.dumps({"photos": []}))
+            return self.describe_response(kwargs)
+
+        fake = FakeClient(omit_one_then_finish)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["skipped_count"], 1)
+        self.assertEqual(result["api_calls"], 4)
+        self.assertIn(f"pominięto zdjęcie {missing_id} po 2 próbach", output.getvalue())
+        saved_ids = {item["photo_id"] for item in json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))["photos"]}
+        self.assertNotIn(missing_id, saved_ids)
+        self.assertEqual(len(saved_ids), 10)
+
+    def test_describe_sorts_selected_photos_chronologically_before_batching(self):
+        self.write_project(12)
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for index, photo in enumerate(manifest["photos"]):
+            photo["taken_at"] = f"2026-12-{12 - index:02d}T10:00:00+00:00"
+            photo["relative_path"] = f"trip/{12 - index:02d}.jpg"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        chronological = sorted(manifest["photos"], key=lambda photo: (photo["taken_at"], photo["relative_path"]))
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline.select_vision_candidates", return_value=list(reversed(manifest["photos"])),
+        ):
+            run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                max_vision_photos=12, execute=True, client=fake,
+                sleep=lambda _delay: None, stream=io.StringIO(),
+            )
+        batches = []
+        for call in fake.models.calls:
+            batches.append([
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+                for part in call["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ])
+        expected_ids = [photo["photo_id"] for photo in chronological]
+        self.assertEqual(batches, [expected_ids[:10], expected_ids[10:]])
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(moments["vision_photo_ids"], expected_ids)
+
+    def test_describe_saves_each_batch_and_resumes_after_failure(self):
+        self.write_project(11)
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        expected_retry_ids = [
+            photo["photo_id"]
+            for photo in sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))[10:]
+        ]
+
+        def fail_second_batch(kwargs, call_number):
+            if call_number == 1:
                 return self.describe_response(kwargs)
             raise FakeHttpError(503)
 
@@ -366,10 +697,17 @@ class AiPipelineTests(unittest.TestCase):
             for part in resumed_client.models.calls[0]["contents"]
             if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
         ]
-        self.assertEqual(resumed_ids, [ids[-1]])
+        self.assertEqual(resumed_ids, expected_retry_ids)
 
     def test_storyboard_sends_text_only_allowlisted_metadata_and_validates_fact_ids(self):
         ids = self.write_project(1, with_vision_notes=True)
+        (self.project / "moments.json").write_text(json.dumps({
+            "schema_version": MOMENTS_SCHEMA,
+            "episodes": [{
+                "moment_id": "moment-001", "kind": "dated", "photo_ids": ids,
+                "bursts": [{"burst_id": "burst-special", "photo_ids": ids}],
+            }],
+        }), encoding="utf-8")
 
         def make_storyboard(kwargs, _call):
             prompt = kwargs["contents"]
@@ -377,19 +715,25 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("rodzinna podróż", prompt)
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
-            self.assertIn("Twórz podpisy lekkie, naturalne i dowcipne", prompt)
-            self.assertIn("Nie wymyślaj ani nie dopowiadaj żadnych faktów", prompt)
-            self.assertIn("dokładnie temu wpisowi vision_notes", prompt)
-            self.assertIn("3.5–6.0 sekundy proporcjonalnie do długości caption", prompt)
+            self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
+            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            self.assertIn("nie przenoś detali między zdjęciami", prompt)
+            self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
+            self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
+            self.assertIn("25–35% caption równych pustemu stringowi", prompt)
             self.assertNotIn("latitude_decimal_degrees", prompt)
             self.assertNotIn("longitude_decimal_degrees", prompt)
             self.assertNotIn("relative_path", prompt)
             self.assertNotIn("source_root", prompt)
-            payload = json.loads(prompt.split("Dane wejściowe JSON:\n", 1)[1])
-            self.assertEqual(set(payload), {"topic", "tone", "facts_md", "vision_notes"})
-            self.assertEqual(set(payload["vision_notes"][0]), {
-                "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes"
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            self.assertEqual(set(payload), {
+                "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
+                "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
             })
+            self.assertEqual(set(payload["vision_notes"][0]), {
+                "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
+            })
+            self.assertEqual(payload["vision_notes"][0]["burst_id"], "burst-special")
             self.assertEqual(kwargs["config"].response_mime_type, "application/json")
             return SimpleNamespace(text=json.dumps({
                 "title": "Spacer przez miasto",
@@ -435,6 +779,144 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("https://", preview)
         self.assertNotIn("<script", preview.lower())
 
+    def test_concepts_storyboard_answers_feedback_and_visual_breath_round_trip(self):
+        ids = self.write_project(1, with_vision_notes=True)
+        caption_schema = STORYBOARD_RESPONSE_SCHEMA["properties"]["scenes"]["items"]["properties"]["caption"]
+        self.assertEqual(caption_schema["minLength"], 0)
+        concepts_response = {
+            "questions": ["Jak nazywał się widoczny targ?"],
+            "concepts": [
+                {"id": index, "working_title": f"Koncepcja {index}", "narrative_approach": "Chronologiczny spacer. Zaczynamy szeroko. Potem zaglądamy w detale."}
+                for index in (1, 2, 3)
+            ],
+        }
+        def concepts_response_for_project(kwargs, _call):
+            payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
+            self.assertTrue(payload["vision_notes"][0].get("burst_id"))
+            return SimpleNamespace(text=json.dumps(concepts_response))
+
+        concepts_client = FakeClient(concepts_response_for_project)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            concept_result = run_concepts(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=concepts_client, stream=io.StringIO(),
+            )
+        self.assertEqual(concept_result["concept_count"], 3)
+        self.assertTrue((self.project / "story_concepts.json").is_file())
+
+        prompts = []
+        def story_response(kwargs, call):
+            prompt = kwargs["contents"]
+            prompts.append(prompt)
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            if call == 1:
+                self.assertEqual(payload["selected_concept"]["id"], 2)
+                self.assertIn("Targ przy rzece", payload["answers_to_questions"])
+                caption, duration = "", 2.8
+            else:
+                self.assertEqual(payload["user_feedback"], "mniej patosu")
+                self.assertEqual(payload["existing_storyboard_to_revise"]["scenes"][0]["caption"], "")
+                self.assertEqual(payload["pace"], "dynamiczne")
+                self.assertEqual(payload["selected_concept"]["id"], 2)
+                caption, duration = "Spokojny kadr przy straganach.", 4.0
+            return SimpleNamespace(text=json.dumps({
+                "title": "Ulica i światło",
+                "scenes": [{
+                    "scene_order": 1, "photo_id": ids[0], "caption": caption,
+                    "duration_s": duration, "uncertain": False, "facts_used": [],
+                }],
+            }))
+
+        storyboard_client = FakeClient(story_response)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            first = run_storyboard(
+                "test-project", config_path=self.config, project_dir=self.project,
+                concept=2, answers="Targ przy rzece", pace="dynamiczne",
+                min_scenes=1, max_scenes=1, execute=True, client=storyboard_client,
+                stream=io.StringIO(),
+            )
+            self.assertEqual(first["pace"], "dynamiczne")
+            initial = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(initial["scenes"][0]["caption"], "")
+            self.assertEqual(initial["pace"], "dynamiczne")
+            preview = (self.project / "storyboard_preview.html").read_text(encoding="utf-8")
+            self.assertIn("[bez napisu — oddech wizualny]", preview)
+            revised = run_storyboard(
+                "test-project", config_path=self.config, project_dir=self.project,
+                feedback="mniej patosu", min_scenes=1, max_scenes=1,
+                execute=True, client=storyboard_client, stream=io.StringIO(),
+            )
+        self.assertEqual(revised["scene_count"], 1)
+        self.assertEqual(revised["pace"], "dynamiczne")
+        revised_storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(revised_storyboard["pace"], "dynamiczne")
+        self.assertEqual(revised_storyboard["concept_id"], 2)
+        self.assertIn("existing_storyboard_to_revise", prompts[1])
+        self.assertEqual(len(storyboard_client.models.calls), 2)
+
+    def test_storyboard_accepts_ordinary_freeform_notes(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        notes_path = self.root / "story-notes.txt"
+        notes_text = "W górach mocno wiało.\nZgubiliśmy parasol, ale wszyscy się śmiali."
+        notes_path.write_text(notes_text, encoding="utf-8")
+
+        def response(kwargs, _call):
+            prompt = kwargs["contents"]
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            self.assertEqual(payload["facts_md"], notes_text)
+            self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
+            return SimpleNamespace(text=json.dumps({
+                "title": "Wiatr w górach",
+                "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],
+            }))
+
+        fake = FakeClient(response)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", facts_path=notes_path, config_path=self.config,
+                project_dir=self.project, min_scenes=1, max_scenes=1,
+                execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(result["scene_count"], 1)
+
+    def test_storyboard_without_facts_ignores_fakty_md_in_current_directory(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as cwd:
+            try:
+                os.chdir(cwd)
+                Path("fakty.md").write_text(
+                    "# Fakty z poprzedniego wyjazdu\n- [F1] To nie należy do tego projektu.\n",
+                    encoding="utf-8",
+                )
+
+                def response(kwargs, _call):
+                    prompt = kwargs["contents"]
+                    payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+                    self.assertEqual(payload["facts_md"], "")
+                    return SimpleNamespace(text=json.dumps({
+                        "title": "Chwila w podróży",
+                        "scenes": [{
+                            "scene_order": 1,
+                            "photo_id": photo_ids[0],
+                            "caption": "Światło zatrzymuje nas na moment.",
+                            "duration_s": 5,
+                            "uncertain": False,
+                            "facts_used": [],
+                        }],
+                    }))
+
+                fake = FakeClient(response)
+                with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+                    result = run_storyboard(
+                        "test-project", config_path=self.config, project_dir=self.project,
+                        min_scenes=1, max_scenes=1, execute=True, client=fake,
+                        stream=io.StringIO(),
+                    )
+            finally:
+                os.chdir(previous_cwd)
+        self.assertEqual(result["scene_count"], 1)
+
     def test_storyboard_scene_targets_are_configurable_and_scale_to_photo_count(self):
         self.write_project(2, with_vision_notes=True)
         output = io.StringIO()
@@ -464,9 +946,12 @@ class AiPipelineTests(unittest.TestCase):
                 "--facts", str(self.facts),
                 "--min-scenes", "2",
                 "--max-scenes", "4",
+                "--answers", "Widzieliśmy stary most.",
+                "--pace", "dynamiczne",
             ])
         self.assertEqual(status, 0)
         self.assertIn("Docelowa liczba scen: 2–4", output.getvalue())
+        self.assertIn("Tempo: dynamiczne", output.getvalue())
 
     def test_existing_storyboard_is_not_overwritten_without_force_or_api_call(self):
         self.write_project(1, with_vision_notes=True)
@@ -603,6 +1088,36 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None,
                 model="models/mock-missing",
             )
+
+    def test_retry_after_is_honored_capped_and_429_message_is_actionable(self):
+        cases = [
+            ("Quota exceeded: requests per day; api_key=TOPSECRET", "120", 65.0, "dzienny limit RPD"),
+            ("Quota exceeded: requests per minute", "5", 5.0, "minutowy limit RPM"),
+        ]
+        for reason, retry_after, expected_delay, quota_hint in cases:
+            with self.subTest(retry_after=retry_after):
+                delays = []
+                body = {"error": {"message": reason}}
+                response = SimpleNamespace(
+                    headers={"Retry-After": retry_after},
+                    json=lambda body=body: body,
+                )
+                error = FakeHttpError(429, response=response)
+                with self.assertRaises(AiError) as raised:
+                    call_with_retry(
+                        lambda: (_ for _ in ()).throw(error),
+                        max_retries=1,
+                        initial_delay_s=0.1,
+                        max_delay_s=0.2,
+                        sleep=delays.append,
+                        model="models/mock-model",
+                    )
+                message = str(raised.exception)
+                self.assertEqual(delays, [expected_delay])
+                self.assertIn(quota_hint, message)
+                self.assertIn("vision_model", message)
+                self.assertIn("HTTP 429", message)
+                self.assertNotIn("TOPSECRET", message)
 
 
 if __name__ == "__main__":

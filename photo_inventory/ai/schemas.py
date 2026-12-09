@@ -20,6 +20,28 @@ VISION_RESPONSE_SCHEMA = {
     "additionalProperties": False,
 }
 
+STORY_CONCEPTS_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "questions": {"type": "array", "items": {"type": "string"}},
+        "concepts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "working_title": {"type": "string"},
+                    "narrative_approach": {"type": "string"},
+                },
+                "required": ["id", "working_title", "narrative_approach"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["questions", "concepts"],
+    "additionalProperties": False,
+}
+
 STORYBOARD_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -31,7 +53,7 @@ STORYBOARD_RESPONSE_SCHEMA = {
                 "properties": {
                     "scene_order": {"type": "integer"},
                     "photo_id": {"type": "string"},
-                    "caption": {"type": "string"},
+                    "caption": {"type": "string", "minLength": 0},
                     "duration_s": {"type": "number"},
                     "uncertain": {"type": "boolean"},
                     "facts_used": {

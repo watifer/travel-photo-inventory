@@ -14,8 +14,11 @@ from typing import Any, TextIO
 from PIL import Image
 
 from .. import core
+from ..candidates import select_vision_candidates
 from ..project_scan import (
     MANIFEST_SCHEMA,
+    MOMENTS_SCHEMA,
+    build_moments,
     _atomic_write_json,
     _contains_private_location_data,
     _ensure_private_project_dir,
@@ -33,18 +36,23 @@ from .config import (
     FilmFacts,
     load_ai_config,
     load_api_key,
+    MAX_STORY_SCENES,
+    PACE_VALUES,
     load_film_facts,
     resolve_topic_tone,
 )
-from .schemas import STORYBOARD_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
+from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
+STORY_CONCEPTS_SCHEMA = "story-concepts-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie przekazanych vision_notes i faktów użytkownika. Nie wymyślaj ani nie dopowiadaj faktów, imion, nazw miejsc, potraw, dat czy anegdot spoza fakty.md. Dozwolone fakty z fakty.md możesz łączyć z konkretnymi, widocznymi detalami opisanymi w vision_notes danego zdjęcia; nie przenoś detali między zdjęciami. Dopasuj każdy caption do jego photo_id i vision_notes. Pisz lekko, naturalnie i dowcipnie, zachowując zadany ton (bez wymuszonych żartów). vision_notes są opisem wizualnym, nie potwierdzeniem lokalizacji ani wydarzeń. facts_used może zawierać wyłącznie identyfikatory [F1], [F2] itd. rzeczywiście wykorzystanych z fakty.md; zwracaj je bez nawiasów kwadratowych. Jeśli lokalizacji lub kontekstu nie da się potwierdzić, ustaw uncertain=true. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Gdy notatek brakuje, absolutnie nie wymyślaj nazw miejsc, imion ani faktów: opowiadaj wyłącznie o tym, co rzeczywiście widać. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie "" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; przykład: scena A „Ruszyliśmy za światłami, nie wiedząc jeszcze, że…”; scena B „…prowadzą prosto do najlepszego widoku dnia.” Nie nadużywaj mostów. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
+
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -84,6 +92,65 @@ def _read_manifest(project_id: str, project_dir: Path) -> tuple[dict[str, Any], 
         if photo.get("place_label") is not None and not isinstance(photo.get("place_label"), str):
             raise AiError(f"Nieprawidłowe place_label dla zdjęcia {photo_id}.")
     return manifest, photos
+
+
+def _load_moments(path: Path, photos: list[dict[str, Any]]) -> dict[str, Any]:
+    if not path.exists():
+        return build_moments(photos)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise AiError(f"Nie można odczytać moments.json ({type(exc).__name__}).") from exc
+    if not isinstance(data, dict) or data.get("schema_version") != MOMENTS_SCHEMA or not isinstance(data.get("episodes"), list):
+        raise AiError("Nieobsługiwany lub nieprawidłowy moments.json; wykonaj ponownie scan.")
+    known = {photo["photo_id"] for photo in photos}
+    for episode in data["episodes"]:
+        if not isinstance(episode, dict) or not isinstance(episode.get("photo_ids"), list):
+            raise AiError("Nieprawidłowa epizoda w moments.json.")
+        if any(not isinstance(photo_id, str) or photo_id not in known for photo_id in episode["photo_ids"]):
+            raise AiError("moments.json odwołuje się do nieznanego lub nieprawidłowego photo_id; wykonaj ponownie scan.")
+        bursts = episode.get("bursts", [])
+        if not isinstance(bursts, list):
+            raise AiError("Nieprawidłowe serie burstów w moments.json.")
+        for burst in bursts:
+            if not isinstance(burst, dict) or not isinstance(burst.get("photo_ids", []), list):
+                raise AiError("Nieprawidłowa seria burstów w moments.json.")
+            if any(not isinstance(photo_id, str) or photo_id not in known for photo_id in burst.get("photo_ids", [])):
+                raise AiError("Seria burstów w moments.json odwołuje się do nieznanego lub nieprawidłowego photo_id.")
+    return data
+
+
+def _set_vision_selection(moments: dict[str, Any], selected: list[dict[str, Any]], project_dir: Path) -> None:
+    selected_ids = {photo["photo_id"] for photo in selected}
+    moments["vision_photo_ids"] = [photo["photo_id"] for photo in selected]
+    for episode in moments.get("episodes", []):
+        episode_ids = episode.get("photo_ids", [])
+        burst_by_id: dict[str, list[str]] = {}
+        for burst in episode.get("bursts", []):
+            ids = burst.get("photo_ids", [])
+            for photo_id in ids:
+                burst_by_id[photo_id] = ids
+        alternatives: dict[str, list[str]] = {}
+        for photo_id in episode_ids:
+            if photo_id not in selected_ids:
+                continue
+            neighbors = burst_by_id.get(photo_id, episode_ids)
+            alternatives[photo_id] = [neighbor for neighbor in neighbors if neighbor != photo_id]
+        episode["alternatives"] = alternatives
+    _atomic_write_json(project_dir / "moments.json", moments)
+
+
+def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    moments = _load_moments(project_dir / "moments.json", photos)
+    selected_ids = moments.get("vision_photo_ids")
+    if not isinstance(selected_ids, list) or not selected_ids:
+        return list(photos)
+    by_id = {photo["photo_id"]: photo for photo in photos}
+    if any(not isinstance(photo_id, str) for photo_id in selected_ids) or len(selected_ids) != len(set(selected_ids)):
+        raise AiError("moments.json zawiera powtórzone lub nieprawidłowe ID zdjęć do Vision AI.")
+    if any(photo_id not in by_id for photo_id in selected_ids):
+        raise AiError("moments.json zawiera nieprawidłowy wybór zdjęć do Vision AI.")
+    return [by_id[photo_id] for photo_id in selected_ids]
 
 
 def api_metadata(photo: dict[str, Any]) -> dict[str, Any]:
@@ -195,7 +262,7 @@ def _print_describe_plan(
         print("TRYB EXECUTE — jawnie zezwolono na wywołania Gemini API dla tego etapu.", file=stream)
     else:
         print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
-    print(f"Projekt: {project_id} | model z config.yaml: {config.model}", file=stream)
+    print(f"Projekt: {project_id} | model Vision z config.yaml: {config.vision_model or config.model}", file=stream)
     print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
     print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
     print("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, folder_tags, place_label.", file=stream)
@@ -256,30 +323,60 @@ def _response_json(response: Any) -> dict[str, Any]:
     return parsed
 
 
-def _validate_vision_response(response: dict[str, Any], batch: list[dict[str, Any]]) -> dict[str, str]:
+def _parse_vision_response(
+    response: dict[str, Any],
+    batch: list[dict[str, Any]],
+    *,
+    allow_single_id_correction: bool = False,
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Keep valid entries and report missing IDs instead of rejecting a whole batch."""
     entries = response.get("photos")
-    expected = {photo["photo_id"] for photo in batch}
+    expected_ids = [photo["photo_id"] for photo in batch]
+    expected = set(expected_ids)
     if not isinstance(entries, list):
-        raise AiError("Odpowiedź Etapu A nie zawiera tablicy photos.")
+        return {}, expected_ids, ["odpowiedź nie zawiera tablicy photos"]
+
     notes: dict[str, str] = {}
+    diagnostics: list[str] = []
+    unknown_ids: list[str] = []
+    duplicate_ids: list[str] = []
+    invalid_entries = 0
     for item in entries:
         if not isinstance(item, dict):
-            raise AiError("Nieprawidłowy element photos w odpowiedzi Etapu A.")
+            invalid_entries += 1
+            continue
         photo_id = item.get("photo_id")
         note = item.get("vision_notes")
+        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600 or _contains_private_location_data(note):
+            invalid_entries += 1
+            continue
         if not isinstance(photo_id, str) or photo_id not in expected:
-            raise AiError("Gemini zwrócił photo_id spoza bieżącej partii; partia nie została zapisana.")
+            if isinstance(photo_id, str):
+                unknown_ids.append(photo_id)
+            else:
+                unknown_ids.append("<brak photo_id>")
+            if allow_single_id_correction and len(expected_ids) == 1 and len(entries) == 1 and isinstance(photo_id, str):
+                photo_id = expected_ids[0]
+                diagnostics.append(f"skorygowano przekręcone photo_id {item.get('photo_id')!r} dla jedynego wysłanego zdjęcia")
+            else:
+                continue
         if photo_id in notes:
-            raise AiError("Gemini zwrócił powtórzone photo_id; partia nie została zapisana.")
-        if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600:
-            raise AiError(f"Brak krótkiego opisu dla {photo_id}; partia nie została zapisana.")
-        if _contains_private_location_data(note):
-            raise AiError(f"Opis {photo_id} zawiera współrzędne lub ścieżkę dyskową; partia nie została zapisana.")
+            duplicate_ids.append(photo_id)
+            continue
         notes[photo_id] = note.strip()
-    if set(notes) != expected:
-        missing = ", ".join(sorted(expected - set(notes)))
-        raise AiError(f"Brakuje opisów dla photo_id: {missing}; partia nie została zapisana.")
-    return notes
+
+    missing_ids = [photo_id for photo_id in expected_ids if photo_id not in notes]
+    if len(entries) != len(expected_ids):
+        diagnostics.append(f"model zwrócił {len(entries)}/{len(expected_ids)} elementów")
+    if unknown_ids:
+        diagnostics.append("nieznane photo_id: " + ", ".join(unknown_ids[:5]))
+    if duplicate_ids:
+        diagnostics.append("zduplikowane photo_id: " + ", ".join(dict.fromkeys(duplicate_ids)))
+    if invalid_entries:
+        diagnostics.append(f"nieprawidłowe wpisy/opisy: {invalid_entries}")
+    if missing_ids:
+        diagnostics.append("brak opisów dla: " + ", ".join(missing_ids))
+    return notes, missing_ids, diagnostics
 
 
 def run_describe(
@@ -287,6 +384,7 @@ def run_describe(
     *,
     config_path: str | Path | None = None,
     project_dir: str | Path | None = None,
+    max_vision_photos: int | None = None,
     execute: bool = False,
     client: Any | None = None,
     sleep=time.sleep,
@@ -296,11 +394,23 @@ def run_describe(
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
     _manifest, photos = _read_manifest(slug, folder)
-    _ready_photos(folder, photos)
     config = load_ai_config(config_path)
+    vision_model = config.vision_model or config.model
+    max_photos = config.max_vision_photos if max_vision_photos is None else max_vision_photos
+    if isinstance(max_photos, bool) or not isinstance(max_photos, int) or not 0 <= max_photos <= 5000:
+        raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
+    moments = _load_moments(folder / "moments.json", photos)
+    selected = select_vision_candidates(photos, moments, max_photos=max_photos, preview_root=folder / "previews")
+    if not selected:
+        raise AiError("Brak zdjęć do analizy Vision AI.")
+    # Candidate selection balances moments; restore chronological context before
+    # forming batches so each API request contains nearby dates together.
+    selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
+    _set_vision_selection(moments, selected, folder)
+    _ready_photos(folder, selected)
     notes_path = folder / "vision_notes.json"
-    completed = _load_existing_vision_notes(notes_path, {photo["photo_id"] for photo in photos})
-    pending = [photo for photo in photos if photo["photo_id"] not in completed]
+    completed = _load_existing_vision_notes(notes_path, {photo["photo_id"] for photo in selected})
+    pending = [photo for photo in selected if photo["photo_id"] not in completed]
     _print_describe_plan(
         project_id=slug,
         config=config,
@@ -311,7 +421,7 @@ def run_describe(
         stream=output,
     )
     if not execute:
-        return {"dry_run": True, "model": config.model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
+        return {"dry_run": True, "model": vision_model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
     if not pending:
         print("Wszystkie zdjęcia mają już opisy; API nie zostało wywołane.", file=output)
         return {"dry_run": False, "completed_count": len(completed), "api_calls": 0}
@@ -324,7 +434,10 @@ def run_describe(
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
     batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
-    for batch_number, batch in enumerate(batches, start=1):
+    request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
+    api_calls = 0
+
+    def request_batch(batch: list[dict[str, Any]]) -> Any:
         contents: list[Any] = [types.Part.from_text(text=(
             "Opisz każde zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
             "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu podglądem JPEG. "
@@ -334,20 +447,80 @@ def run_describe(
             metadata = api_metadata(photo)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
             contents.append(types.Part.from_bytes(data=_read_preview_bytes(folder, photo), mime_type="image/jpeg"))
-        request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
-        response = call_with_retry(
-            lambda: gemini.models.generate_content(model=config.model, contents=contents, config=request_config),
+        return call_with_retry(
+            lambda: gemini.models.generate_content(model=vision_model, contents=contents, config=request_config),
             max_retries=config.max_retries,
             initial_delay_s=config.retry_initial_delay_s,
             max_delay_s=config.retry_max_delay_s,
             sleep=sleep,
-            model=config.model,
+            model=vision_model,
         )
-        returned = _validate_vision_response(_response_json(response), batch)
-        completed.update(returned)
-        _atomic_write_json(notes_path, _vision_document(photos, completed))
-        print(f"Zapisano partię {batch_number}/{len(batches)} ({len(completed)}/{len(photos)} opisów).", file=output)
-    return {"dry_run": False, "completed_count": len(completed), "api_calls": len(batches)}
+
+    def save_completed() -> None:
+        _atomic_write_json(notes_path, _vision_document(selected, completed))
+
+    for batch_number, batch in enumerate(batches, start=1):
+        response = request_batch(batch)
+        api_calls += 1
+        try:
+            response_data = _response_json(response)
+            returned, missing_ids, diagnostics = _parse_vision_response(response_data, batch)
+        except AiError as exc:
+            returned = {}
+            missing_ids = [photo["photo_id"] for photo in batch]
+            diagnostics = [str(exc)]
+
+        if returned:
+            completed.update(returned)
+            save_completed()
+        if diagnostics:
+            print(f"Ostrzeżenie: odpowiedź partii {batch_number} — {'; '.join(diagnostics)}.", file=output)
+
+        # Retry only the omitted photos, one image per request, at most twice.
+        for missing_id in missing_ids:
+            photo = next(photo for photo in batch if photo["photo_id"] == missing_id)
+            recovered = False
+            last_diagnostics: list[str] = []
+            for attempt in range(1, 3):
+                try:
+                    response = request_batch([photo])
+                    api_calls += 1
+                    response_data = _response_json(response)
+                    single_notes, still_missing, single_diagnostics = _parse_vision_response(
+                        response_data, [photo], allow_single_id_correction=True,
+                    )
+                except AiError as exc:
+                    single_notes = {}
+                    still_missing = [missing_id]
+                    single_diagnostics = [str(exc)]
+                last_diagnostics = single_diagnostics
+                if missing_id in single_notes and not still_missing:
+                    completed.update(single_notes)
+                    save_completed()
+                    recovered = True
+                    if single_diagnostics:
+                        print(f"Informacja: {missing_id} — {'; '.join(single_diagnostics)}.", file=output)
+                    break
+                print(
+                    f"Ostrzeżenie: brak poprawnego opisu dla {missing_id} w próbie pojedynczej {attempt}/2"
+                    + (f" ({'; '.join(single_diagnostics)})." if single_diagnostics else "."),
+                    file=output,
+                )
+            if not recovered:
+                detail = f"; {'; '.join(last_diagnostics)}" if last_diagnostics else ""
+                print(f"Ostrzeżenie: pominięto zdjęcie {missing_id} po 2 próbach{detail}.", file=output)
+
+        print(
+            f"Zapisano partię {batch_number}/{len(batches)} "
+            f"({len(completed)}/{len(selected)} wybranych zdjęć; w projekcie: {len(photos)}).",
+            file=output,
+        )
+    return {
+        "dry_run": False,
+        "completed_count": len(completed),
+        "skipped_count": len(selected) - len(completed),
+        "api_calls": api_calls,
+    }
 
 
 def _clean_vision_document(path: Path, photos: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -415,7 +588,10 @@ def _print_storyboard_plan(
     print(f"Temat: {topic}", file=stream)
     print(f"Ton: {tone}", file=stream)
     fact_ids = ", ".join(sorted(facts.ids)) or "brak identyfikatorów [F#]"
-    print(f"fakty.md: {len(facts.text)} znaków; dostępne identyfikatory faktów: {fact_ids}.", file=stream)
+    if facts.text:
+        print(f"Notatki/fakty: {len(facts.text)} znaków; dostępne identyfikatory faktów: {fact_ids}.", file=stream)
+    else:
+        print("Notatki użytkownika: brak; scenariusz ma opierać się wyłącznie na zdjęciach.", file=stream)
     print(f"Zdjęcia/vision_notes: {len(vision_notes)}.", file=stream)
     for index, photo in enumerate(vision_notes, start=1):
         print(f"  [{index}/{len(vision_notes)}] {json.dumps(photo, ensure_ascii=False)}", file=stream)
@@ -436,27 +612,206 @@ def _story_prompt(
     *,
     min_scenes: int,
     max_scenes: int,
+    pace: str = "naturalne",
+    concept: dict[str, Any] | None = None,
+    answers: str = "",
+    feedback: str | None = None,
+    existing_storyboard: dict[str, Any] | None = None,
+    moments: dict[str, Any] | None = None,
 ) -> str:
+    pace_guidance = {
+        "spokojne": "podpisane 5.5–6.5 s, bez podpisu około 4.5 s, przejście 1.2 s; pełniejsze zdania",
+        "naturalne": "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s, przejście 1.0 s",
+        "dynamiczne": "podpisane 3.5–4.2 s, bez podpisu 2.5–3.0 s, przejście 0.7 s; zwięzłe podpisy",
+    }.get(pace, "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s")
     payload = {
         "topic": topic,
         "tone": tone,
         "facts_md": facts.text,
         "vision_notes": vision_notes,
+        "moments": moments or {},
+        "selected_concept": concept,
+        "answers_to_questions": answers,
+        "user_feedback": feedback,
+        "existing_storyboard_to_revise": existing_storyboard,
+        "pace": pace,
     }
+    action = (
+        "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
+        if feedback else "Ułóż spójny storyboard całej historii po polsku. "
+    )
     return (
-        "Przygotuj spójny storyboard całej historii po polsku. Zwróć od "
-        f"{min_scenes} do {max_scenes} scen włącznie; wybierz zdjęcia najlepiej opowiadające historię i użyj każdego photo_id najwyżej raz. "
-        "Każde photo_id i jego caption muszą odpowiadać dokładnie temu wpisowi vision_notes; nie przypisuj zdjęciu detali z innego wpisu. "
-        "Twórz podpisy lekkie, naturalne i dowcipne, ale zgodne z podanym tonem. Możesz łączyć potwierdzony fakt z fakty.md "
-        "z widocznym detalem opisanym w vision_notes tego samego zdjęcia. Nie wymyślaj ani nie dopowiadaj żadnych faktów, imion, "
-        "nazw miejsc, potraw, dat ani anegdot spoza fakty.md; vision_notes służą wyłącznie do opisu widocznej treści. "
-        "Ustal kolejność scene_order od 1 wzwyż, caption (maksymalnie 1–2 zdania), duration_s, uncertain oraz facts_used. "
-        "Zróżnicuj duration_s w zakresie 3.5–6.0 sekundy proporcjonalnie do długości caption: krótszy podpis ma krótszy czas, "
-        "dłuższy — dłuższy. facts_used zawiera wyłącznie identyfikatory [F#] rzeczywiście wspierające treść podpisu, bez nawiasów, np. F1. "
-        "Jeśli lokalizacji lub kontekstu nie da się potwierdzić, ustaw uncertain=true. "
-        "Dane wejściowe JSON:\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        action + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; użyj każdego photo_id najwyżej raz. "
+        "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
+        "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
+        "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
+        "Bez notatek absolutnie nie wymyślaj nazw miejsc, osób ani faktów — opowiadaj wyłącznie o tym, co widać. "
+        "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
+        'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
+        "Kadr bez podpisu trwa krócej. W całym filmie najwyżej 1–2 mosty narracyjne, tylko gdy kolejne zdjęcia naturalnie do siebie pasują; wzorzec: "
+        "scena A: ‘Ruszyliśmy za światłami, nie wiedząc jeszcze, że…’; scena B: ‘…prowadzą prosto do najlepszego widoku dnia.’ Nie używaj tej techniki częściej. "
+        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption (może być pusty), uncertain i facts_used. "
+        "Jeśli lokalizacji/kontekstu nie da się potwierdzić, uncertain=true. JSON wejściowy:\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
 
+
+def _read_answers(value: str | None) -> str:
+    if not value:
+        return ""
+    candidate = Path(value).expanduser()
+    try:
+        text = candidate.read_text(encoding="utf-8-sig") if candidate.is_file() else value
+    except (OSError, UnicodeError) as exc:
+        raise AiError(f"Nie można odczytać odpowiedzi ({type(exc).__name__}).") from exc
+    text = text.strip()
+    if len(text) > 4000 or _contains_private_location_data(text):
+        raise AiError("Odpowiedzi są za długie albo zawierają współrzędne/ścieżkę; usuń je przed wysłaniem.")
+    return text
+
+
+def _moments_prompt_data(moments: dict[str, Any], photo_ids: set[str] | None = None) -> dict[str, Any]:
+    selected = photo_ids
+    episodes = []
+    for episode in moments.get("episodes", []):
+        if not isinstance(episode, dict):
+            continue
+        all_ids = episode.get("photo_ids", [])
+        visible_ids = [photo_id for photo_id in all_ids if selected is None or photo_id in selected]
+        if not visible_ids:
+            continue
+        bursts = []
+        for burst in episode.get("bursts", []):
+            if not isinstance(burst, dict):
+                continue
+            burst_ids = [photo_id for photo_id in burst.get("photo_ids", []) if photo_id in visible_ids]
+            if burst_ids:
+                bursts.append({"burst_id": burst.get("burst_id"), "photo_ids": burst_ids})
+        episodes.append({
+            "moment_id": episode.get("moment_id"),
+            "kind": episode.get("kind"),
+            "taken_at_start": episode.get("taken_at_start"),
+            "taken_at_end": episode.get("taken_at_end"),
+            "photo_count": len(all_ids),
+            "selected_photo_ids": visible_ids,
+            "bursts": bursts,
+        })
+    return {"episodes": episodes}
+
+
+def _vision_notes_with_burst_ids(
+    vision_notes: list[dict[str, Any]],
+    moments: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Attach safe, local burst IDs to Stage B photo records when available."""
+    burst_ids: dict[str, str] = {}
+    for episode in moments.get("episodes", []):
+        if not isinstance(episode, dict):
+            continue
+        for burst in episode.get("bursts", []):
+            if not isinstance(burst, dict):
+                continue
+            burst_id = burst.get("burst_id")
+            if not isinstance(burst_id, str) or not burst_id:
+                continue
+            for photo_id in burst.get("photo_ids", []):
+                if isinstance(photo_id, str):
+                    burst_ids[photo_id] = burst_id
+    return [
+        {**photo, **({"burst_id": burst_ids[photo["photo_id"]]} if photo.get("photo_id") in burst_ids else {})}
+        for photo in vision_notes
+    ]
+
+
+def _validate_concepts(response: dict[str, Any]) -> dict[str, Any]:
+    questions = response.get("questions")
+    concepts = response.get("concepts")
+    if not isinstance(questions, list) or len(questions) > 3 or any(not isinstance(q, str) or not q.strip() or len(q) > 240 for q in questions):
+        raise AiError("story_concepts.json musi zawierać od 0 do 3 krótkich pytań.")
+    if not isinstance(concepts, list) or len(concepts) != 3:
+        raise AiError("Etap B1 musi zwrócić dokładnie trzy koncepcje.")
+    cleaned = []
+    for expected_id, concept in enumerate(concepts, start=1):
+        if not isinstance(concept, dict) or isinstance(concept.get("id"), bool) or concept.get("id") != expected_id:
+            raise AiError("Koncepcje muszą mieć unikalne id 1, 2 i 3 w tej kolejności.")
+        title = concept.get("working_title")
+        approach = concept.get("narrative_approach")
+        if not isinstance(title, str) or not title.strip() or len(title) > 120:
+            raise AiError("Każda koncepcja wymaga krótkiego roboczego tytułu.")
+        if not isinstance(approach, str) or not approach.strip() or len(approach) > 1200:
+            raise AiError("Każda koncepcja wymaga podejścia narracyjnego (3–4 krótkie zdania).")
+        sentence_count = len([part for part in re.split(r"(?<=[.!?])\s+", approach.strip()) if part.strip()])
+        if not 3 <= sentence_count <= 4:
+            raise AiError("Podejście każdej koncepcji musi zawierać 3–4 krótkie zdania.")
+        cleaned.append({"id": expected_id, "working_title": title.strip(), "narrative_approach": approach.strip()})
+    return {"schema_version": STORY_CONCEPTS_SCHEMA, "questions": [q.strip() for q in questions], "concepts": cleaned}
+
+
+def run_concepts(
+    project_id: str,
+    *,
+    facts_path: str | Path | None = None,
+    config_path: str | Path | None = None,
+    project_dir: str | Path | None = None,
+    execute: bool = False,
+    force: bool = False,
+    client: Any | None = None,
+    sleep=time.sleep,
+    stream: TextIO | None = None,
+) -> dict[str, Any]:
+    output = stream or sys.stdout
+    slug = safe_project_id(project_id)
+    folder = _project_dir(slug, project_dir)
+    _manifest, all_photos = _read_manifest(slug, folder)
+    photos = _story_photo_pool(folder, all_photos)
+    vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
+    moments_document = _load_moments(folder / "moments.json", all_photos)
+    vision_notes = _vision_notes_with_burst_ids(vision_notes, moments_document)
+    facts = load_film_facts(facts_path)
+    config = load_ai_config(config_path)
+    target = folder / "story_concepts.json"
+    print(("TRYB EXECUTE" if execute else "TRYB DRY-RUN — nie wywołano API") + f" · Etap B1 · {len(vision_notes)} zdjęć · 3 koncepcje.", file=output)
+    if target.exists() and not force:
+        print("story_concepts.json już istnieje; użyj --force, aby je zastąpić.", file=output)
+    if not execute:
+        return {"dry_run": True, "photo_count": len(vision_notes), "output": str(target), "api_calls": 1}
+    if target.exists() and not force:
+        raise AiError("story_concepts.json już istnieje. Dodaj --force, aby je zastąpić.")
+    request_payload = {
+        "user_notes": facts.text,
+        "vision_notes": vision_notes,
+        "moments": _moments_prompt_data(
+            moments_document,
+            {photo["photo_id"] for photo in photos},
+        ),
+    }
+    api_key = load_api_key()
+    gemini = client or create_client(api_key)
+    request_config = _generate_config(STORY_CONCEPTS_RESPONSE_SCHEMA, CONCEPTS_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
+    response = call_with_retry(
+        lambda: gemini.models.generate_content(
+            model=config.model,
+            contents="Wygeneruj koncepcje filmu na podstawie danych JSON:\n" + json.dumps(request_payload, ensure_ascii=False),
+            config=request_config,
+        ),
+        max_retries=config.max_retries,
+        initial_delay_s=config.retry_initial_delay_s,
+        max_delay_s=config.retry_max_delay_s,
+        sleep=sleep,
+        model=config.model,
+    )
+    result = _validate_concepts(_response_json(response))
+    if target.exists() and not force:
+        raise AiError("story_concepts.json pojawił się w trakcie generowania; nie został nadpisany. Użyj --force po sprawdzeniu.")
+    _atomic_write_json(target, result)
+    print(f"Zapisano: {target}", file=output)
+    for concept in result["concepts"]:
+        print(f"{concept['id']}. {concept['working_title']} — {concept['narrative_approach']}", file=output)
+    if result["questions"]:
+        print("Pytania pomocnicze:", file=output)
+        for question in result["questions"]:
+            print(f"  • {question}", file=output)
+    return {"dry_run": False, "concept_count": 3, "question_count": len(result["questions"]), "api_calls": 1}
 
 def _validate_storyboard(
     response: dict[str, Any],
@@ -472,6 +827,8 @@ def _validate_storyboard(
         raise AiError("Nieprawidłowy tytuł storyboardu.")
     if not isinstance(scenes, list) or not scenes:
         raise AiError("Storyboard musi zawierać co najmniej jedną scenę.")
+    if max_scenes > MAX_STORY_SCENES or len(scenes) > MAX_STORY_SCENES:
+        raise AiError(f"Storyboard może zawierać najwyżej {MAX_STORY_SCENES} scen; zmniejsz --max-scenes.")
     if not min_scenes <= len(scenes) <= max_scenes:
         raise AiError(f"Storyboard musi zawierać od {min_scenes} do {max_scenes} scen.")
 
@@ -493,15 +850,15 @@ def _validate_storyboard(
         if photo_id in used_photo_ids:
             raise AiError(f"Storyboard używa photo_id {photo_id} więcej niż raz.")
         used_photo_ids.add(photo_id)
-        if not isinstance(caption, str) or not caption.strip() or len(caption.strip()) > 500:
-            raise AiError(f"Brak prawidłowego caption dla sceny {order}.")
+        if not isinstance(caption, str) or len(caption.strip()) > 500:
+            raise AiError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
         if (
             isinstance(duration, bool)
             or not isinstance(duration, (int, float))
             or not math.isfinite(float(duration))
-            or not 3.5 <= float(duration) <= 6.0
+            or not 2.5 <= float(duration) <= 6.5
         ):
-            raise AiError(f"duration_s dla sceny {order} musi mieścić się w zakresie 3.5–6.0 sekund.")
+            raise AiError(f"duration_s dla sceny {order} musi mieścić się w zakresie 2.5–6.5 sekund zależnie od tempa.")
         if not isinstance(uncertain, bool):
             raise AiError(f"uncertain dla sceny {order} musi być wartością logiczną.")
         if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
@@ -538,6 +895,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         escaped_id = html.escape(photo_id, quote=True)
         thumbnail = f"previews/{escaped_id}.jpg"
         facts = ", ".join(html.escape(fact_id) for fact_id in scene["facts_used"]) or "—"
+        caption_html = html.escape(scene["caption"]) if scene["caption"].strip() else '<span class="visual-breath">[bez napisu — oddech wizualny]</span>'
         rows.append(
             "<tr>"
             f"<td>{scene['scene_order']}</td>"
@@ -547,7 +905,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
             f"<td>{scene['duration_s']:.1f}</td>"
             f"<td>{facts}</td>"
             f"<td>{'tak' if scene['uncertain'] else 'nie'}</td>"
-            f"<td>{html.escape(scene['caption'])}</td>"
+            f"<td>{caption_html}</td>"
             "</tr>"
         )
     document = (
@@ -562,6 +920,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         "th,td{border:1px solid #d7dce1;padding:.65rem;text-align:left;vertical-align:top}"
         "th{position:sticky;top:0;background:#edf1f4}"
         ".thumbnail{width:150px;height:100px;object-fit:contain;background:#e8ebee}"
+        ".visual-breath{color:#687887;font-style:italic;font-size:.92em}"
         "code{overflow-wrap:anywhere}"
         "@media(max-width:800px){body{margin:.5rem}table{font-size:13px}.thumbnail{width:90px;height:65px}}"
         "</style>\n</head>\n<body>\n"
@@ -589,6 +948,10 @@ def run_storyboard(
     project_dir: str | Path | None = None,
     min_scenes: int | None = None,
     max_scenes: int | None = None,
+    concept: int | None = None,
+    answers: str | None = None,
+    feedback: str | None = None,
+    pace: str | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -598,24 +961,76 @@ def run_storyboard(
     output = stream or sys.stdout
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
-    _manifest, photos = _read_manifest(slug, folder)
+    _manifest, all_photos = _read_manifest(slug, folder)
+    photos = _story_photo_pool(folder, all_photos)
     config = load_ai_config(config_path)
     facts = load_film_facts(facts_path)
     resolved_topic, resolved_tone = resolve_topic_tone(facts, topic, tone)
     vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
+    moments_document = _load_moments(folder / "moments.json", all_photos)
+    vision_notes = _vision_notes_with_burst_ids(vision_notes, moments_document)
     if not photos:
         raise AiError("Brak zdjęć w projekcie; nie można utworzyć storyboardu.")
+    if concept is not None and (isinstance(concept, bool) or concept not in (1, 2, 3)):
+        raise AiError("--concept musi mieć wartość 1, 2 albo 3.")
+    answer_text = _read_answers(answers)
+    existing_storyboard = None
+    feedback_text = feedback.strip() if isinstance(feedback, str) else ""
+    if feedback_text:
+        if len(feedback_text) > 2000 or _contains_private_location_data(feedback_text):
+            raise AiError("Feedback jest za długi albo zawiera współrzędne/ścieżkę; usuń je przed wysłaniem.")
+        target_path = folder / "storyboard.json"
+        try:
+            existing_storyboard = json.loads(target_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AiError("--feedback wymaga istniejącego, prawidłowego storyboard.json.") from exc
+        if not isinstance(existing_storyboard, dict) or not isinstance(existing_storyboard.get("scenes"), list):
+            raise AiError("--feedback wymaga istniejącego storyboard.json z listą scen.")
+
+    effective_concept = concept
+    if feedback_text and effective_concept is None and existing_storyboard is not None:
+        saved_concept = existing_storyboard.get("concept_id")
+        if not isinstance(saved_concept, bool) and saved_concept in (1, 2, 3):
+            effective_concept = saved_concept
+    inherited_pace = existing_storyboard.get("pace") if feedback_text and existing_storyboard else None
+    selected_pace = pace if pace is not None else (inherited_pace if inherited_pace in PACE_VALUES else config.pace)
+    if selected_pace not in PACE_VALUES:
+        raise AiError("--pace musi mieć wartość spokojne, naturalne albo dynamiczne.")
+
+    concept_data = None
+    if effective_concept is not None:
+        inherited_concept = concept is None and bool(feedback_text)
+        concept_path = folder / "story_concepts.json"
+        try:
+            concepts_doc = json.loads(concept_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if not inherited_concept:
+                raise AiError("Nie można odczytać story_concepts.json; uruchom najpierw `ai concepts --execute`.") from exc
+            concepts_doc = None
+        if not isinstance(concepts_doc, dict) or concepts_doc.get("schema_version") != STORY_CONCEPTS_SCHEMA:
+            if not inherited_concept:
+                raise AiError("Brak prawidłowych story_concepts.json; uruchom najpierw `ai concepts --execute`.")
+        else:
+            concept_data = next((item for item in concepts_doc.get("concepts", []) if isinstance(item, dict) and item.get("id") == effective_concept), None)
+        if concept_data is None:
+            if inherited_concept:
+                # Existing storyboard is still supplied below; the ID remains
+                # metadata even if the optional concepts file was later removed.
+                concept_data = {"id": effective_concept}
+            else:
+                raise AiError(f"Nie znaleziono koncepcji {effective_concept} w story_concepts.json.")
+
     requested_min = config.min_scenes if min_scenes is None else min_scenes
     requested_max = config.max_scenes if max_scenes is None else max_scenes
     if (
         isinstance(requested_min, bool)
         or not isinstance(requested_min, int)
-        or not 1 <= requested_min <= 500
+        or not 1 <= requested_min <= MAX_STORY_SCENES
         or isinstance(requested_max, bool)
         or not isinstance(requested_max, int)
-        or not 1 <= requested_max <= 500
+        or not 1 <= requested_max <= MAX_STORY_SCENES
     ):
-        raise AiError("--min-scenes i --max-scenes muszą być liczbami całkowitymi z zakresu 1–500.")
+        raise AiError(f"--min-scenes i --max-scenes muszą być liczbami całkowitymi z zakresu 1–{MAX_STORY_SCENES}.")
     if requested_min > requested_max:
         raise AiError("--min-scenes nie może być większe niż --max-scenes.")
     target_min_scenes = min(requested_min, len(photos))
@@ -633,10 +1048,11 @@ def run_storyboard(
         min_scenes=target_min_scenes,
         max_scenes=target_max_scenes,
         target_exists=target_exists,
-        force=force,
+        force=force or bool(feedback_text),
         execute=execute,
         stream=output,
     )
+    print(f"Tempo: {selected_pace}.", file=output)
     if not execute:
         return {
             "dry_run": True,
@@ -644,14 +1060,19 @@ def run_storyboard(
             "photo_count": len(vision_notes),
             "min_scenes": target_min_scenes,
             "max_scenes": target_max_scenes,
+            "pace": selected_pace,
             "api_calls": 1,
         }
-    if target_exists and not force:
-        raise AiError("storyboard.json już istnieje i nie został nadpisany. Dodaj --force, aby świadomie go zastąpić.")
+    if target_exists and not force and not feedback_text:
+        raise AiError("storyboard.json już istnieje i nie został nadpisany. Dodaj --force albo użyj --feedback.")
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
     request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, STORYBOARD_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
+    moments = _moments_prompt_data(
+        moments_document,
+        {photo["photo_id"] for photo in photos},
+    )
     prompt = _story_prompt(
         resolved_topic,
         resolved_tone,
@@ -659,6 +1080,12 @@ def run_storyboard(
         vision_notes,
         min_scenes=target_min_scenes,
         max_scenes=target_max_scenes,
+        pace=selected_pace,
+        concept=concept_data,
+        answers=answer_text,
+        feedback=feedback_text or None,
+        existing_storyboard=existing_storyboard,
+        moments=moments,
     )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
@@ -676,7 +1103,9 @@ def run_storyboard(
         min_scenes=target_min_scenes,
         max_scenes=target_max_scenes,
     )
-    if target.exists() and not force:
+    storyboard["pace"] = selected_pace
+    storyboard["concept_id"] = effective_concept
+    if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)
     preview_path = _write_storyboard_preview(folder, storyboard, photos)
@@ -687,6 +1116,7 @@ def run_storyboard(
         "model": config.model,
         "photo_count": len(vision_notes),
         "scene_count": len(storyboard["scenes"]),
+        "pace": selected_pace,
         "api_calls": 1,
         "storyboard_preview": str(preview_path),
     }

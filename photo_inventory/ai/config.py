@@ -17,6 +17,10 @@ DEFAULT_VISION_MAX_OUTPUT_TOKENS = 8192
 DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS = 16384
 DEFAULT_MIN_SCENES = 25
 DEFAULT_MAX_SCENES = 35
+DEFAULT_MAX_VISION_PHOTOS = 150
+DEFAULT_PACE = "naturalne"
+PACE_VALUES = ("spokojne", "naturalne", "dynamiczne")
+MAX_STORY_SCENES = 65
 MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
 MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 
@@ -32,6 +36,9 @@ class AiConfig:
     storyboard_max_output_tokens: int = DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS
     min_scenes: int = DEFAULT_MIN_SCENES
     max_scenes: int = DEFAULT_MAX_SCENES
+    max_vision_photos: int = DEFAULT_MAX_VISION_PHOTOS
+    pace: str = DEFAULT_PACE
+    vision_model: str | None = None
 
 
 def repository_root() -> Path:
@@ -67,6 +74,17 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             f"Ustaw prawidłową nazwę modelu (np. `models/gemini-...`) w {config_path.name}; "
             "sprawdź dostępne modele poleceniem `python -m photo_inventory ai --list-models`."
         )
+    vision_model = raw.get("vision_model")
+    if isinstance(vision_model, str) and not vision_model.strip():
+        vision_model = None
+    if vision_model is not None and (
+        not isinstance(vision_model, str)
+        or not MODEL_NAME_RE.fullmatch(vision_model.strip())
+        or vision_model.strip() == MODEL_PLACEHOLDER
+    ):
+        raise AiError(f"Pole `vision_model` w {config_path.name} musi być pustym tekstem albo prawidłową nazwą modelu.")
+    if isinstance(vision_model, str):
+        vision_model = vision_model.strip()
 
     def integer(name: str, default: int, low: int, high: int) -> int:
         value = raw.get(name, default)
@@ -80,13 +98,17 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą z zakresu {low}–{high}.")
         return float(value)
 
-    min_scenes = integer("min_scenes", DEFAULT_MIN_SCENES, 1, 500)
-    max_scenes = integer("max_scenes", DEFAULT_MAX_SCENES, 1, 500)
+    min_scenes = integer("min_scenes", DEFAULT_MIN_SCENES, 1, MAX_STORY_SCENES)
+    max_scenes = integer("max_scenes", DEFAULT_MAX_SCENES, 1, MAX_STORY_SCENES)
     if min_scenes > max_scenes:
         raise AiError(f"Pole `min_scenes` w {config_path.name} nie może być większe niż `max_scenes`.")
+    pace = raw.get("pace", DEFAULT_PACE)
+    if not isinstance(pace, str) or pace not in PACE_VALUES:
+        raise AiError(f"Pole `pace` w {config_path.name} musi mieć wartość: {', '.join(PACE_VALUES)}.")
 
     return AiConfig(
         model=model.strip(),
+        vision_model=vision_model,
         batch_size=integer("batch_size", DEFAULT_BATCH_SIZE, 10, 15),
         max_retries=integer("max_retries", DEFAULT_MAX_RETRIES, 0, 10),
         retry_initial_delay_s=number("retry_initial_delay_s", DEFAULT_RETRY_INITIAL_DELAY_S, 0.1, 60.0),
@@ -95,6 +117,8 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         storyboard_max_output_tokens=integer("storyboard_max_output_tokens", DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS, 1024, 32768),
         min_scenes=min_scenes,
         max_scenes=max_scenes,
+        max_vision_photos=integer("max_vision_photos", DEFAULT_MAX_VISION_PHOTOS, 0, 5000),
+        pace=pace,
     )
 
 
@@ -157,18 +181,19 @@ class FilmFacts:
 
 
 def load_film_facts(path: str | os.PathLike[str] | None = None) -> FilmFacts:
-    facts_path = Path(path).expanduser() if path is not None else repository_root() / "fakty.md"
+    if path is None:
+        # Never inherit repository/CWD facts implicitly: those may belong to a
+        # different trip. Notes are loaded only when explicitly selected.
+        return FilmFacts(text="", ids=frozenset(), topic=None, tone=None)
+    facts_path = Path(path).expanduser()
     if not facts_path.is_file():
-        example = repository_root() / "fakty.example.md"
-        raise AiError(
-            f"Nie znaleziono {facts_path.name}. Uzupełnij prywatny fakty.md; przykładowy szablon: {example.name}."
-        )
+        raise AiError(f"Nie znaleziono pliku notatek {facts_path.name}.")
     try:
         text = facts_path.read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeError) as exc:
         raise AiError(f"Nie można odczytać {facts_path.name}: {type(exc).__name__}.") from exc
     if not text:
-        raise AiError(f"Plik {facts_path.name} jest pusty.")
+        return FilmFacts(text="", ids=frozenset(), topic=None, tone=None)
     if _contains_private_location_data(text):
         raise AiError(
             f"Plik {facts_path.name} zawiera surowe współrzędne GPS lub ścieżkę dyskową. "
@@ -189,9 +214,9 @@ def resolve_topic_tone(facts: FilmFacts, topic: str | None, tone: str | None) ->
     resolved_topic = (topic or facts.topic or "").strip()
     resolved_tone = (tone or facts.tone or "").strip()
     if not resolved_topic:
-        raise AiError("Brakuje tematu. Dodaj `- Temat: ...` w sekcji Kontekst filmu w fakty.md albo podaj --topic.")
+        resolved_topic = "osobista opowieść z podróży"
     if not resolved_tone:
-        raise AiError("Brakuje tonu. Dodaj `- Ton: ...` w sekcji Kontekst filmu w fakty.md albo podaj --tone.")
+        resolved_tone = "naturalny, lekki i rzeczowy"
     if _contains_private_location_data(resolved_topic) or _contains_private_location_data(resolved_tone):
         raise AiError("Temat lub ton zawiera współrzędne GPS albo ścieżkę dyskową; usuń je, aby nie trafiły do Gemini API.")
     return resolved_topic, resolved_tone

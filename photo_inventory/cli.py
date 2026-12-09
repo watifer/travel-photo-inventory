@@ -8,6 +8,16 @@ from .core import run_inventory
 from .candidates import run_candidates
 
 
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photo-inventory",
@@ -82,6 +92,7 @@ def _scan_main(argv: list[str]) -> int:
     parser.add_argument("--project-id", required=True, help="Bezpieczny identyfikator nowego projektu historii.")
     parser.add_argument("--project-dir", help="Prywatny katalog wynikowy; domyślnie ignorowane przez Git data/story_projects/<id>/.")
     parser.add_argument("--gallery-state", help="Opcjonalny lokalny gallery_state.json do pobrania etykiet miejsc.")
+    parser.add_argument("--moment-gap-minutes", type=int, default=60, help="Przerwa dzieląca epizody czasowe (5–360 min; domyślnie 60).")
     args = parser.parse_args(argv)
     try:
         from .project_scan import scan_project
@@ -91,6 +102,7 @@ def _scan_main(argv: list[str]) -> int:
             args.project_id,
             project_dir=args.project_dir,
             gallery_state_path=args.gallery_state,
+            moment_gap_minutes=args.moment_gap_minutes,
         )
     except (OSError, ValueError) as exc:
         print(f"Błąd skanowania projektu: {exc}", file=sys.stderr)
@@ -101,9 +113,10 @@ def _scan_main(argv: list[str]) -> int:
     print("Skan projektu zakończony; oryginalne zdjęcia pozostają tylko do odczytu.")
     print(
         f"Zdjęcia: {summary['photo_count']} | gotowe podglądy: {summary['preview_ready_count']} | "
-        f"błędy podglądu: {summary['failed_preview_count']}"
+        f"błędy podglądu: {summary['failed_preview_count']} | epizody: {summary.get('moment_count', 0)}"
     )
     print(f"Manifest: {output_dir / 'manifest.json'}")
+    print(f"Epizody i alternatywne kadry: {output_dir / 'moments.json'}")
     if summary["unsupported_heic_count"]:
         print(
             f"Uwaga: HEIC/HEIF bez podglądu: {summary['unsupported_heic_count']}; wymaga opcjonalnego pillow-heif. "
@@ -126,17 +139,30 @@ def _ai_main(argv: list[str]) -> int:
     describe.add_argument("--project-id", required=True)
     describe.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
     describe.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
+    describe.add_argument("--max-vision-photos", type=int, help="Limit zdjęć wysyłanych do Vision AI; 0 wyłącza limit (domyślnie 150).")
     describe.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołania Gemini API.")
 
-    storyboard = actions.add_parser("storyboard", help="Etap B: jeden tekstowy prompt, bez obrazów.")
+    concepts = actions.add_parser("concepts", help="Etap B1: koncepcje filmu i pytania pomocnicze.")
+    concepts.add_argument("--project-id", required=True)
+    concepts.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
+    concepts.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
+    concepts.add_argument("--facts", help="Opcjonalny plik zwykłych notatek lub faktów z [F1].")
+    concepts.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
+    concepts.add_argument("--force", action="store_true", help="Pozwala zastąpić istniejące story_concepts.json.")
+
+    storyboard = actions.add_parser("storyboard", help="Etap B2: scenariusz właściwy i poprawki.")
     storyboard.add_argument("--project-id", required=True)
     storyboard.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
     storyboard.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
-    storyboard.add_argument("--facts", help="Plik prywatnych faktów; domyślnie fakty.md.")
+    storyboard.add_argument("--facts", help="Opcjonalny plik prywatnych notatek/faktów; bez niego notatki są puste.")
     storyboard.add_argument("--topic", help="Opcjonalne nadpisanie tematu z fakty.md.")
     storyboard.add_argument("--tone", help="Opcjonalne nadpisanie tonu z fakty.md.")
     storyboard.add_argument("--min-scenes", type=int, help="Minimalna liczba scen (nadpisuje min_scenes z config.yaml).")
-    storyboard.add_argument("--max-scenes", type=int, help="Maksymalna liczba scen (nadpisuje max_scenes z config.yaml).")
+    storyboard.add_argument("--max-scenes", type=int, help="Maksymalna liczba scen (1–65; nadpisuje max_scenes z config.yaml).")
+    storyboard.add_argument("--concept", type=int, choices=(1, 2, 3), help="Koncepcja z story_concepts.json.")
+    storyboard.add_argument("--answers", help="Odpowiedzi jako ścieżka do pliku lub krótki tekst.")
+    storyboard.add_argument("--feedback", help="Zwykły feedback do istniejącego storyboardu.")
+    storyboard.add_argument("--pace", choices=("spokojne", "naturalne", "dynamiczne"), help="Tempo filmu (domyślnie z config.yaml lub naturalne).")
     storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
 
@@ -158,14 +184,24 @@ def _ai_main(argv: list[str]) -> int:
         return 2
 
     try:
-        from .ai.pipeline import run_describe, run_storyboard
+        from .ai.pipeline import run_concepts, run_describe, run_storyboard
 
         if args.action == "describe":
             run_describe(
                 args.project_id,
                 config_path=args.config,
                 project_dir=args.project_dir,
+                max_vision_photos=args.max_vision_photos,
                 execute=args.execute,
+            )
+        elif args.action == "concepts":
+            run_concepts(
+                args.project_id,
+                facts_path=args.facts,
+                config_path=args.config,
+                project_dir=args.project_dir,
+                execute=args.execute,
+                force=args.force,
             )
         else:
             run_storyboard(
@@ -177,6 +213,10 @@ def _ai_main(argv: list[str]) -> int:
                 project_dir=args.project_dir,
                 min_scenes=args.min_scenes,
                 max_scenes=args.max_scenes,
+                concept=args.concept,
+                answers=args.answers,
+                feedback=args.feedback,
+                pace=args.pace,
                 execute=args.execute,
                 force=args.force,
             )
@@ -187,6 +227,7 @@ def _ai_main(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_streams()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "render":
         from .render import render_main
