@@ -154,7 +154,7 @@ Najpierw wybierz model dostępny na swoim koncie; to jedyne polecenie, które ja
 python -m photo_inventory ai --list-models
 ```
 
-Skopiuj `config.example.yaml` jako `config.yaml` i wklej dokładną nazwę wybranego modelu do `model`. Następnie opcjonalnie skopiuj `fakty.example.md` jako prywatny `fakty.md`; można też użyć zwykłych notatek lub nie podawać ich wcale. Ten plik, `config.yaml`, `.env` oraz `data/` są ignorowane przez Git. Nie wpisuj do notatek surowego GPS ani lokalnych ścieżek.
+Skopiuj `config.example.yaml` jako `config.yaml` i wklej dokładną nazwę wybranego modelu do `model`. Opcjonalne `vision_model` wybiera osobny model dla Etapu A; puste lub pominięte pole oznacza fallback do `model`, który nadal obsługuje Etapy B1/B2. Następnie opcjonalnie skopiuj `fakty.example.md` jako prywatny `fakty.md`; można też użyć zwykłych notatek lub nie podawać ich wcale. Ten plik, `config.yaml`, `.env` oraz `data/` są ignorowane przez Git. Nie wpisuj do notatek surowego GPS ani lokalnych ścieżek.
 
 ### Skan lokalny
 
@@ -180,7 +180,7 @@ Domyślne uruchomienie to obowiązkowy **dry-run**: pokazuje model, zdjęcia, li
 python -m photo_inventory ai describe --project-id "oman-2026" --execute
 ```
 
-Zdjęcia są wysyłane w partiach po 10–15 (domyślnie 12). Przy dużych zbiorach `max_vision_photos` (domyślnie 150) ogranicza liczbę obrazów, a `--max-vision-photos 0` wyłącza limit. Lokalna preselekcja ocenia ostrość i ekspozycję, wybiera reprezentacje z różnych burstów i rozdziela miejsca między epizody; oryginały i wszystkie miniatury pozostają lokalne. Wybrane ID i sąsiednie alternatywy trafiają do `moments.json`. Każde żądanie zawiera tylko podgląd JPEG do 1024 px bez EXIF oraz dozwolone pola `photo_id`, `taken_at`, `folder_tags`, `place_label`. Manifestowe GPS i wszystkie ścieżki lokalne nie są wysyłane. Po każdej ukończonej partii `vision_notes.json` jest atomowo zapisywany lokalnie; ponowne uruchomienie pomija gotowe opisy. Błędy HTTP 429/5xx są ponawiane z wykładniczym opóźnieniem.
+Zdjęcia są wysyłane w partiach po 10–15 (domyślnie 12). Przy dużych zbiorach `max_vision_photos` (domyślnie 150) ogranicza liczbę obrazów, a `--max-vision-photos 0` wyłącza limit. Lokalna preselekcja ocenia ostrość i ekspozycję, wybiera reprezentacje z różnych burstów i rozdziela miejsca między epizody; do Etapu B trafia też `burst_id`, dzięki czemu storyboard unika prawie identycznych ujęć z tej samej serii obok siebie. Oryginały i wszystkie miniatury pozostają lokalne. Wybrane ID i sąsiednie alternatywy trafiają do `moments.json`. Każde żądanie zawiera tylko podgląd JPEG do 1024 px bez EXIF oraz dozwolone pola `photo_id`, `taken_at`, `folder_tags`, `place_label`. Manifestowe GPS i wszystkie ścieżki lokalne nie są wysyłane. Po każdej ukończonej partii `vision_notes.json` jest atomowo zapisywany lokalnie; ponowne uruchomienie pomija gotowe opisy. Błędy HTTP 429 respektują `Retry-After` (do 65 s), a 429 po wyczerpaniu prób wyświetla powód, rozróżnienie limitu minutowego/RPM i dziennego/RPD (jeśli da się je ustalić) oraz wskazówkę zmiany `model`/`vision_model`; błędy 5xx używają wykładniczego opóźnienia.
 
 ### Etap B1/B2 — koncepcje i storyboard
 
@@ -197,7 +197,7 @@ python -m photo_inventory ai storyboard --project-id "oman-2026" `
   --concept 2 --answers "To był stary targ; wpadka z parasolem była nasza" --pace naturalne --execute
 ```
 
-Notatki są opcjonalne. `--facts` przyjmuje zarówno dotychczasowe `fakty.md` z `[F1]`, jak i zwykłe zdania/akapity; jeśli nie podano pliku, etap może działać bez notatek. Bez notatek model ma bezwzględny zakaz wymyślania nazw miejsc, imion i faktów. Podczas poprawek można podać np. `--feedback "wyrzuć jedzenie, daj więcej gór i mniej patosu"`; AI przerobi istniejący storyboard, zachowując resztę scenariusza, a wynik zapisze po jawnym `--execute`.
+Notatki są opcjonalne. `--facts` przyjmuje zarówno dotychczasowe `fakty.md` z `[F1]`, jak i zwykłe zdania/akapity; jeśli nie podano pliku, etap może działać bez notatek. Bez notatek model ma bezwzględny zakaz wymyślania nazw miejsc, imion i faktów. Podczas poprawek można podać np. `--feedback "wyrzuć jedzenie, daj więcej gór i mniej patosu"`; AI przerobi istniejący storyboard, zachowując resztę scenariusza. Jeśli nie podasz `--pace` ani `--concept`, poprawka odziedziczy zapisane tempo i koncepcję. Wynik zapisze po jawnym `--execute`.
 
 Liczbę scen kontrolują `min_scenes` i `max_scenes` w `config.yaml` (domyślnie 25–35; bezpieczne maksimum 65); opcje `--min-scenes` i `--max-scenes` pozwalają testować różne długości z tej samej puli zdjęć. `--pace` przyjmuje `spokojne`, `naturalne` (domyślne) lub `dynamiczne` i jest zapisywane w `storyboard.json`. Tempo wpływa na sugerowany czas scen i domyślny czas przejścia renderera; dodaj `render.transition_s` do konfiguracji tylko wtedy, gdy chcesz jawnie zablokować własny czas przejścia.
 

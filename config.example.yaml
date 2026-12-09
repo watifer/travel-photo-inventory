@@ -2,6 +2,9 @@
 # Najpierw uruchom: python -m photo_inventory ai --list-models
 # Wklej dokładną nazwę obsługującą generateContent. Nie używamy domyślnego modelu w kodzie.
 model: SET_MODEL_FROM_LIST_MODELS
+# Opcjonalny model tylko dla Etapu A (np. models/gemini-3.5-flash-lite).
+# Puste lub pominięte pole używa powyższego modelu.
+vision_model: ""
 
 # Etap A: dozwolone wartości 10–15 zdjęć na partię.
 batch_size: 12

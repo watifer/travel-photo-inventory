@@ -38,6 +38,7 @@ class AiConfig:
     max_scenes: int = DEFAULT_MAX_SCENES
     max_vision_photos: int = DEFAULT_MAX_VISION_PHOTOS
     pace: str = DEFAULT_PACE
+    vision_model: str | None = None
 
 
 def repository_root() -> Path:
@@ -73,6 +74,17 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             f"Ustaw prawidłową nazwę modelu (np. `models/gemini-...`) w {config_path.name}; "
             "sprawdź dostępne modele poleceniem `python -m photo_inventory ai --list-models`."
         )
+    vision_model = raw.get("vision_model")
+    if isinstance(vision_model, str) and not vision_model.strip():
+        vision_model = None
+    if vision_model is not None and (
+        not isinstance(vision_model, str)
+        or not MODEL_NAME_RE.fullmatch(vision_model.strip())
+        or vision_model.strip() == MODEL_PLACEHOLDER
+    ):
+        raise AiError(f"Pole `vision_model` w {config_path.name} musi być pustym tekstem albo prawidłową nazwą modelu.")
+    if isinstance(vision_model, str):
+        vision_model = vision_model.strip()
 
     def integer(name: str, default: int, low: int, high: int) -> int:
         value = raw.get(name, default)
@@ -96,6 +108,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
 
     return AiConfig(
         model=model.strip(),
+        vision_model=vision_model,
         batch_size=integer("batch_size", DEFAULT_BATCH_SIZE, 10, 15),
         max_retries=integer("max_retries", DEFAULT_MAX_RETRIES, 0, 10),
         retry_initial_delay_s=number("retry_initial_delay_s", DEFAULT_RETRY_INITIAL_DELAY_S, 0.1, 60.0),

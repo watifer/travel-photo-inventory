@@ -262,7 +262,7 @@ def _print_describe_plan(
         print("TRYB EXECUTE — jawnie zezwolono na wywołania Gemini API dla tego etapu.", file=stream)
     else:
         print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
-    print(f"Projekt: {project_id} | model z config.yaml: {config.model}", file=stream)
+    print(f"Projekt: {project_id} | model Vision z config.yaml: {config.vision_model or config.model}", file=stream)
     print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
     print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
     print("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, folder_tags, place_label.", file=stream)
@@ -395,6 +395,7 @@ def run_describe(
     folder = _project_dir(slug, project_dir)
     _manifest, photos = _read_manifest(slug, folder)
     config = load_ai_config(config_path)
+    vision_model = config.vision_model or config.model
     max_photos = config.max_vision_photos if max_vision_photos is None else max_vision_photos
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or not 0 <= max_photos <= 5000:
         raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
@@ -420,7 +421,7 @@ def run_describe(
         stream=output,
     )
     if not execute:
-        return {"dry_run": True, "model": config.model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
+        return {"dry_run": True, "model": vision_model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
     if not pending:
         print("Wszystkie zdjęcia mają już opisy; API nie zostało wywołane.", file=output)
         return {"dry_run": False, "completed_count": len(completed), "api_calls": 0}
@@ -447,12 +448,12 @@ def run_describe(
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
             contents.append(types.Part.from_bytes(data=_read_preview_bytes(folder, photo), mime_type="image/jpeg"))
         return call_with_retry(
-            lambda: gemini.models.generate_content(model=config.model, contents=contents, config=request_config),
+            lambda: gemini.models.generate_content(model=vision_model, contents=contents, config=request_config),
             max_retries=config.max_retries,
             initial_delay_s=config.retry_initial_delay_s,
             max_delay_s=config.retry_max_delay_s,
             sleep=sleep,
-            model=config.model,
+            model=vision_model,
         )
 
     def save_completed() -> None:
@@ -642,6 +643,7 @@ def _story_prompt(
     return (
         action + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; użyj każdego photo_id najwyżej raz. "
         "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
+        "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
         "Bez notatek absolutnie nie wymyślaj nazw miejsc, osób ani faktów — opowiadaj wyłącznie o tym, co widać. "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
@@ -697,6 +699,30 @@ def _moments_prompt_data(moments: dict[str, Any], photo_ids: set[str] | None = N
     return {"episodes": episodes}
 
 
+def _vision_notes_with_burst_ids(
+    vision_notes: list[dict[str, Any]],
+    moments: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Attach safe, local burst IDs to Stage B photo records when available."""
+    burst_ids: dict[str, str] = {}
+    for episode in moments.get("episodes", []):
+        if not isinstance(episode, dict):
+            continue
+        for burst in episode.get("bursts", []):
+            if not isinstance(burst, dict):
+                continue
+            burst_id = burst.get("burst_id")
+            if not isinstance(burst_id, str) or not burst_id:
+                continue
+            for photo_id in burst.get("photo_ids", []):
+                if isinstance(photo_id, str):
+                    burst_ids[photo_id] = burst_id
+    return [
+        {**photo, **({"burst_id": burst_ids[photo["photo_id"]]} if photo.get("photo_id") in burst_ids else {})}
+        for photo in vision_notes
+    ]
+
+
 def _validate_concepts(response: dict[str, Any]) -> dict[str, Any]:
     questions = response.get("questions")
     concepts = response.get("concepts")
@@ -739,6 +765,8 @@ def run_concepts(
     _manifest, all_photos = _read_manifest(slug, folder)
     photos = _story_photo_pool(folder, all_photos)
     vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
+    moments_document = _load_moments(folder / "moments.json", all_photos)
+    vision_notes = _vision_notes_with_burst_ids(vision_notes, moments_document)
     facts = load_film_facts(facts_path)
     config = load_ai_config(config_path)
     target = folder / "story_concepts.json"
@@ -753,7 +781,7 @@ def run_concepts(
         "user_notes": facts.text,
         "vision_notes": vision_notes,
         "moments": _moments_prompt_data(
-            _load_moments(folder / "moments.json", all_photos),
+            moments_document,
             {photo["photo_id"] for photo in photos},
         ),
     }
@@ -939,25 +967,12 @@ def run_storyboard(
     facts = load_film_facts(facts_path)
     resolved_topic, resolved_tone = resolve_topic_tone(facts, topic, tone)
     vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
+    moments_document = _load_moments(folder / "moments.json", all_photos)
+    vision_notes = _vision_notes_with_burst_ids(vision_notes, moments_document)
     if not photos:
         raise AiError("Brak zdjęć w projekcie; nie można utworzyć storyboardu.")
-    selected_pace = config.pace if pace is None else pace
-    if selected_pace not in PACE_VALUES:
-        raise AiError("--pace musi mieć wartość spokojne, naturalne albo dynamiczne.")
     if concept is not None and (isinstance(concept, bool) or concept not in (1, 2, 3)):
         raise AiError("--concept musi mieć wartość 1, 2 albo 3.")
-    concept_data = None
-    if concept is not None:
-        concept_path = folder / "story_concepts.json"
-        try:
-            concepts_doc = json.loads(concept_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise AiError("Nie można odczytać story_concepts.json; uruchom najpierw `ai concepts --execute`.") from exc
-        if not isinstance(concepts_doc, dict) or concepts_doc.get("schema_version") != STORY_CONCEPTS_SCHEMA:
-            raise AiError("Brak prawidłowych story_concepts.json; uruchom najpierw `ai concepts --execute`.")
-        concept_data = next((item for item in concepts_doc.get("concepts", []) if isinstance(item, dict) and item.get("id") == concept), None)
-        if concept_data is None:
-            raise AiError(f"Nie znaleziono koncepcji {concept} w story_concepts.json.")
     answer_text = _read_answers(answers)
     existing_storyboard = None
     feedback_text = feedback.strip() if isinstance(feedback, str) else ""
@@ -971,6 +986,39 @@ def run_storyboard(
             raise AiError("--feedback wymaga istniejącego, prawidłowego storyboard.json.") from exc
         if not isinstance(existing_storyboard, dict) or not isinstance(existing_storyboard.get("scenes"), list):
             raise AiError("--feedback wymaga istniejącego storyboard.json z listą scen.")
+
+    effective_concept = concept
+    if feedback_text and effective_concept is None and existing_storyboard is not None:
+        saved_concept = existing_storyboard.get("concept_id")
+        if not isinstance(saved_concept, bool) and saved_concept in (1, 2, 3):
+            effective_concept = saved_concept
+    inherited_pace = existing_storyboard.get("pace") if feedback_text and existing_storyboard else None
+    selected_pace = pace if pace is not None else (inherited_pace if inherited_pace in PACE_VALUES else config.pace)
+    if selected_pace not in PACE_VALUES:
+        raise AiError("--pace musi mieć wartość spokojne, naturalne albo dynamiczne.")
+
+    concept_data = None
+    if effective_concept is not None:
+        inherited_concept = concept is None and bool(feedback_text)
+        concept_path = folder / "story_concepts.json"
+        try:
+            concepts_doc = json.loads(concept_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            if not inherited_concept:
+                raise AiError("Nie można odczytać story_concepts.json; uruchom najpierw `ai concepts --execute`.") from exc
+            concepts_doc = None
+        if not isinstance(concepts_doc, dict) or concepts_doc.get("schema_version") != STORY_CONCEPTS_SCHEMA:
+            if not inherited_concept:
+                raise AiError("Brak prawidłowych story_concepts.json; uruchom najpierw `ai concepts --execute`.")
+        else:
+            concept_data = next((item for item in concepts_doc.get("concepts", []) if isinstance(item, dict) and item.get("id") == effective_concept), None)
+        if concept_data is None:
+            if inherited_concept:
+                # Existing storyboard is still supplied below; the ID remains
+                # metadata even if the optional concepts file was later removed.
+                concept_data = {"id": effective_concept}
+            else:
+                raise AiError(f"Nie znaleziono koncepcji {effective_concept} w story_concepts.json.")
 
     requested_min = config.min_scenes if min_scenes is None else min_scenes
     requested_max = config.max_scenes if max_scenes is None else max_scenes
@@ -1022,7 +1070,7 @@ def run_storyboard(
     gemini = client or create_client(api_key)
     request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, STORYBOARD_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
     moments = _moments_prompt_data(
-        _load_moments(folder / "moments.json", all_photos),
+        moments_document,
         {photo["photo_id"] for photo in photos},
     )
     prompt = _story_prompt(
@@ -1056,7 +1104,7 @@ def run_storyboard(
         max_scenes=target_max_scenes,
     )
     storyboard["pace"] = selected_pace
-    storyboard["concept_id"] = concept
+    storyboard["concept_id"] = effective_concept
     if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)

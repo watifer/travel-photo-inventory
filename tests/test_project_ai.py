@@ -27,13 +27,14 @@ from photo_inventory.ai.pipeline import (
     run_list_models,
     run_storyboard,
 )
-from photo_inventory.project_scan import MANIFEST_SCHEMA, scan_project
+from photo_inventory.project_scan import MANIFEST_SCHEMA, MOMENTS_SCHEMA, scan_project
 
 
 class FakeHttpError(Exception):
-    def __init__(self, code: int):
+    def __init__(self, code: int, response=None):
         super().__init__(f"synthetic HTTP {code}")
         self.code = code
+        self.response = response
 
 
 class FakeModels:
@@ -352,6 +353,13 @@ class AiPipelineTests(unittest.TestCase):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
         self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
+        self.assertIsNone(config.vision_model, "legacy config without vision_model falls back to model")
+        vision_config = self.root / "vision-model-config.yaml"
+        vision_config.write_text(
+            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(load_ai_config(vision_config).vision_model, "models/gemini-3.5-flash-lite")
         invalid = self.root / "invalid-scene-config.yaml"
         invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
@@ -427,7 +435,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["batches"], 2)
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
-        self.assertIn("model z config.yaml: models/mock-model", output.getvalue())
+        self.assertIn("model Vision z config.yaml: models/mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
         self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
@@ -463,6 +471,74 @@ class AiPipelineTests(unittest.TestCase):
         alternatives = moments["episodes"][0]["alternatives"]
         self.assertTrue(alternatives[sent_ids[0]])
         self.assertEqual(len(alternatives[sent_ids[0]]), 11)
+
+    def test_describe_uses_optional_vision_model_with_legacy_fallback(self):
+        self.write_project(1)
+        requested_models = []
+
+        def record_model(kwargs, _call):
+            requested_models.append(kwargs["model"])
+            return self.describe_response(kwargs)
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(record_model), sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+            (self.project / "vision_notes.json").unlink()
+            vision_config = self.root / "vision-model-config.yaml"
+            vision_config.write_text(
+                "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+                encoding="utf-8",
+            )
+            run_describe(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                execute=True, client=FakeClient(record_model), sleep=lambda _delay: None,
+                stream=io.StringIO(),
+            )
+        self.assertEqual(requested_models, ["models/mock-model", "models/gemini-3.5-flash-lite"])
+
+    def test_stage_b_keeps_main_model_when_vision_model_is_configured(self):
+        ids = self.write_project(1, with_vision_notes=True)
+        vision_config = self.root / "vision-model-config.yaml"
+        vision_config.write_text(
+            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+            encoding="utf-8",
+        )
+        models_used = []
+
+        def concepts_response(kwargs, _call):
+            models_used.append(kwargs["model"])
+            return SimpleNamespace(text=json.dumps({
+                "questions": [],
+                "concepts": [
+                    {"id": index, "working_title": f"Pomysł {index}", "narrative_approach": "Pierwsze zdanie. Drugie zdanie. Trzecie zdanie."}
+                    for index in (1, 2, 3)
+                ],
+            }))
+
+        def storyboard_response(kwargs, _call):
+            models_used.append(kwargs["model"])
+            return SimpleNamespace(text=json.dumps({
+                "title": "Krótka podróż",
+                "scenes": [{
+                    "scene_order": 1, "photo_id": ids[0], "caption": "Światło na ulicy.",
+                    "duration_s": 5, "uncertain": False, "facts_used": [],
+                }],
+            }))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_concepts(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                execute=True, client=FakeClient(concepts_response), stream=io.StringIO(),
+            )
+            run_storyboard(
+                "test-project", config_path=vision_config, project_dir=self.project,
+                min_scenes=1, max_scenes=1, execute=True,
+                client=FakeClient(storyboard_response), stream=io.StringIO(),
+            )
+        self.assertEqual(models_used, ["models/main-flash", "models/main-flash"])
 
     def test_describe_saves_partial_batch_and_repairs_single_misidentified_photo(self):
         ids = self.write_project(10)
@@ -625,6 +701,13 @@ class AiPipelineTests(unittest.TestCase):
 
     def test_storyboard_sends_text_only_allowlisted_metadata_and_validates_fact_ids(self):
         ids = self.write_project(1, with_vision_notes=True)
+        (self.project / "moments.json").write_text(json.dumps({
+            "schema_version": MOMENTS_SCHEMA,
+            "episodes": [{
+                "moment_id": "moment-001", "kind": "dated", "photo_ids": ids,
+                "bursts": [{"burst_id": "burst-special", "photo_ids": ids}],
+            }],
+        }), encoding="utf-8")
 
         def make_storyboard(kwargs, _call):
             prompt = kwargs["contents"]
@@ -635,6 +718,8 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
             self.assertIn("Bez notatek absolutnie nie wymyślaj nazw", prompt)
             self.assertIn("nie przenoś detali między zdjęciami", prompt)
+            self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
+            self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
             self.assertIn("25–35% caption równych pustemu stringowi", prompt)
             self.assertNotIn("latitude_decimal_degrees", prompt)
             self.assertNotIn("longitude_decimal_degrees", prompt)
@@ -646,8 +731,9 @@ class AiPipelineTests(unittest.TestCase):
                 "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
             })
             self.assertEqual(set(payload["vision_notes"][0]), {
-                "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes"
+                "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
             })
+            self.assertEqual(payload["vision_notes"][0]["burst_id"], "burst-special")
             self.assertEqual(kwargs["config"].response_mime_type, "application/json")
             return SimpleNamespace(text=json.dumps({
                 "title": "Spacer przez miasto",
@@ -704,7 +790,12 @@ class AiPipelineTests(unittest.TestCase):
                 for index in (1, 2, 3)
             ],
         }
-        concepts_client = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=json.dumps(concepts_response)))
+        def concepts_response_for_project(kwargs, _call):
+            payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
+            self.assertTrue(payload["vision_notes"][0].get("burst_id"))
+            return SimpleNamespace(text=json.dumps(concepts_response))
+
+        concepts_client = FakeClient(concepts_response_for_project)
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             concept_result = run_concepts(
                 "test-project", config_path=self.config, project_dir=self.project,
@@ -725,6 +816,8 @@ class AiPipelineTests(unittest.TestCase):
             else:
                 self.assertEqual(payload["user_feedback"], "mniej patosu")
                 self.assertEqual(payload["existing_storyboard_to_revise"]["scenes"][0]["caption"], "")
+                self.assertEqual(payload["pace"], "dynamiczne")
+                self.assertEqual(payload["selected_concept"]["id"], 2)
                 caption, duration = "Spokojny kadr przy straganach.", 4.0
             return SimpleNamespace(text=json.dumps({
                 "title": "Ulica i światło",
@@ -750,10 +843,14 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("[bez napisu — oddech wizualny]", preview)
             revised = run_storyboard(
                 "test-project", config_path=self.config, project_dir=self.project,
-                feedback="mniej patosu", pace="naturalne", min_scenes=1, max_scenes=1,
+                feedback="mniej patosu", min_scenes=1, max_scenes=1,
                 execute=True, client=storyboard_client, stream=io.StringIO(),
             )
         self.assertEqual(revised["scene_count"], 1)
+        self.assertEqual(revised["pace"], "dynamiczne")
+        revised_storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(revised_storyboard["pace"], "dynamiczne")
+        self.assertEqual(revised_storyboard["concept_id"], 2)
         self.assertIn("existing_storyboard_to_revise", prompts[1])
         self.assertEqual(len(storyboard_client.models.calls), 2)
 
@@ -991,6 +1088,36 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None,
                 model="models/mock-missing",
             )
+
+    def test_retry_after_is_honored_capped_and_429_message_is_actionable(self):
+        cases = [
+            ("Quota exceeded: requests per day; api_key=TOPSECRET", "120", 65.0, "dzienny limit RPD"),
+            ("Quota exceeded: requests per minute", "5", 5.0, "minutowy limit RPM"),
+        ]
+        for reason, retry_after, expected_delay, quota_hint in cases:
+            with self.subTest(retry_after=retry_after):
+                delays = []
+                body = {"error": {"message": reason}}
+                response = SimpleNamespace(
+                    headers={"Retry-After": retry_after},
+                    json=lambda body=body: body,
+                )
+                error = FakeHttpError(429, response=response)
+                with self.assertRaises(AiError) as raised:
+                    call_with_retry(
+                        lambda: (_ for _ in ()).throw(error),
+                        max_retries=1,
+                        initial_delay_s=0.1,
+                        max_delay_s=0.2,
+                        sleep=delays.append,
+                        model="models/mock-model",
+                    )
+                message = str(raised.exception)
+                self.assertEqual(delays, [expected_delay])
+                self.assertIn(quota_hint, message)
+                self.assertIn("vision_model", message)
+                self.assertIn("HTTP 429", message)
+                self.assertNotIn("TOPSECRET", message)
 
 
 if __name__ == "__main__":
