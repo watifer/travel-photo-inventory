@@ -21,6 +21,9 @@ class CreatorWebTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
+        (self.root / "photos" / "day").mkdir(parents=True)
+        Image.new("RGB", (60, 40), (80, 120, 160)).save(self.root / "photos" / "day" / "0.jpg")
+        Image.new("RGB", (60, 40), (90, 130, 170)).save(self.root / "photos" / "day" / "1.jpg")
         self.app = CreatorApp(self.root)
         self.project_id = "sample-trip"
         self.project = self.app.project_root / self.project_id
@@ -195,20 +198,32 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(concept_kwargs["focus_person"], "Alicja, moja żona, blondynka")
             self.assertEqual(Path(concept_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
 
-        with patch("photo_inventory.ai.pipeline.run_storyboard", return_value={"scene_count": 1}) as storyboard:
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({"title": "Tytuł wygenerowany", "scenes": [
+                {"photo_id": self.ids[0], "caption": "Scena", "duration_s": 5},
+            ]}), encoding="utf-8")
+            return {"scene_count": 1}
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
             response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/storyboard", data={
                 "feedback": "Zachowaj udział Alicji i dodaj scenę przy wydmach.",
                 "ordering_mode": "person", "focus_person": "Alicja, moja żona, blondynka",
+                "title": "Alicja w bezdrożach Omanu",
             })
             self.assertEqual(response_status, 200)
             storyboard_job = json.loads(response_body)["job_id"]
             self.assertEqual(self.wait_job(storyboard_job)["status"], "done")
             story_kwargs = storyboard.call_args.kwargs
             self.assertEqual(story_kwargs["feedback"], "Zachowaj udział Alicji i dodaj scenę przy wydmach.")
+            self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Alicja w bezdrożach Omanu")
             self.assertEqual(story_kwargs["ordering_mode"], "person")
             self.assertEqual(story_kwargs["focus_person"], "Alicja, moja żona, blondynka")
             self.assertEqual(Path(story_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
         self.assertTrue(vision_path.exists())
+
+    def test_step_one_custom_title_updates_existing_storyboard_title(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"title": "Alicja w bezdrożach Omanu"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Alicja w bezdrożach Omanu")
 
     def test_prepare_job_runs_missing_describe_then_concepts(self):
         order = []
@@ -232,6 +247,24 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(order, ["describe", "concepts"])
         self.assertEqual(job["result"]["concepts"]["concepts"][0]["id"], 1)
         self.assertEqual(concept_mock.call_args.kwargs["ordering_mode"], "auto")
+
+    def test_storyboard_regeneration_forces_overwrite_and_keeps_custom_title(self):
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({"title": "Pomysł AI", "scenes": [
+                {"photo_id": self.ids[0], "caption": "Opis", "duration_s": 5},
+            ]}), encoding="utf-8")
+            return {"scene_count": 1}
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/storyboard", data={
+                "concept": 1, "title": "Alicja w bezdrożach Omanu", "force": True,
+            })
+            self.assertEqual(status, 200)
+            job = self.wait_job(json.loads(body)["job_id"])
+        self.assertEqual(job["status"], "done", job.get("message"))
+        self.assertTrue(storyboard.call_args.kwargs["force"])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["title"], "Alicja w bezdrożach Omanu")
+        self.assertNotIn("storyboard.json już istnieje", job["message"])
 
     def test_prepare_failure_exposes_resumable_progress(self):
         def temporary_failure(project_id, **kwargs):
@@ -279,6 +312,91 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("model: gemini-3.8-flash", contents)
         self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
+    def test_direct_preview_csp_and_no_blob_thumbnail_loader(self):
+        status, content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn("img-src 'self' data: blob:", html)
+        self.assertIn("/api/projects/", html)
+        self.assertNotIn("URL.createObjectURL", html)
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("blob:", script)
+        self.assertIn("loading='lazy'", script)
+        self.assertIn("Podmień to zdjęcie", script)
+        self.assertIn("Dołóż obok", script)
+        self.assertIn("Dodano zdjęcie jako Scena", script)
+        self.assertIn("Czy na pewno usunąć Scenę", script)
+        self.assertNotIn("Odśwież podgląd", html)
+        self.assertIn("Masz już ułożony scenariusz — czy zastąpić go nowym?", script)
+        image_status, image_type, image = self.request(f"/api/projects/{self.project_id}/preview/{self.ids[0]}")
+        self.assertEqual((image_status, image_type), (200, "image/jpeg"))
+        self.assertTrue(image)
+        original_status, original_type, original = self.request(f"/api/projects/{self.project_id}/original/{self.ids[0]}")
+        self.assertEqual((original_status, original_type), (200, "image/jpeg"))
+        self.assertTrue(original)
+        with urlopen(self.base + "/", timeout=4) as response:
+            cookie = response.headers.get("Set-Cookie", "").split(";", 1)[0]
+        request = Request(self.base + f"/api/projects/{self.project_id}/preview/{self.ids[1]}", headers={"Cookie": cookie})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "image/jpeg")
+            self.assertTrue(response.read())
+
+    def test_original_photo_path_and_system_open_endpoint(self):
+        path = self.app.original_photo_path(self.project_id, self.ids[0])
+        self.assertEqual(path, (self.root / "photos" / "day" / "0.jpg").resolve())
+        with patch.object(self.app, "open_original_photo") as open_photo:
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": self.ids[1]})
+        self.assertEqual(status, 200)
+        open_photo.assert_called_once_with(self.project_id, self.ids[1])
+
+    def test_active_project_job_blocks_edits_and_parallel_api_jobs_with_409(self):
+        gate = threading.Event()
+        job_id = self.app._start_job("Render", lambda _progress: (gate.wait(4), {"ok": True})[1], project_id=self.project_id)
+        try:
+            deadline = time.monotonic() + 2
+            while self.app.job(job_id)["status"] != "running" and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(self.app.project(self.project_id)["busy"])
+            requests = [
+                (f"/api/project/{self.project_id}/state", {"notes": "Zmiana"}),
+                (f"/api/project/{self.project_id}/scene", {"action": "update", "index": 0, "caption": "Zmiana"}),
+                (f"/api/project/{self.project_id}/storyboard", {"feedback": "Popraw to"}),
+            ]
+            for path, data in requests:
+                status, _content_type, body = self.request(path, data=data)
+                self.assertEqual(status, 409, body.decode("utf-8"))
+                self.assertIn("Trwa generowanie filmu", body.decode("utf-8"))
+        finally:
+            gate.set()
+        self.assertEqual(self.wait_job(job_id)["status"], "done")
+        self.assertFalse(self.app.project(self.project_id)["busy"])
+
+    def test_open_folder_uses_final_render_and_falls_back_to_project_dir(self):
+        (self.project / "output_final.mp4").write_bytes(b"final")
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch("photo_inventory.creator_web.subprocess.Popen") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-folder", data={"profile": "final"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["output_name"], "output_final.mp4")
+        self.assertEqual(opener.call_args.args[0][:2], ["explorer.exe", "/select,"])
+        self.assertTrue(opener.call_args.args[0][2].endswith("output_final.mp4"))
+        (self.project / "output_final.mp4").unlink()
+        with patch.object(self.app, "open_project_path") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-folder", data={"profile": "final"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["output_name"])
+        opener.assert_called_once_with(self.project_id)
+
+    def test_open_video_prefers_last_rendered_final_over_draft_profile(self):
+        (self.project / "output_final.mp4").write_bytes(b"final")
+        (self.project / "output_draft.mp4").write_bytes(b"draft")
+        (self.project / ".creator_last_output").write_text("output_final.mp4", encoding="utf-8")
+        with patch.object(self.app, "open_project_path") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-video", data={"profile": "draft"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["output_name"], "output_final.mp4")
+        opener.assert_called_once_with(self.project_id, "output_final.mp4")
+
     def test_background_ai_and_render_jobs_report_completion(self):
         with patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}), patch("photo_inventory.render.run_render") as render:
             describe_id = self.app.start_ai_job(self.project_id, "describe", {})
@@ -290,6 +408,7 @@ class CreatorWebTests(unittest.TestCase):
             job = self.wait_job(render_id)
             self.assertEqual(job["status"], "done", job.get("message"))
             self.assertEqual(job["result"]["duration_s"], 50)
+            self.assertEqual((self.project / ".creator_last_output").read_text(encoding="utf-8"), "output_draft.mp4")
             render.assert_called_once()
 
     def test_background_errors_mask_keys_and_explain_quota(self):

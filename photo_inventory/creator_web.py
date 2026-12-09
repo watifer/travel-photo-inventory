@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -15,6 +16,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
+from http.cookies import SimpleCookie
+from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import unquote, urlsplit
 
 from .ai.config import load_api_key, normalize_model_name
@@ -25,10 +28,10 @@ PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 _PAGE = r"""<!doctype html>
 <html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Kreator filmów z podróży</title><style>
 :root{color-scheme:light;--ink:#243047;--muted:#64748b;--line:#dbe3ea;--paper:#fff;--bg:#f5f3ee;--accent:#246b66;--accent2:#d28755;--soft:#e8f1ee;--warn:#8a5b12;--bad:#a33333;--shadow:0 8px 28px #293a5012}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}header{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px max(18px,calc((100vw - 1120px)/2));background:#fff;border-bottom:1px solid var(--line)}h1{font-size:1.25rem;margin:0}h2{font-size:1.25rem;margin:0 0 12px}h3{font-size:1rem;margin:0 0 8px}.brand{display:flex;align-items:center;gap:10px}.mark{width:38px;height:38px;border-radius:13px;background:var(--soft);display:grid;place-items:center;font-size:1.25rem}.sub{font-size:.86rem;color:var(--muted)}main{max-width:1120px;padding:22px 18px 64px;margin:auto}.card{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:18px;margin:0 0 16px;box-shadow:var(--shadow)}.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.field{display:flex;flex-direction:column;gap:5px;min-width:0;margin:10px 0}.field label{font-weight:650;font-size:.9rem}.field input,.field textarea,.field select,.scene-caption,.scene-time{font:inherit;color:var(--ink);border:1px solid #b9c6d2;border-radius:9px;padding:10px;background:white;min-width:0;width:100%}.field textarea{min-height:92px;resize:vertical}.help{color:var(--muted);font-size:.86rem;margin:6px 0}.btn{font:inherit;font-weight:700;border:0;border-radius:10px;padding:10px 15px;background:var(--accent);color:#fff;cursor:pointer}.btn:hover{filter:brightness(.95)}.btn.secondary{background:#eaf0f3;color:var(--ink);border:1px solid var(--line)}.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--ink)}.btn.warn{background:#9a5b3b}.btn:disabled{opacity:.55;cursor:wait}.large{font-size:1.1rem;padding:14px 20px}.pill{border-radius:999px;background:var(--soft);color:#27524e;padding:4px 10px;font-size:.82rem;font-weight:700}.hidden{display:none!important}.section-title{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}.project-grid,.concept-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}.project-card,.concept-card,.choice{border:1px solid var(--line);border-radius:13px;background:#fff;padding:12px;cursor:pointer}.project-card:hover,.concept-card:hover,.choice:hover{border-color:var(--accent)}.project-cover{height:120px;width:100%;object-fit:cover;background:#e7e9e4;border-radius:9px}.project-title{font-weight:750;margin:7px 0 2px}.muted{color:var(--muted);font-size:.88rem}.choice{flex:1;min-width:140px;text-align:center}.choice.selected,.concept-card.selected{border:2px solid var(--accent);background:#f3faf7}.progress-track{height:12px;background:#e8edf0;border-radius:99px;overflow:hidden;margin:9px 0}.progress-bar{height:100%;width:0;background:linear-gradient(90deg,#438d79,#d79b60);transition:width .25s}.notice{border-radius:10px;padding:10px 12px;background:#f7f2e7;color:#72531b;margin:10px 0}.steps{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}.step{padding:7px 10px;background:#e9ecea;border:0;border-radius:8px;font:inherit;font-size:.85rem;cursor:pointer}.step:disabled{opacity:.45;cursor:not-allowed}.step.active{background:var(--accent);color:white}.scene-card{display:grid;grid-template-columns:155px 1fr;gap:12px;border:1px solid var(--line);border-radius:13px;padding:11px;margin:10px 0;background:#fff}.scene-thumb{width:155px;height:125px;object-fit:contain;background:#e8ebee;border-radius:8px}.scene-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.scene-actions .btn{padding:6px 9px;font-size:.85rem}.alt-strip{display:flex;gap:8px;overflow:auto;padding:8px}.alt{flex:0 0 105px;cursor:pointer;border:2px solid transparent;border-radius:8px}.alt img{width:100px;height:70px;object-fit:contain;background:#e8ebee}.total{font-weight:800;font-variant-numeric:tabular-nums}.modal{position:fixed;inset:0;z-index:30;background:#17203388;display:grid;place-items:center;padding:15px}.modal-box{max-width:640px;width:100%;max-height:90vh;overflow:auto;background:white;border-radius:16px;padding:20px;box-shadow:var(--shadow)}.modal-head{display:flex;justify-content:space-between;align-items:center}.status{min-height:1.4em;color:var(--muted);margin:7px 0}.status.bad{color:var(--bad)}.status.good{color:var(--accent)}details.more{margin:14px 0;padding:10px;border:1px solid var(--line);border-radius:10px}details.more summary{cursor:pointer;font-weight:700}.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:40;background:#233047;color:white;border-radius:10px;padding:10px 14px;max-width:90vw}.editor-top{position:sticky;top:68px;z-index:5;background:#f5f3eef0;padding:8px 0}.empty{padding:20px;text-align:center;color:var(--muted)}@media(max-width:620px){header{position:static}.scene-card{grid-template-columns:1fr}.scene-thumb{width:100%;height:190px}.editor-top{position:static}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}header{position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px max(18px,calc((100vw - 1120px)/2));background:#fff;border-bottom:1px solid var(--line)}h1{font-size:1.25rem;margin:0}h2{font-size:1.25rem;margin:0 0 12px}h3{font-size:1rem;margin:0 0 8px}.brand{display:flex;align-items:center;gap:10px}.mark{width:38px;height:38px;border-radius:13px;background:var(--soft);display:grid;place-items:center;font-size:1.25rem}.sub{font-size:.86rem;color:var(--muted)}main{max-width:1120px;padding:22px 18px 64px;margin:auto}.card{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:18px;margin:0 0 16px;box-shadow:var(--shadow)}.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.field{display:flex;flex-direction:column;gap:5px;min-width:0;margin:10px 0}.field label{font-weight:650;font-size:.9rem}.field input,.field textarea,.field select,.scene-caption,.scene-time{font:inherit;color:var(--ink);border:1px solid #b9c6d2;border-radius:9px;padding:10px;background:white;min-width:0;width:100%}.field textarea{min-height:92px;resize:vertical}.help{color:var(--muted);font-size:.86rem;margin:6px 0}.btn{font:inherit;font-weight:700;border:0;border-radius:10px;padding:10px 15px;background:var(--accent);color:#fff;cursor:pointer}.btn:hover{filter:brightness(.95)}.btn.secondary{background:#eaf0f3;color:var(--ink);border:1px solid var(--line)}.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--ink)}.btn.warn{background:#9a5b3b}.btn:disabled{opacity:.55;cursor:wait}.large{font-size:1.1rem;padding:14px 20px}.pill{border-radius:999px;background:var(--soft);color:#27524e;padding:4px 10px;font-size:.82rem;font-weight:700}.hidden{display:none!important}.section-title{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}.project-grid,.concept-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}.project-card,.concept-card,.choice{border:1px solid var(--line);border-radius:13px;background:#fff;padding:12px;cursor:pointer}.project-card:hover,.concept-card:hover,.choice:hover{border-color:var(--accent)}.project-cover{height:120px;width:100%;object-fit:cover;background:#e7e9e4;border-radius:9px}.project-title{font-weight:750;margin:7px 0 2px}.muted{color:var(--muted);font-size:.88rem}.choice{flex:1;min-width:140px;text-align:center}.choice.selected,.concept-card.selected{border:2px solid var(--accent);background:#f3faf7}.progress-track{height:12px;background:#e8edf0;border-radius:99px;overflow:hidden;margin:9px 0}.progress-bar{height:100%;width:0;background:linear-gradient(90deg,#438d79,#d79b60);transition:width .25s}.progress-bar.indeterminate{width:35%!important;animation:progress-move 1s ease-in-out infinite alternate}@keyframes progress-move{from{transform:translateX(-90%)}to{transform:translateX(290%)}}.notice{border-radius:10px;padding:10px 12px;background:#f7f2e7;color:#72531b;margin:10px 0}.steps{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}.step{padding:7px 10px;background:#e9ecea;border:0;border-radius:8px;font:inherit;font-size:.85rem;cursor:pointer}.step:disabled{opacity:.45;cursor:not-allowed}.step.active{background:var(--accent);color:white}.scene-card{display:grid;grid-template-columns:155px 1fr;gap:12px;border:1px solid var(--line);border-radius:13px;padding:11px;margin:10px 0;background:#fff}.scene-thumb{width:155px;height:125px;object-fit:contain;background:#e8ebee;border-radius:8px}.scene-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}.scene-actions .btn{padding:6px 9px;font-size:.85rem}.alt-strip{display:flex;gap:8px;overflow:auto;padding:8px}.alt{flex:0 0 105px;cursor:pointer;border:2px solid transparent;border-radius:8px}.alt img{width:100px;height:70px;object-fit:contain;background:#e8ebee}.total{font-weight:800;font-variant-numeric:tabular-nums}.modal{position:fixed;inset:0;z-index:30;background:#17203388;display:grid;place-items:center;padding:15px}.modal-box{max-width:640px;width:100%;max-height:90vh;overflow:auto;background:white;border-radius:16px;padding:20px;box-shadow:var(--shadow)}.modal-head{display:flex;justify-content:space-between;align-items:center}.status{min-height:1.4em;color:var(--muted);margin:7px 0}.status.bad{color:var(--bad)}.status.good{color:var(--accent)}details.more{margin:14px 0;padding:10px;border:1px solid var(--line);border-radius:10px}details.more summary{cursor:pointer;font-weight:700}.toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:40;background:#233047;color:white;border-radius:10px;padding:10px 14px;max-width:90vw}.editor-top{position:sticky;top:68px;z-index:5;background:#f5f3eef0;padding:8px 0}.empty{padding:20px;text-align:center;color:var(--muted)}@media(max-width:620px){header{position:static}.scene-card{grid-template-columns:1fr}.scene-thumb{width:100%;height:190px}.editor-top{position:static}}
 </style></head><body><header><div class="brand"><div class="mark">✦</div><div><h1>Kreator filmów z podróży</h1><div class="sub">Twoje zdjęcia zostają na tym komputerze</div></div></div><button class="btn secondary" id="settingsBtn">⚙ Ustawienia</button></header>
 <main><div id="notice" class="notice hidden"></div><div id="landing">
 <section class="card"><div class="section-title"><div><h2>Ostatnie projekty</h2><div class="muted">Wróć do filmu dokładnie w miejscu, w którym skończyłeś.</div></div><button class="btn large" id="newBtn">＋ Nowy film</button></div><div id="recent" class="project-grid"><div class="empty">Wczytuję projekty…</div></div></section>
@@ -40,26 +43,26 @@ _PAGE = r"""<!doctype html>
 <div class="card" style="box-shadow:none"><h3>Tytuł i napisy końcowe</h3><div class="grid"><div class="field"><label for="subtitle">Tytuł filmu (opcjonalnie)</label><input id="subtitle" maxlength="100" placeholder="np. Oman"></div><div class="field"><label for="year">Podtytuł / rok</label><input id="year" maxlength="100" placeholder="np. Oman · 2026"></div></div><label class="row"><input id="includeCredits" type="checkbox" checked> Pokaż napisy końcowe</label><div id="creditsFields" class="grid"><div class="field"><label>Kto był</label><input id="creditPeople" maxlength="180"></div><div class="field"><label>Miejsca / wyprawa</label><input id="creditPlaces" maxlength="180"></div><div class="field"><label>Muzyka / inne</label><input id="creditOther" maxlength="180"></div></div></div>
 <details class="more"><summary>Więcej ustawień</summary><div class="grid"><div class="field"><label>Styl przejść</label><select id="transitions"><option value="classic">Klasyczne przenikanie</option><option value="mixed" selected>Filmowe mieszane</option><option value="dynamic">Dynamiczne</option></select></div><div class="field"><label>Ruch kamery Ken Burns</label><select id="motion"><option value="soft">Delikatny</option><option value="standard" selected>Standardowy</option><option value="off">Wyłączony</option></select></div><div class="field"><label>Pionowe zdjęcia</label><select id="portrait"><option value="blur" selected>Rozmyte tło</option><option value="black">Czarne pasy</option></select></div><div class="field"><label>Styl napisów</label><select id="captionStyle"><option value="cinema" selected>Kinowe bez tła</option><option value="adaptive">Dopasowane do jasności</option><option value="box">Na ciemnym pasku</option></select></div><div class="field"><label>Głośność muzyki</label><select id="musicVolume"><option value="0.12">Cicho</option><option value="0.20" selected>Standardowo</option><option value="0.32">Głośniej</option></select></div></div></details>
 <div class="row"><button class="btn large" id="createBtn">Utwórz projekt i przejdź dalej</button><button class="btn large hidden" id="saveProjectSettings">Zapisz ustawienia projektu</button></div><div class="status" id="createStatus"></div></section></div>
-<section class="card hidden" id="workspace"><div class="section-title"><div><h2 id="projectHeading">Projekt</h2><div class="muted" id="projectMeta"></div></div><button class="btn secondary" id="homeBtn">← Ostatnie projekty</button></div><nav class="steps"><button type="button" class="step" data-step="1">1 · Zdjęcia i podstawy</button><button type="button" class="step" data-step="2">2 · Pomysł i scenariusz</button><button type="button" class="step" data-step="3">3 · Zrób film</button></nav>
+<section class="card hidden" id="workspace"><div class="section-title"><div><h2 id="projectHeading">Projekt</h2><div class="muted" id="projectMeta"></div></div><button class="btn secondary" id="homeBtn">← Ostatnie projekty</button></div><div id="busyNotice" class="notice hidden" role="status">Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.</div><nav class="steps"><button type="button" class="step" data-step="1">1 · Zdjęcia i podstawy</button><button type="button" class="step" data-step="2">2 · Pomysł i scenariusz</button><button type="button" class="step" data-step="3">3 · Zrób film</button></nav>
 <section id="step2"><div class="card" style="box-shadow:none"><div class="section-title"><h3>Analiza zdjęć i pomysły</h3><button class="btn secondary" id="backToSettings">← Zmień ustawienia projektu</button></div><div class="muted" id="scanSummary"></div><div class="progress-track"><div class="progress-bar" id="progressBar"></div></div><div class="status" id="taskStatus"></div><div class="row"><button class="btn large" id="prepareBtn">Przeanalizuj zdjęcia i zaproponuj pomysły</button><button class="btn secondary hidden" id="resumeAnalysisBtn">Wznów analizę</button></div></div>
 <div class="notice hidden" id="selectionInfo"></div><div class="card" style="box-shadow:none"><div class="section-title"><h3>Pomysły na opowieść</h3><button class="btn secondary" id="regenConcepts">Wygeneruj inne pomysły</button></div><div id="questions"></div><div id="concepts" class="concept-grid"></div><button class="btn" id="makeStory" disabled>Ułóż scenariusz</button></div>
-<div id="editor" class="card hidden"><div class="editor-top row"><div><b id="sceneCount">0 scen</b> · <span class="total" id="filmDuration">0:00</span> przewidywanego filmu</div><button class="btn secondary" id="backConcepts">Zmień koncepcję / wróć do pomysłów</button></div><div id="scenes"></div><div class="row"><button class="btn secondary" id="addPhoto">＋ Dodaj dowolne zdjęcie z folderu</button><button class="btn secondary" id="aiFeedback">Popraw przez AI</button><button class="btn secondary" id="showPreview">Podgląd scenariusza</button><button class="btn ghost" id="refreshPreview">Odśwież podgląd</button></div><div id="storyPreview" class="hidden"><iframe title="Podgląd scenariusza" sandbox="" style="width:100%;height:520px;border:1px solid var(--line);border-radius:10px;background:white"></iframe></div><div id="photoPicker" class="hidden"></div><div id="feedbackBox" class="hidden"><textarea id="feedbackText" placeholder="Np. dodaj więcej humoru, plaża to Al Fazayah"></textarea><button class="btn" id="sendFeedback">Popraw scenariusz</button></div></div></section>
+<div id="editor" class="card hidden"><div class="field"><label for="storyboardTitle">Tytuł filmu na planszy początkowej</label><input id="storyboardTitle" maxlength="140"></div><div class="editor-top row"><div><b id="sceneCount">0 scen</b> · <span class="total" id="filmDuration">0:00</span> przewidywanego filmu</div><button class="btn secondary" id="backConcepts">Zmień koncepcję / wróć do pomysłów</button></div><div id="scenes"></div><div class="row"><button class="btn secondary" id="addPhoto">＋ Dodaj dowolne zdjęcie z folderu</button><button class="btn secondary" id="aiFeedback">Popraw przez AI</button></div><div id="photoPicker" class="hidden"></div><div id="feedbackBox" class="hidden"><textarea id="feedbackText" placeholder="Np. dodaj więcej humoru, plaża to Al Fazayah"></textarea><button class="btn" id="sendFeedback">Popraw scenariusz</button><div class="progress-track"><div class="progress-bar" id="feedbackBar"></div></div><div class="status" id="feedbackStatus" aria-live="polite"></div></div></div></section>
 <section id="step3" class="hidden"><div class="card" style="box-shadow:none"><div class="section-title"><h3>Jakość filmu</h3><button class="btn secondary" id="backToEditor">← Wróć do edycji scenariusza i zdjęć</button></div><div class="row"><button class="choice selected" data-profile="draft">Szybki<br><span class="muted">Na telefon / WhatsApp · 1080p</span></button><button class="choice" data-profile="final">Pełna jakość<br><span class="muted">Na telewizor / YouTube · 1440p</span></button></div><p id="renderSummary"></p><button class="btn large" id="renderBtn">Generuj film MP4</button><div class="progress-track"><div class="progress-bar" id="renderBar"></div></div><div class="status" id="renderStatus"></div><div class="row"><button class="btn secondary hidden" id="openVideo">Otwórz film</button><button class="btn secondary hidden" id="openFolder">Otwórz folder z filmem</button></div></div></section>
 </section></main>
 <div class="modal hidden" id="settingsModal"><div class="modal-box"><div class="modal-head"><h2>Ustawienia</h2><button class="btn ghost" id="closeSettings">Zamknij</button></div><div class="field"><label for="apiKey">Klucz Gemini API</label><input id="apiKey" type="password" autocomplete="new-password" placeholder="Wklej klucz, aby zapisać lub zmienić"><div class="muted" id="keyStatus"></div><button class="btn ghost" id="clearKey">Usuń zapisany klucz</button></div><div class="field"><label>Model dla scenariusza i pomysłów</label><select id="mainModel"><option value="">Wybierz model…</option></select></div><div class="field"><label>Model do opisów zdjęć (Etap A)</label><select id="visionModel"><option value="">Taki sam jak model główny (zalecane: wybierz Flash Lite dla wyższego limitu)</option></select><div class="help">Modele Flash Lite mają zwykle wyższy dzienny limit zapytań. Możesz użyć ich tylko do opisu zdjęć.</div></div><div class="row"><button class="btn secondary" id="fetchModels">Pobierz dostępne modele</button><button class="btn" id="saveSettings">Zapisz ustawienia</button></div><div class="status" id="settingsStatus"></div></div></div>
-<div class="toast hidden" id="toast"></div>
+<div class="toast hidden" id="toast"></div><div class="modal hidden" id="photoLightbox" role="dialog" aria-modal="true" aria-label="Podgląd zdjęcia"><div class="modal-box"><div class="modal-head"><h2 id="lightboxTitle">Zdjęcie</h2><button class="btn ghost" id="closeLightbox">Zamknij</button></div><img id="lightboxImage" alt="Powiększone zdjęcie" style="display:block;max-width:100%;max-height:70vh;margin:12px auto;object-fit:contain"><div class="row"><button class="btn secondary" id="openSystemPhoto">Otwórz w systemowej przeglądarce zdjęć</button></div></div></div>
 <script>
 const TOKEN=__TOKEN__;let project=null,selectedConcept=null,modelsJob=null,taskId=null,renderTaskId=null,selectedProfile='draft',allPhotos=[];const $=id=>document.getElementById(id);let toastTimer;
-async function api(path,body=null,method=null){const response=await fetch(path,{method:method||(body?'POST':'GET'),headers:{'X-Creator-Token':TOKEN,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,cache:'no-store'});let result={};try{result=await response.json()}catch{}if(!response.ok)throw new Error(result.error||'Nie udało się wykonać tej czynności.');return result}
+async function api(path,body=null,method=null){const response=await fetch(path,{method:method||(body?'POST':'GET'),headers:{'X-Creator-Token':TOKEN,...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined,cache:'no-store'});let result={};try{result=await response.json()}catch{}if(!response.ok){const error=new Error(result.error||'Nie udało się wykonać tej czynności.');error.status=response.status;throw error}return result}
 function toast(text){$('toast').textContent=text;$('toast').classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),3000)}
 function showNotice(text,action=false){$('notice').textContent=text;$('notice').classList.remove('hidden');if(action){const b=document.createElement('button');b.className='btn secondary';b.textContent='Otwórz Ustawienia';b.onclick=()=>$('settingsModal').classList.remove('hidden');$('notice').append(' ',b)}}
-function humanError(e){const text=e.message||'Wystąpił błąd.';if(text.includes('429')||text.toLowerCase().includes('limit'))showNotice(text,true);else showNotice(text);}
+function humanError(e){const text=e.status===409?'Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.':(e.message||'Wystąpił błąd.');if(text.includes('429')||text.toLowerCase().includes('limit'))showNotice(text,true);else showNotice(text);}
 function setStep(n){if(n===3&&!project?.storyboard)return;document.querySelectorAll('.step').forEach(s=>s.classList.toggle('active',s.dataset.step===String(n)));$('newForm').classList.toggle('hidden',n!==1);$('step2').classList.toggle('hidden',n!==2);$('step3').classList.toggle('hidden',n!==3);}
 function episodeLabel(n){const mod100=n%100,mod10=n%10;return n===1?'epizod':mod10>=2&&mod10<=4&&!(mod100>=12&&mod100<=14)?'epizody':'epizodów'}
 function stageLabel(stage){return ({scanned:'Zeskanowany',described:'Zdjęcia opisane',concepts:'Pomysły gotowe',storyboard:'Scenariusz gotowy',film:'Film gotowy'})[stage]||'Nowy projekt'}
 function normalizeModelName(name){return String(name||'').trim().replace(/^models\//,'')}const SAME_MODEL_LABEL='Taki sam jak model główny (zalecane: wybierz Flash Lite dla wyższego limitu)';function populateModelSelects(currentMain,currentVision,models=[]){const canonicalMain=normalizeModelName(currentMain),canonicalVision=normalizeModelName(currentVision);const prepare=(id,current,items,isVision)=>{const select=$(id);select.replaceChildren();const first=document.createElement('option');first.value='';first.textContent=isVision?SAME_MODEL_LABEL:'Wybierz model…';select.append(first);const normalized=(items||[]).map(m=>({name:normalizeModelName(m.name),display_name:m.display_name})).filter(m=>m.name);const found=new Set(normalized.map(m=>m.name));if(current&&!found.has(current)){const saved=document.createElement('option');saved.value=current;saved.textContent=`${current} (aktualnie w config.yaml)`;select.append(saved)}for(const model of normalized){if(select.querySelector(`option[value="${CSS.escape(model.name)}"]`))continue;const option=document.createElement('option');option.value=model.name;option.textContent=model.display_name?`${model.name} · ${model.display_name}`:model.name;select.append(option)}select.value=current||''};prepare('mainModel',canonicalMain,models,false);prepare('visionModel',canonicalVision,models,true)}
-function syncActions(){if(!project)return;const hasConcepts=!!(project.concepts&&Array.isArray(project.concepts.concepts)&&project.concepts.concepts.length);const completed=Number(project.vision_completed_count||0),pending=Number(project.vision_pending_count||0);const resumeNeeded=completed>0&&pending>0;const analysisComplete=pending===0&&completed>=Number(project.selected_count||0);$('prepareBtn').classList.toggle('hidden',hasConcepts||resumeNeeded);$('resumeAnalysisBtn').classList.toggle('hidden',hasConcepts||!resumeNeeded);$('prepareBtn').textContent=pending===0&&completed>0?'Przygotuj pomysły na opowieść':'Przeanalizuj zdjęcia i zaproponuj pomysły';$('resumeAnalysisBtn').textContent=`Wznów analizę (zostało ${pending} zdjęć)`;$('regenConcepts').classList.toggle('hidden',!hasConcepts||!analysisComplete);$('makeStory').disabled=!(hasConcepts&&analysisComplete);document.querySelector('[data-step="3"]').disabled=!project.storyboard;document.querySelector('[data-step="2"]').disabled=false;if(completed>0&&pending>0)$('taskStatus').textContent=`Zapisano bezpiecznie ${completed} z ${completed+pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`}
-async function refreshProjects(){const r=await api('/api/projects',null,'GET');const root=$('recent');root.replaceChildren();if(!r.projects.length){root.innerHTML='<div class="empty">Nie ma jeszcze projektów. Kliknij „Nowy film”, aby zacząć.</div>';return}for(const p of r.projects){const c=document.createElement('button');c.className='project-card';c.type='button';const img=document.createElement('img');img.className='project-cover';if(p.cover_url)loadImage(img,p.cover_url);img.alt='';const title=document.createElement('div');title.className='project-title';title.textContent=p.title;const meta=document.createElement('div');meta.className='muted';meta.textContent=`${p.photo_count} zdjęć · ${stageLabel(p.stage)}`;c.append(img,title,meta);c.onclick=()=>openProject(p.project_id);root.append(c)}}
+function syncActions(){if(!project)return;const hasConcepts=!!(project.concepts&&Array.isArray(project.concepts.concepts)&&project.concepts.concepts.length);const completed=Number(project.vision_completed_count||0),pending=Number(project.vision_pending_count||0);const resumeNeeded=completed>0&&pending>0;const analysisComplete=pending===0&&completed>=Number(project.selected_count||0);const busy=!!project.busy;$('prepareBtn').classList.toggle('hidden',hasConcepts||resumeNeeded);$('resumeAnalysisBtn').classList.toggle('hidden',hasConcepts||!resumeNeeded);$('prepareBtn').textContent=pending===0&&completed>0?'Przygotuj pomysły na opowieść':'Przeanalizuj zdjęcia i zaproponuj pomysły';$('resumeAnalysisBtn').textContent=`Wznów analizę (zostało ${pending} zdjęć)`;$('regenConcepts').classList.toggle('hidden',!hasConcepts||!analysisComplete);$('makeStory').disabled=!(hasConcepts&&analysisComplete)||busy;document.querySelector('[data-step="1"]').disabled=busy;document.querySelector('[data-step="3"]').disabled=!project.storyboard||busy;document.querySelector('[data-step="2"]').disabled=busy;$('busyNotice').classList.toggle('hidden',!busy);document.querySelectorAll('#newForm input,#newForm select,#newForm textarea,#newForm button').forEach(el=>{el.disabled=busy||(['sourcePath','pickSource'].includes(el.id)&&!!project)});document.querySelectorAll('#editor input,#editor textarea,#editor button').forEach(el=>{el.disabled=busy});['prepareBtn','resumeAnalysisBtn','regenConcepts'].forEach(id=>$(id).disabled=busy);$('renderBtn').disabled=busy;if(busy)$('busyNotice').textContent='Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.';if(completed>0&&pending>0)$('taskStatus').textContent=`Zapisano bezpiecznie ${completed} z ${completed+pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`}
+async function refreshProjects(){const r=await api('/api/projects',null,'GET');const root=$('recent');root.replaceChildren();if(!r.projects.length){root.innerHTML='<div class="empty">Nie ma jeszcze projektów. Kliknij „Nowy film”, aby zacząć.</div>';return}for(const p of r.projects){const c=document.createElement('button');c.className='project-card';c.type='button';const img=document.createElement('img');img.className='project-cover';if(p.cover_url)setImage(img,p.cover_url);img.alt='';const title=document.createElement('div');title.className='project-title';title.textContent=p.title;const meta=document.createElement('div');meta.className='muted';meta.textContent=`${p.photo_count} zdjęć · ${stageLabel(p.stage)}`;c.append(img,title,meta);c.onclick=()=>openProject(p.project_id);root.append(c)}}
 function formState(){return {title:$('filmName').value.trim(),source_dir:$('sourcePath').value.trim(),music_path:$('musicPath').value.trim(),notes:$('notes').value,answers:[...document.querySelectorAll('#questions input')].map(i=>i.value.trim()).filter(Boolean).join('\n'),selected_concept:selectedConcept,subtitle:$('subtitle').value.trim(),year:$('year').value.trim(),pace:$('pace').value,ordering_mode:$('ordering').value,focus_person:$('focusPerson').value.trim(),duration_preset:document.querySelector('[data-length].selected')?.dataset.length||'standard',min_scenes:Number($('minScenes').value),max_scenes:Number($('maxScenes').value),include_credits:$('includeCredits').checked,credit_people:$('creditPeople').value.trim(),credit_places:$('creditPlaces').value.trim(),credit_other:$('creditOther').value.trim(),transitions:$('transitions').value,motion:$('motion').value,portrait_background:$('portrait').value,caption_style:$('captionStyle').value,music_volume:Number($('musicVolume').value)}}
 function applyState(s){$('projectHeading').textContent=s.title||project.title; $('pace').value=s.pace||'naturalne';$('ordering').value=s.ordering_mode||'auto';$('focusPerson').value=s.focus_person||'';$('focusWrap').classList.toggle('hidden',$('ordering').value!=='person');$('notes').value=s.notes||'';$('sourcePath').value=s.source_dir||'';$('musicPath').value=s.music_path||'';$('filmName').value=s.title||'';$('subtitle').value=s.subtitle||'';$('year').value=s.year||'';$('includeCredits').checked=s.include_credits!==false;$('creditsFields').classList.toggle('hidden',!$('includeCredits').checked);$('creditPeople').value=s.credit_people||'';$('creditPlaces').value=s.credit_places||'';$('creditOther').value=s.credit_other||'';$('minScenes').value=s.min_scenes||25;$('maxScenes').value=s.max_scenes||35;$('transitions').value=s.transitions||'mixed';$('motion').value=s.motion||'standard';$('portrait').value=s.portrait_background||'blur';$('captionStyle').value=s.caption_style||'cinema';$('musicVolume').value=String(s.music_volume||.2);document.querySelectorAll('[data-length]').forEach(b=>b.classList.toggle('selected',b.dataset.length===(s.duration_preset||'standard')));updateCustomScenes()}
 async function openProject(id){try{project=await api('/api/project/'+encodeURIComponent(id),null,'GET');$('landing').classList.add('hidden');$('workspace').classList.remove('hidden');$('workspace').insertBefore($('newForm'),$('step2'));$('createBtn').classList.add('hidden');$('saveProjectSettings').classList.remove('hidden');$('sourcePath').disabled=true;$('pickSource').disabled=true;applyState(project.state||{});$('projectHeading').textContent=project.title;$('projectMeta').textContent=`${project.photo_count} zdjęć · ${project.episode_count} ${episodeLabel(project.episode_count)}`;$('scanSummary').textContent=`Znaleziono ${project.photo_count} zdjęć; wybrano ${project.selected_count} reprezentacji do analizy AI.`;syncActions();if(project.photo_count>150){$('selectionInfo').textContent=`Znaleziono ${project.photo_count} zdjęć — automatycznie wybrano ${project.selected_count} najlepszych reprezentacji do analizy AI, pozostałe ${Math.max(0,project.photo_count-project.selected_count)} ujęć jest dostępne jako alternatywy.`;$('selectionInfo').classList.remove('hidden')}else $('selectionInfo').classList.add('hidden');if(project.concepts)renderConcepts(project.concepts);syncActions();if(project.storyboard)renderEditor(project.storyboard);document.querySelector('[data-step="3"]').disabled=!project.storyboard;document.querySelector('[data-step="2"]').disabled=false;if(project.stage==='film'){setStep(3);$('renderStatus').textContent='Film jest gotowy.';$('openVideo').classList.remove('hidden');$('openFolder').classList.remove('hidden')}else if(project.stage==='storyboard'){setStep(2);$('editor').classList.remove('hidden')}else setStep(2)}catch(e){humanError(e)}}
@@ -70,20 +73,26 @@ function updateCustomScenes(){const custom=document.querySelector('[data-length]
 async function saveState(){if(!project)return;try{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/state',formState());project.state=r.state;return r.state}catch(e){toast(e.message);throw e}}
 async function persistProjectSettings(){try{const changes=formState();changes.source_dir=project.state.source_dir;const saved=await api('/api/project/'+encodeURIComponent(project.project_id)+'/state',changes);project.state=saved.state;project.title=saved.state.title||project.title;$('projectHeading').textContent=project.title;$('createStatus').textContent='Ustawienia zapisane. Opisy zdjęć pozostają gotowe — nie będą analizowane ponownie.';toast('Ustawienia projektu zapisane');return true}catch(e){humanError(e);return false}}
 document.querySelectorAll('.step').forEach(button=>button.onclick=async()=>{const next=Number(button.dataset.step);if(next!==1&&project&&!$('newForm').classList.contains('hidden')){if(!await persistProjectSettings())return}setStep(next)});$('backToSettings').onclick=()=>setStep(1);$('backToEditor').onclick=()=>setStep(2);$('saveProjectSettings').onclick=async()=>{if(await persistProjectSettings())setStep(2)};
-$('createBtn').onclick=async()=>{const state=formState();if(!state.source_dir){$('createStatus').textContent='Wybierz folder ze zdjęciami lub wpisz jego ścieżkę.';return}if(state.min_scenes>state.max_scenes||state.max_scenes>65){$('createStatus').textContent='Zakres scen musi mieścić się w limicie 65.';return}try{$('createBtn').disabled=true;$('createStatus').textContent='Tworzę projekt i skanuję zdjęcia…';const r=await api('/api/projects',state);project={project_id:r.project_id,title:state.title,state};$('landing').classList.add('hidden');$('workspace').classList.remove('hidden');$('projectHeading').textContent=state.title;$('projectMeta').textContent='Przygotowuję bezpieczny, lokalny skan zdjęć…';setStep(2);pollJob(r.job_id,async j=>{$('taskStatus').textContent=j.message||'Skanowanie…';$('progressBar').style.width=(j.progress||0)+'%';if(j.status==='done'){await openProject(r.project_id);$('taskStatus').textContent='Skan zakończony. Oryginały pozostały bez zmian.';$('progressBar').style.width='100%';$('createBtn').disabled=false;await refreshProjects()}if(j.status==='error'){humanError({message:j.message});$('createStatus').textContent=j.message;$('createBtn').disabled=false}})}catch(e){humanError(e);$('createStatus').textContent=e.message;$('createBtn').disabled=false}};
+$('createBtn').onclick=async()=>{const state=formState();if(!state.source_dir){$('createStatus').textContent='Wybierz folder ze zdjęciami lub wpisz jego ścieżkę.';return}if(state.min_scenes>state.max_scenes||state.max_scenes>65){$('createStatus').textContent='Zakres scen musi mieścić się w limicie 65.';return}try{$('createBtn').disabled=true;$('createStatus').textContent='Tworzę projekt i skanuję zdjęcia…';const r=await api('/api/projects',state);project={project_id:r.project_id,title:state.title,state,busy:true};$('landing').classList.add('hidden');$('workspace').classList.remove('hidden');$('projectHeading').textContent=state.title;$('projectMeta').textContent='Przygotowuję bezpieczny, lokalny skan zdjęć…';setStep(2);syncActions();pollJob(r.job_id,async j=>{$('taskStatus').textContent=j.message||'Skanowanie…';$('progressBar').style.width=(j.progress||0)+'%';if(j.status==='done'){await openProject(r.project_id);$('taskStatus').textContent='Skan zakończony. Oryginały pozostały bez zmian.';$('progressBar').style.width='100%';$('createBtn').disabled=false;await refreshProjects()}if(j.status==='error'){humanError({message:j.message});$('createStatus').textContent=j.message;$('createBtn').disabled=false}})}catch(e){humanError(e);$('createStatus').textContent=e.message;$('createBtn').disabled=false}};
 async function refreshProject(){if(project)project=await api('/api/project/'+encodeURIComponent(project.project_id),null,'GET')}
-function showTaskButton(button,id,label){const isRender=button.id==='renderBtn';const status=isRender?$('renderStatus'):$('taskStatus');const bar=isRender?$('renderBar'):$('progressBar');button.disabled=true;status.textContent=label;pollJob(id,async j=>{status.textContent=j.message||label;bar.style.width=(j.progress||0)+'%';if(j.status==='done'){button.disabled=false;bar.style.width='100%';await refreshProject();syncActions();if(project.storyboard)renderEditor(project.storyboard);if(j.result?.concepts)renderConcepts(j.result);if(isRender){$('openVideo').classList.remove('hidden');$('openFolder').classList.remove('hidden');status.textContent='Film gotowy i zapisany bezpiecznie w folderze projektu.'}toast('Gotowe')}if(j.status==='error'){button.disabled=false;if(button.id==='prepareBtn'||button.id==='resumeAnalysisBtn'){await refreshProject();syncActions();if(j.phase==='describe'){const total=Number(j.total||project.selected_count||0),completed=Number(j.completed||project.vision_completed_count||0),remaining=Math.max(0,total-completed);if(remaining>0){$('resumeAnalysisBtn').classList.remove('hidden');$('resumeAnalysisBtn').textContent=`Wznów analizę (zostało ${remaining} zdjęć)`;status.textContent=`${j.message} Bezpiecznie zapisano ${completed} z ${total} opisów; zostało ${remaining}.`}else status.textContent=j.message}else status.textContent=j.message}else{humanError({message:j.message});status.textContent=j.message}}})}
-async function startTask(endpoint,button,label,body={}){try{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+endpoint,body);showTaskButton(button,r.job_id,label)}catch(e){humanError(e)}}
+function showTaskButton(button,id,label){const isRender=button.id==='renderBtn',isFeedback=button.id==='sendFeedback';const status=isRender?$('renderStatus'):isFeedback?$('feedbackStatus'):$('taskStatus');const bar=isRender?$('renderBar'):isFeedback?$('feedbackBar'):$('progressBar');button.disabled=true;if(isFeedback)bar.classList.add('indeterminate');status.textContent=label;pollJob(id,async j=>{status.textContent=j.message||label;bar.style.width=(j.progress||0)+'%';if(j.status==='done'){button.disabled=false;bar.classList.remove('indeterminate');bar.style.width='100%';await refreshProject();syncActions();if(project.storyboard){renderEditor(project.storyboard);$('editor').classList.remove('hidden')}if(project.concepts)renderConcepts(project.concepts);if(isRender){$('openVideo').classList.remove('hidden');$('openFolder').classList.remove('hidden');status.textContent='Film gotowy i zapisany bezpiecznie w folderze projektu.'}else if(isFeedback){status.textContent='Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.'}toast('Gotowe')}if(j.status==='error'){button.disabled=false;bar.classList.remove('indeterminate');await refreshProject();syncActions();if(button.id==='prepareBtn'||button.id==='resumeAnalysisBtn'){if(j.phase==='describe'){const total=Number(j.total||project.selected_count||0),completed=Number(j.completed||project.vision_completed_count||0),remaining=Math.max(0,total-completed);if(remaining>0){$('resumeAnalysisBtn').classList.remove('hidden');$('resumeAnalysisBtn').textContent=`Wznów analizę (zostało ${remaining} zdjęć)`;status.textContent=`${j.message} Bezpiecznie zapisano ${completed} z ${total} opisów; zostało ${remaining}.`}else status.textContent=j.message}else status.textContent=j.message}else{humanError({message:j.message});status.textContent=j.message}}})}
+async function startTask(endpoint,button,label,body={}){try{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+endpoint,body);project.busy=true;syncActions();showTaskButton(button,r.job_id,label)}catch(e){humanError(e)}}
 function prepareStory(button){startTask('/prepare',button,'Analizuję wybrane zdjęcia i przygotowuję pomysły…')}$('prepareBtn').onclick=()=>prepareStory($('prepareBtn'));$('resumeAnalysisBtn').onclick=()=>prepareStory($('resumeAnalysisBtn'));$('regenConcepts').onclick=()=>startTask('/concepts',$('regenConcepts'),'Przygotowuję inne pomysły…',{force:true,ordering_mode:$('ordering').value,focus_person:$('focusPerson').value});
-function renderConcepts(doc){selectedConcept=project?.state?.selected_concept||null;$('makeStory').disabled=!(Array.isArray(doc.concepts)&&doc.concepts.length>0);$('regenConcepts').classList.toggle('hidden',!doc.concepts?.length);$('concepts').replaceChildren();(doc.concepts||[]).forEach(c=>{const card=document.createElement('button');card.className='concept-card'+(selectedConcept===c.id?' selected':'');card.innerHTML=`<b>${c.id}. ${esc(c.working_title)}</b><p class="muted">${esc(c.narrative_approach)}</p>`;card.onclick=()=>{selectedConcept=c.id;project.state.selected_concept=c.id;document.querySelectorAll('.concept-card').forEach(x=>x.classList.remove('selected'));card.classList.add('selected');saveState()};$('concepts').append(card)});$('questions').replaceChildren();const savedAnswers=(project?.state?.answers||'').split('\n');(doc.questions||[]).forEach((q,i)=>{const f=document.createElement('div');f.className='field';const l=document.createElement('label');l.textContent=q;const input=document.createElement('input');input.dataset.answer='';input.maxLength=400;input.value=savedAnswers[i]||'';input.placeholder='Twoja odpowiedź (opcjonalnie)';f.append(l,input);$('questions').append(f)})}
-function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML}function loadImage(img,url){fetch(url,{headers:{'X-Creator-Token':TOKEN},cache:'no-store'}).then(r=>{if(!r.ok)throw new Error('image');return r.blob()}).then(blob=>{img.src=URL.createObjectURL(blob)}).catch(()=>{})}
-$('makeStory').onclick=async()=>{if(!selectedConcept){toast('Wybierz jedną z koncepcji.');return}const answers=[...document.querySelectorAll('#questions input')].map(i=>i.value.trim()).filter(Boolean).join('\n');project.state.answers=answers;project.state.selected_concept=selectedConcept;await saveState();startTask('/storyboard',$('makeStory'),'Układam scenariusz…',{concept:selectedConcept,answers,pace:$('pace').value,ordering_mode:$('ordering').value,focus_person:$('focusPerson').value,min_scenes:Number($('minScenes').value),max_scenes:Number($('maxScenes').value)})};
-function renderEditor(storyboard){if(!storyboard?.scenes)return;$('editor').classList.remove('hidden');$('scenes').replaceChildren();let total=0;storyboard.scenes.forEach((scene,i)=>{total+=Number(scene.duration_s)||0;const card=document.createElement('article');card.className='scene-card';const img=document.createElement('img');img.className='scene-thumb';loadImage(img,'/api/project/'+encodeURIComponent(project.project_id)+'/thumb/'+encodeURIComponent(scene.photo_id));img.alt='Zdjęcie sceny '+(i+1);const body=document.createElement('div');const title=document.createElement('b');title.textContent=`Scena ${i+1}`;const caption=document.createElement('textarea');caption.className='scene-caption';caption.value=scene.caption||'';caption.placeholder='Pusty podpis = wizualny oddech';caption.onchange=()=>editScene({action:'update',index:i,caption:caption.value});const time=document.createElement('input');time.className='scene-time';time.type='number';time.min='2';time.max='12';time.step='.5';time.value=scene.duration_s;time.onchange=()=>editScene({action:'update',index:i,duration_s:Number(time.value)});const actions=document.createElement('div');actions.className='scene-actions';[['↑','move-up'],['↓','move-down'],['Inne ujęcia z tego momentu','alternatives'],['Usuń','delete']].forEach(([label,action])=>{const b=document.createElement('button');b.className='btn secondary';b.textContent=label;b.onclick=()=>action==='alternatives'?showAlternatives(i,scene.photo_id):editScene({action,index:i});actions.append(b)});const label=document.createElement('div');label.className='muted';label.textContent=allPhotos.find(p=>p.photo_id===scene.photo_id)?.relative_path||scene.photo_id;body.append(title,label,caption,time,actions);card.append(img,body);$('scenes').append(card)});$('sceneCount').textContent=`${storyboard.scenes.length} scen`;const estimated=total+(project.state.include_credits?29:5)-storyboard.scenes.length;$('filmDuration').textContent=fmt(estimated);$('renderSummary').textContent=`${storyboard.scenes.length} scen · ok. ${fmt(estimated)} · muzyka ${project.state.music_path?'dodana':'brak'} · napisy końcowe ${project.state.include_credits?'włączone':'wyłączone'}`;}
+function renderConcepts(doc){selectedConcept=project?.state?.selected_concept||null;$('makeStory').disabled=!(Array.isArray(doc.concepts)&&doc.concepts.length>0);$('regenConcepts').classList.toggle('hidden',!doc.concepts?.length);$('concepts').replaceChildren();(doc.concepts||[]).forEach(c=>{const card=document.createElement('button');card.className='concept-card'+(selectedConcept===c.id?' selected':'');card.innerHTML=`<b>${c.id}. ${esc(c.working_title)}</b><p class="muted">${esc(c.narrative_approach)}</p>`;card.onclick=()=>{selectedConcept=c.id;project.state.selected_concept=c.id;document.querySelectorAll('.concept-card').forEach(x=>x.classList.remove('selected'));card.classList.add('selected');saveState()};$('concepts').append(card)});$('questions').replaceChildren();const savedAnswers=(project?.state?.answers||'').split('\n');(doc.questions||[]).forEach((q,i)=>{const f=document.createElement('div');f.className='field';const l=document.createElement('label');l.textContent=q;const input=document.createElement('input');input.dataset.answer='';input.maxLength=400;input.value=savedAnswers[i]||'';input.placeholder='Twoja odpowiedź (opcjonalnie)';f.append(l,input);$('questions').append(f)});syncActions()}
+function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML}function setImage(img,url){img.loading='lazy';img.src=url}
+$('makeStory').onclick=async()=>{if(!selectedConcept){toast('Wybierz jedną z koncepcji.');return}if(project.storyboard&&!window.confirm('Masz już ułożony scenariusz — czy zastąpić go nowym?'))return;const answers=[...document.querySelectorAll('#questions input')].map(i=>i.value.trim()).filter(Boolean).join('\n');project.state.answers=answers;project.state.selected_concept=selectedConcept;await saveState();startTask('/storyboard',$('makeStory'),'Układam scenariusz…',{concept:selectedConcept,answers,pace:$('pace').value,ordering_mode:$('ordering').value,focus_person:$('focusPerson').value,min_scenes:Number($('minScenes').value),max_scenes:Number($('maxScenes').value),title:$('filmName').value.trim()||$('storyboardTitle').value,force:true})};
+$('storyboardTitle').onchange=()=>editScene({action:'title',title:$('storyboardTitle').value.trim()});
+
+function renderEditor(storyboard){if(!storyboard?.scenes)return;$('editor').classList.remove('hidden');$('storyboardTitle').value=storyboard.title||project.state.title||'';$('scenes').replaceChildren();let total=0;storyboard.scenes.forEach((scene,i)=>{total+=Number(scene.duration_s)||0;const card=document.createElement('article');card.className='scene-card';card.dataset.sceneIndex=String(i);const img=document.createElement('img');img.className='scene-thumb';setImage(img,'/api/projects/'+encodeURIComponent(project.project_id)+'/preview/'+encodeURIComponent(scene.photo_id));img.alt='Zdjęcie sceny '+(i+1);img.title='Kliknij, aby powiększyć zdjęcie';img.style.cursor='zoom-in';img.onclick=()=>openLightbox(scene.photo_id,i+1);const body=document.createElement('div');const title=document.createElement('b');title.textContent=`Scena ${i+1}`;const label=document.createElement('div');label.className='muted';label.textContent=allPhotos.find(p=>p.photo_id===scene.photo_id)?.relative_path||scene.photo_id;const caption=document.createElement('textarea');caption.className='scene-caption';caption.value=scene.caption||'';caption.placeholder='Pusty podpis = wizualny oddech';caption.onchange=()=>editScene({action:'update',index:i,caption:caption.value});const time=document.createElement('input');time.className='scene-time';time.type='number';time.min='2';time.max='12';time.step='.5';time.value=scene.duration_s;time.onchange=()=>editScene({action:'update',index:i,duration_s:Number(time.value)});const actions=document.createElement('div');actions.className='scene-actions';[['↑','move-up'],['↓','move-down'],['Inne ujęcia z tego momentu','alternatives'],['Usuń','delete']].forEach(([text,action])=>{const b=document.createElement('button');b.className='btn secondary';b.textContent=text;b.onclick=()=>{if(action==='alternatives')showAlternatives(i,scene.photo_id);else if(action==='delete'){const prompt=`Czy na pewno usunąć Scenę ${i+1}? Wskazówka: zamiast usuwać, możesz też podmienić zdjęcie na inne ujęcie z tego momentu albo wyczyścić sam podpis, żeby zostawić kadr jako oddech wizualny.`;if(window.confirm(prompt))editScene({action,index:i})}else editScene({action,index:i})};actions.append(b)});body.append(title,label,caption,time,actions);card.append(img,body);$('scenes').append(card)});$('sceneCount').textContent=`${storyboard.scenes.length} scen`;const estimated=total+(project.state.include_credits?29:5)-storyboard.scenes.length;$('filmDuration').textContent=fmt(estimated);$('renderSummary').textContent=`${storyboard.scenes.length} scen · ok. ${fmt(estimated)} · muzyka ${project.state.music_path?'dodana':'brak'} · napisy końcowe ${project.state.include_credits?'włączone':'wyłączone'}`;}
+
 function fmt(s){const n=Math.max(0,Math.round(s));return `${Math.floor(n/60)}:${String(n%60).padStart(2,'0')}`}
-async function editScene(operation){try{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/scene',operation);project.storyboard=r.storyboard;renderEditor(project.storyboard)}catch(e){humanError(e)}}
-async function showAlternatives(index,photoId){const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/alternatives/'+encodeURIComponent(photoId),null,'GET');const strip=document.createElement('div');strip.className='alt-strip';r.photos.forEach(p=>{const b=document.createElement('button');b.className='alt';const img=document.createElement('img');loadImage(img,p.thumb_url);const label=document.createElement('span');label.textContent=p.relative_path;b.append(img,label);b.onclick=async()=>{await editScene({action:'replace',index,photo_id:p.photo_id});const add=document.createElement('button');add.className='btn secondary';add.textContent='Też dodaj obok jako kadr bez napisu';add.onclick=()=>editScene({action:'add',photo_id:p.photo_id,index,caption:''});b.append(add)};strip.append(b)});const container=$('scenes').children[index];container.append(strip)}
-$('addPhoto').onclick=async()=>{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/photos',null,'GET');allPhotos=r.photos;$('photoPicker').replaceChildren();$('photoPicker').classList.toggle('hidden');r.episodes.forEach(e=>{const h=document.createElement('h3');h.textContent=e.title;$('photoPicker').append(h);const strip=document.createElement('div');strip.className='alt-strip';e.photos.forEach(p=>{const b=document.createElement('button');b.className='alt';const img=document.createElement('img');loadImage(img,p.thumb_url);const label=document.createElement('span');label.textContent=p.relative_path;b.append(img,label);b.onclick=()=>editScene({action:'add',photo_id:p.photo_id,caption:''});strip.append(b)});$('photoPicker').append(strip)})};async function loadStoryPreview(){try{const r=await fetch('/api/project/'+encodeURIComponent(project.project_id)+'/storyboard-preview',{headers:{'X-Creator-Token':TOKEN},cache:'no-store'});if(!r.ok)throw new Error('Nie udało się odświeżyć podglądu.');$('storyPreview').querySelector('iframe').srcdoc=await r.text();$('storyPreview').classList.remove('hidden')}catch(e){humanError(e)}}$('showPreview').onclick=loadStoryPreview;$('refreshPreview').onclick=loadStoryPreview;$('backConcepts').onclick=()=>{$('editor').classList.add('hidden');$('concepts').scrollIntoView({behavior:'smooth'})};$('aiFeedback').onclick=()=>$('feedbackBox').classList.toggle('hidden');$('sendFeedback').onclick=()=>{const text=$('feedbackText').value.trim();if(!text)return;startTask('/storyboard',$('sendFeedback'),'Poprawiam scenariusz…',{feedback:text,pace:project.storyboard.pace,concept:project.storyboard.concept_id,ordering_mode:project.storyboard.ordering_mode||$('ordering').value,focus_person:project.storyboard.focus_person||$('focusPerson').value,min_scenes:Number($('minScenes').value),max_scenes:Number($('maxScenes').value)});$('feedbackBox').classList.add('hidden')};
-document.querySelectorAll('[data-profile]').forEach(b=>b.onclick=()=>{selectedProfile=b.dataset.profile;document.querySelectorAll('[data-profile]').forEach(x=>x.classList.toggle('selected',x===b))});$('renderBtn').onclick=async()=>startTask('/render',$('renderBtn'),'Przygotowuję render…',{profile:selectedProfile});$('openVideo').onclick=()=>api('/api/project/'+encodeURIComponent(project.project_id)+'/open-video',{profile:selectedProfile}).catch(humanError);$('openFolder').onclick=()=>api('/api/project/'+encodeURIComponent(project.project_id)+'/open-folder',{}).catch(humanError);
+async function editScene(operation){try{const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/scene',operation);project.storyboard=r.storyboard;renderEditor(project.storyboard);return r}catch(e){humanError(e);return null}}
+async function showAlternatives(index,photoId){const card=$('scenes').querySelector(`[data-scene-index="${index}"]`);const existing=card?.querySelector('.alt-strip');if(existing){existing.remove();return}const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/alternatives/'+encodeURIComponent(photoId),null,'GET');const strip=document.createElement('div');strip.className='alt-strip';r.photos.forEach(p=>{const item=document.createElement('div');item.className='alt';const img=document.createElement('img');setImage(img,p.thumb_url);img.alt=p.relative_path;const label=document.createElement('span');label.textContent=p.relative_path;const replace=document.createElement('button');replace.className='btn secondary';replace.textContent='Podmień to zdjęcie';replace.onclick=()=>editScene({action:'replace',index,photo_id:p.photo_id});const add=document.createElement('button');add.className='btn secondary';add.textContent='Dołóż obok';add.onclick=()=>editScene({action:'add',photo_id:p.photo_id,index,caption:''});item.append(img,label,replace,add);strip.append(item)});card?.append(strip)}
+async function addPhotoToStoryboard(photo){const newIndex=project.storyboard.scenes.length;const result=await editScene({action:'add',photo_id:photo.photo_id,caption:''});if(!result)return;$('photoPicker').classList.add('hidden');$('photoPicker').replaceChildren();toast(`Dodano zdjęcie jako Scena ${newIndex+1}`);requestAnimationFrame(()=>{const target=$('scenes').querySelector(`[data-scene-index="${newIndex}"]`);target?.scrollIntoView({behavior:'smooth',block:'center'})})}
+$('addPhoto').onclick=async()=>{if(!$('photoPicker').classList.contains('hidden')){$('photoPicker').classList.add('hidden');return}const r=await api('/api/project/'+encodeURIComponent(project.project_id)+'/photos',null,'GET');allPhotos=r.photos;$('photoPicker').replaceChildren();$('photoPicker').classList.remove('hidden');r.episodes.forEach(e=>{const h=document.createElement('h3');h.textContent=e.title;$('photoPicker').append(h);const strip=document.createElement('div');strip.className='alt-strip';e.photos.forEach(photo=>{const item=document.createElement('div');item.className='alt';const img=document.createElement('img');setImage(img,photo.thumb_url);img.alt=photo.relative_path;const label=document.createElement('span');label.textContent=photo.relative_path;const add=document.createElement('button');add.className='btn secondary';add.textContent='Dodaj to zdjęcie';add.onclick=()=>addPhotoToStoryboard(photo);item.append(img,label,add);strip.append(item)});$('photoPicker').append(strip)})};
+$('closeLightbox').onclick=()=>$('photoLightbox').classList.add('hidden');$('photoLightbox').onclick=e=>{if(e.target===$('photoLightbox'))$('photoLightbox').classList.add('hidden')};let lightboxPhotoId=null;async function openLightbox(photoId,sceneNumber){lightboxPhotoId=photoId;$('lightboxTitle').textContent=`Scena ${sceneNumber} · zdjęcie`;$('lightboxImage').src='/api/projects/'+encodeURIComponent(project.project_id)+'/original/'+encodeURIComponent(photoId);$('photoLightbox').classList.remove('hidden')};$('openSystemPhoto').onclick=async()=>{try{await api('/api/projects/'+encodeURIComponent(project.project_id)+'/open-original',{photo_id:lightboxPhotoId});toast('Otworzono oryginalne zdjęcie w systemowej przeglądarce.')}catch(e){humanError(e)}};
+$('backConcepts').onclick=()=>{$('editor').classList.add('hidden');$('concepts').scrollIntoView({behavior:'smooth'})};$('aiFeedback').onclick=()=>$('feedbackBox').classList.toggle('hidden');$('sendFeedback').onclick=()=>{const text=$('feedbackText').value.trim();if(!text)return;startTask('/storyboard',$('sendFeedback'),'Poprawiam scenariusz…',{feedback:text,pace:project.storyboard.pace,concept:project.storyboard.concept_id,ordering_mode:project.storyboard.ordering_mode||$('ordering').value,focus_person:project.storyboard.focus_person||$('focusPerson').value,min_scenes:Number($('minScenes').value),max_scenes:Number($('maxScenes').value),title:$('storyboardTitle').value.trim(),force:true})};
+document.querySelectorAll('[data-profile]').forEach(b=>b.onclick=()=>{selectedProfile=b.dataset.profile;document.querySelectorAll('[data-profile]').forEach(x=>x.classList.toggle('selected',x===b))});$('renderBtn').onclick=async()=>{const saved=await editScene({action:'title',title:$('storyboardTitle').value.trim()});if(saved)startTask('/render',$('renderBtn'),'Przygotowuję render…',{profile:selectedProfile})};$('openVideo').onclick=()=>api('/api/project/'+encodeURIComponent(project.project_id)+'/open-video',{profile:selectedProfile}).catch(humanError);$('openFolder').onclick=()=>api('/api/project/'+encodeURIComponent(project.project_id)+'/open-folder',{profile:selectedProfile}).catch(humanError);
 $('homeBtn').onclick=async()=>{$('landing').append($('newForm'));$('newForm').classList.add('hidden');$('workspace').classList.add('hidden');$('landing').classList.remove('hidden');$('createBtn').classList.remove('hidden');$('saveProjectSettings').classList.add('hidden');$('sourcePath').disabled=false;$('pickSource').disabled=false;project=null;await refreshProjects()};$('settingsBtn').onclick=async()=>{try{const s=await api('/api/settings',null,'GET');$('keyStatus').textContent=s.key.masked?'Klucz ustawiony: '+s.key.masked:'Brak zapisanego klucza';populateModelSelects(s.model,s.vision_model);$('settingsModal').classList.remove('hidden')}catch(e){toast(e.message)}};$('closeSettings').onclick=()=>$('settingsModal').classList.add('hidden');$('clearKey').onclick=async()=>{try{const s=await api('/api/settings',{clear_key:true});$('keyStatus').textContent=s.key.masked?'Klucz ustawiony: '+s.key.masked:'Brak zapisanego klucza';toast('Zapisany klucz usunięty')}catch(e){toast(e.message)}};$('fetchModels').onclick=async()=>{try{const keepMain=$('mainModel').value,keepVision=$('visionModel').value;const r=await api('/api/settings/models',{});$('settingsStatus').textContent='Pobieram listę modeli…';pollJob(r.job_id,j=>{if(j.status==='done'){const options=j.result.models||[];populateModelSelects(keepMain,keepVision,options);$('settingsStatus').textContent=`Znaleziono ${options.length} modeli. Zachowałem dotychczasowe wybory.`}if(j.status==='error'){$('settingsStatus').textContent=j.message;humanError({message:j.message})}})}catch(e){humanError(e)}};$('saveSettings').onclick=async()=>{try{const r=await api('/api/settings',{api_key:$('apiKey').value,model:$('mainModel').value,vision_model:$('visionModel').value});$('apiKey').value='';$('keyStatus').textContent=r.key.masked?'Klucz ustawiony: '+r.key.masked:'Brak zapisanego klucza';$('settingsStatus').textContent='Ustawienia zapisane lokalnie.';toast('Zapisano ustawienia')}catch(e){$('settingsStatus').textContent=e.message}};
 $('landing').classList.remove('hidden');refreshProjects().catch(humanError);
 </script></body></html>"""
@@ -158,6 +167,10 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     return previous
 
 
+class ProjectBusyError(RuntimeError):
+    """Raised when a project is being modified by a background job."""
+
+
 class CreatorApp:
     def __init__(self, repo_root: str | os.PathLike[str] | None = None):
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[1]
@@ -174,6 +187,37 @@ class CreatorApp:
         self.secret_path = self.repo_root / "data" / "creator_secrets.json"
         self.jobs: dict[str, dict[str, Any]] = {}
         self._jobs_lock = threading.RLock()
+        self.active_project_jobs: dict[str, str] = {}
+        self.project_mutation_locks: dict[str, threading.RLock] = {}
+        self.last_rendered_outputs: dict[str, str] = {}
+
+    def _project_lock(self, project_id: str) -> threading.RLock:
+        with self._jobs_lock:
+            return self.project_mutation_locks.setdefault(project_id, threading.RLock())
+
+    def _assert_project_idle(self, project_id: str) -> None:
+        with self._jobs_lock:
+            if project_id in self.active_project_jobs:
+                raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+
+    def _project_output(self, project_id: str, preferred_profile: str | None = None) -> str | None:
+        folder = self._project_dir(project_id)
+        last = self.last_rendered_outputs.get(project_id)
+        if not last:
+            marker = folder / ".creator_last_output"
+            if marker.is_file() and not marker.is_symlink():
+                try:
+                    last = marker.read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeError):
+                    last = None
+        candidates = [last, f"output_{preferred_profile}.mp4" if isinstance(preferred_profile, str) and preferred_profile in {"draft", "final"} else None,
+                      "output_final.mp4", "output_draft.mp4"]
+        for filename in candidates:
+            if filename and Path(filename).name == filename and filename.casefold().endswith(".mp4"):
+                path = folder / filename
+                if path.is_file() and not path.is_symlink():
+                    return filename
+        return None
 
     def _project_dir(self, project_id: str, *, require: bool = True) -> Path:
         slug = safe_project_id(project_id)
@@ -331,10 +375,12 @@ class CreatorApp:
             "vision_completed_count": vision_completed,
             "vision_pending_count": max(0, selected_count - vision_completed),
             "stage": stage,
+            "busy": project_id in self.active_project_jobs,
+            "last_rendered_output": self._project_output(project_id),
             "state": state,
             "storyboard": storyboard,
             "concepts": concepts,
-            "cover_url": f"/api/project/{project_id}/thumb/{cover_id}" if cover_id else None,
+            "cover_url": f"/api/projects/{project_id}/preview/{cover_id}" if cover_id else None,
         }
 
     def list_projects(self) -> list[dict[str, Any]]:
@@ -360,8 +406,16 @@ class CreatorApp:
         return self._summary(project_id, folder)
 
     def save_project_state(self, project_id: str, changes: dict[str, Any]) -> dict[str, Any]:
-        folder = self._project_dir(project_id)
-        return self._save_state(folder, changes)
+        with self._project_lock(project_id):
+            self._assert_project_idle(project_id)
+            folder = self._project_dir(project_id)
+            previous_title = self._state(folder).get("title")
+            state = self._save_state(folder, changes)
+            if "title" in changes and state.get("title") != previous_title and (folder / "storyboard.json").is_file():
+                storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+                storyboard["title"] = state.get("title") or project_id
+                self.save_storyboard(project_id, storyboard)
+            return state
 
     def _project_photos(self, project_id: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
         folder = self._project_dir(project_id)
@@ -408,6 +462,37 @@ class CreatorApp:
             raise ValueError("Nie znaleziono miniatury.")
         return resolved_path.read_bytes()
 
+    def original_photo_path(self, project_id: str, photo_id: str) -> Path:
+        if not isinstance(photo_id, str) or not PHOTO_ID_RE.fullmatch(photo_id):
+            raise ValueError("Nieprawidłowy identyfikator zdjęcia.")
+        folder, manifest, _moments = self._project_photos(project_id)
+        photo = next((item for item in manifest["photos"] if item.get("photo_id") == photo_id), None)
+        if not photo or not isinstance(photo.get("relative_path"), str):
+            raise ValueError("Nie znaleziono oryginalnego zdjęcia.")
+        source_value = manifest.get("source_root")
+        if not isinstance(source_value, str) or not source_value:
+            raise ValueError("Nie znaleziono folderu oryginalnych zdjęć.")
+        source_root = Path(source_value).resolve(strict=True)
+        relative = PurePosixPath(photo["relative_path"].replace("\\", "/"))
+        if relative.is_absolute() or PureWindowsPath(photo["relative_path"]).is_absolute() or PureWindowsPath(photo["relative_path"]).drive or any(part in {"", ".", ".."} for part in relative.parts):
+            raise ValueError("Nieprawidłowa ścieżka oryginalnego zdjęcia.")
+        target = source_root.joinpath(*relative.parts)
+        if target.is_symlink() or not target.is_file():
+            raise ValueError("Nie znaleziono oryginalnego zdjęcia.")
+        resolved = target.resolve(strict=True)
+        if not self._is_within_path(resolved, source_root):
+            raise ValueError("Nieprawidłowa ścieżka oryginalnego zdjęcia.")
+        return resolved
+
+    def open_original_photo(self, project_id: str, photo_id: str) -> None:
+        target = self.original_photo_path(project_id, photo_id)
+        if sys.platform == "win32":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def alternatives(self, project_id: str, photo_id: str) -> list[dict[str, Any]]:
         folder, manifest, moments = self._project_photos(project_id)
         by_id = {photo["photo_id"]: photo for photo in manifest["photos"]}
@@ -427,7 +512,7 @@ class CreatorApp:
         return []
 
     def _photo_card(self, project_id: str, photo: dict[str, Any]) -> dict[str, Any]:
-        return {"photo_id": photo["photo_id"], "relative_path": photo.get("relative_path", ""), "taken_at": photo.get("taken_at"), "thumb_url": f"/api/project/{project_id}/thumb/{photo['photo_id']}"}
+        return {"photo_id": photo["photo_id"], "relative_path": photo.get("relative_path", ""), "taken_at": photo.get("taken_at"), "thumb_url": f"/api/projects/{project_id}/preview/{photo['photo_id']}"}
 
     def photo_groups(self, project_id: str) -> dict[str, Any]:
         _folder, manifest, moments = self._project_photos(project_id)
@@ -486,6 +571,11 @@ class CreatorApp:
         return result
 
     def edit_scene(self, project_id: str, operation: dict[str, Any]) -> dict[str, Any]:
+        with self._project_lock(project_id):
+            self._assert_project_idle(project_id)
+            return self._edit_scene_unlocked(project_id, operation)
+
+    def _edit_scene_unlocked(self, project_id: str, operation: dict[str, Any]) -> dict[str, Any]:
         folder = self._project_dir(project_id)
         storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
         scenes = storyboard.get("scenes")
@@ -493,7 +583,12 @@ class CreatorApp:
             raise ValueError("Nie znaleziono scenariusza do edycji.")
         action = operation.get("action")
         index = operation.get("index")
-        if action == "add":
+        if action == "title":
+            title = operation.get("title")
+            if not isinstance(title, str) or not title.strip() or len(title) > 140:
+                raise ValueError("Tytuł filmu musi mieć od 1 do 140 znaków.")
+            storyboard["title"] = title.strip()
+        elif action == "add":
             photo_id = operation.get("photo_id")
             position = max(0, min(len(scenes), int(index) + 1 if isinstance(index, int) else len(scenes)))
             scenes.insert(position, {"photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": 4.0, "facts_used": [], "uncertain": False})
@@ -587,6 +682,8 @@ class CreatorApp:
     def _friendly_error(self, error: Exception) -> str:
         message = str(error)[:1200]
         folded = message.casefold()
+        if "storyboard.json" in folded and "już istnieje" in folded:
+            return "Scenariusz jest już zapisany. Potwierdź zastąpienie go nowym scenariuszem w Kreatorze."
         if "503" in folded or "service unavailable" in folded:
             return "Gemini jest chwilowo niedostępny (503). Zapisane opisy są bezpieczne — możesz wznowić analizę bez powtarzania ukończonych zdjęć."
         if "429" in folded or "resource_exhausted" in folded:
@@ -619,10 +716,21 @@ class CreatorApp:
                 message = message.replace(credential, "[ukryty klucz]")
         return message
 
-    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any]) -> str:
+    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None) -> str:
         job_id = secrets.token_urlsafe(15)
-        with self._jobs_lock:
-            self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time()}
+        project_lock = self._project_lock(project_id) if project_id else None
+        if project_lock:
+            project_lock.acquire()
+        try:
+            with self._jobs_lock:
+                if project_id and project_id in self.active_project_jobs:
+                    raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+                self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time()}
+                if project_id:
+                    self.active_project_jobs[project_id] = job_id
+        finally:
+            if project_lock:
+                project_lock.release()
 
         def set_phase(phase: str) -> None:
             with self._jobs_lock:
@@ -652,6 +760,11 @@ class CreatorApp:
             else:
                 with self._jobs_lock:
                     self.jobs[job_id].update({"status": "done", "message": "Gotowe.", "progress": 100, "result": result})
+            finally:
+                if project_id:
+                    with self._jobs_lock:
+                        if self.active_project_jobs.get(project_id) == job_id:
+                            self.active_project_jobs.pop(project_id, None)
 
         threading.Thread(target=worker, name=f"creator-{label[:20]}", daemon=True).start()
         return job_id
@@ -695,7 +808,7 @@ class CreatorApp:
             self._save_state(project_dir, state)
             return {"photo_count": manifest["summary"]["photo_count"], "project_id": project_id}
 
-        return project_id, self._start_job("Skanuję zdjęcia i tworzę podglądy…", scan)
+        return project_id, self._start_job("Skanuję zdjęcia i tworzę podglądy…", scan, project_id=project_id)
 
     def _facts_path(self, folder: Path) -> Path | None:
         notes = folder / "user_notes.txt"
@@ -735,7 +848,7 @@ class CreatorApp:
                     )
                     concepts_doc = self._read_json(concepts_path, "pomysłów na opowieść")
                 return {"concepts": concepts_doc, "completed_count": completed, "total_count": total}
-            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare)
+            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare, project_id=project_id)
         if action == "describe":
             def do_describe(update):
                 from .ai.pipeline import run_describe
@@ -746,7 +859,7 @@ class CreatorApp:
                     progress_callback=update,
                 )
                 return {"completed_count": result.get("completed_count", 0), "log": output.getvalue()[-1000:]}
-            return self._start_job("Opisuję wybrane zdjęcia…", do_describe)
+            return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id)
         if action == "concepts":
             def do_concepts(_update):
                 from .ai.pipeline import run_concepts
@@ -757,7 +870,7 @@ class CreatorApp:
                     execute=True, force=bool(payload.get("force")), stream=__import__("io").StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
-            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts)
+            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id)
         if action == "storyboard":
             def do_storyboard(_update):
                 from .ai.pipeline import run_storyboard
@@ -769,16 +882,19 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
-                    execute=True, force=bool(payload.get("feedback")), stream=__import__("io").StringIO(),
+                    execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=__import__("io").StringIO(),
                 )
+                storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
+                storyboard_doc["title"] = payload.get("title") or storyboard_doc.get("title") or state.get("title") or project_id
+                self.save_storyboard(project_id, storyboard_doc)
                 return {"scene_count": result.get("scene_count", 0)}
-            return self._start_job("Układam scenariusz…", do_storyboard)
+            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id)
         if action == "render":
             profile = payload.get("profile", "draft")
-            if profile not in {"draft", "final"}:
+            if not isinstance(profile, str) or profile not in {"draft", "final"}:
                 raise ValueError("Wybierz jedną z jakości filmu.")
-            self._write_project_render_files(folder, state)
             def do_render(update):
+                self._write_project_render_files(folder, state)
                 from .render import run_render
                 result = run_render(
                     project_id, project_dir=folder,
@@ -789,8 +905,10 @@ class CreatorApp:
                     force=True, progress_callback=update,
                 )
                 path = Path(result["output"])
+                self.last_rendered_outputs[project_id] = path.name
+                self._write_text_atomic(folder / ".creator_last_output", path.name)
                 return {"output_name": path.name, "size_bytes": path.stat().st_size, "duration_s": result["duration_s"]}
-            return self._start_job("Przygotowuję render filmu…", do_render)
+            return self._start_job("Przygotowuję render filmu…", do_render, project_id=project_id)
 
 
     def start_models_job(self) -> str:
@@ -814,6 +932,23 @@ class CreatorApp:
             chosen = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else ""
             return {"path": chosen, "name": Path(chosen).name if chosen else ""}
         return self._start_job("Otwieram okno wyboru…", choose)
+
+    def open_project_folder(self, project_id: str, preferred_profile: str | None = None) -> str | None:
+        folder = self._project_dir(project_id)
+        selected_output = self._project_output(project_id, preferred_profile)
+        target = folder / selected_output if selected_output else None
+        try:
+            if target and sys.platform == "win32":
+                subprocess.Popen(["explorer.exe", "/select,", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif target and sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                self.open_project_path(project_id)
+        except (FileNotFoundError, OSError):
+            # If selecting/opening the rendered file fails, show the project
+            # directory itself instead of surfacing a stale output-path error.
+            self.open_project_path(project_id)
+        return selected_output
 
     def open_project_path(self, project_id: str, filename: str | None = None) -> None:
         folder = self._project_dir(project_id)
@@ -844,13 +979,15 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             # Paths can contain local names; avoid logging requests and credentials.
             return
 
-        def send_bytes(self, status: int, data: bytes, content_type: str = "application/json; charset=utf-8") -> None:
+        def send_bytes(self, status: int, data: bytes, content_type: str = "application/json; charset=utf-8", *, set_creator_cookie: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            if set_creator_cookie:
+                self.send_header("Set-Cookie", f"CreatorToken={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -883,6 +1020,13 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             supplied = self.headers.get("X-Creator-Token", "")
             origin = self.headers.get("Origin")
             same_origin = origin is None or (urlsplit(origin).scheme == "http" and urlsplit(origin).netloc.casefold() == self.headers.get("Host", "").casefold())
+            cookie_token = ""
+            try:
+                cookies = SimpleCookie(self.headers.get("Cookie", ""))
+                cookie_token = cookies.get("CreatorToken").value if cookies.get("CreatorToken") else ""
+            except Exception:
+                pass
+            supplied = supplied or cookie_token
             return self.valid_host() and same_origin and secrets.compare_digest(supplied, token) and self.client_address[0] in {"127.0.0.1", "::1"}
 
         def do_GET(self) -> None:
@@ -892,7 +1036,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             parsed = urlsplit(self.path)
             path = unquote(parsed.path)
             if path == "/" :
-                self.send_bytes(200, render_page(token), "text/html; charset=utf-8")
+                self.send_bytes(200, render_page(token), "text/html; charset=utf-8", set_creator_cookie=True)
                 return
             if not self.authorized():
                 self.json_response(403, {"error": "Odśwież stronę Kreatora i spróbuj ponownie."})
@@ -910,6 +1054,15 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/storyboard-preview", path):
                     project_id = path.split("/")[3]
                     self.send_bytes(200, app.storyboard_preview(project_id).encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                elif re.fullmatch(r"/api/projects/[^/]+/preview/[0-9a-f]{12}", path):
+                    _api, _projects, project_id, _preview, photo_id = path.strip("/").split("/")
+                    self.send_bytes(200, app.thumbnail(project_id, photo_id), "image/jpeg")
+                    return
+                elif re.fullmatch(r"/api/projects/[^/]+/original/[0-9a-f]{12}", path):
+                    _api, _projects, project_id, _original, photo_id = path.strip("/").split("/")
+                    original = app.original_photo_path(project_id, photo_id)
+                    self.send_bytes(200, original.read_bytes(), mimetypes.guess_type(original.name)[0] or "application/octet-stream")
                     return
                 elif re.fullmatch(r"/api/project/[^/]+/thumb/[0-9a-f]{12}", path):
                     _api, _project, project_id, _thumb, photo_id = path.strip("/").split("/")
@@ -956,21 +1109,30 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/(prepare|describe|concepts|storyboard|render)", path):
                     parts = path.strip("/").split("/")
                     result = {"job_id": app.start_ai_job(parts[2], parts[3], data)}
+                elif re.fullmatch(r"/api/projects/[^/]+/open-original", path):
+                    project_id = path.split("/")[3]
+                    app.open_original_photo(project_id, data.get("photo_id", ""))
+                    result = {"opened": True}
                 elif re.fullmatch(r"/api/project/[^/]+/open-(video|folder)", path):
                     parts = path.strip("/").split("/")
                     project_id = parts[2]
-                    if parts[3] == "folder":
-                        app.open_project_path(project_id)
+                    profile = data.get("profile", "draft")
+                    if not isinstance(profile, str) or profile not in {"draft", "final"}:
+                        raise ValueError("Wybierz jedną z jakości filmu.")
+                    if parts[3] == "open-folder":
+                        output_name = app.open_project_folder(project_id, profile)
                     else:
-                        folder = app._project_dir(project_id)
-                        profile = data.get("profile", "draft")
-                        filename = f"output_{profile}.mp4"
-                        app.open_project_path(project_id, filename)
-                    result = {"opened": True}
+                        output_name = app._project_output(project_id, profile)
+                        if not output_name:
+                            raise ValueError("Nie znaleziono wyrenderowanego filmu w folderze projektu.")
+                        app.open_project_path(project_id, output_name)
+                    result = {"opened": True, "output_name": output_name}
                 else:
                     self.json_response(404, {"error": "Nie znaleziono tej czynności."})
                     return
                 self.json_response(200, result)
+            except ProjectBusyError as exc:
+                self.json_response(409, {"error": str(exc)})
             except (OSError, ValueError, KeyError, json.JSONDecodeError, ImportError) as exc:
                 self.json_response(400, {"error": str(exc)[:1000]})
 
