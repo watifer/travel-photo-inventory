@@ -154,7 +154,7 @@ def _ai_main(argv: list[str]) -> int:
     storyboard.add_argument("--project-id", required=True)
     storyboard.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
     storyboard.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
-    storyboard.add_argument("--facts", help="Plik prywatnych faktów; domyślnie fakty.md.")
+    storyboard.add_argument("--facts", help="Opcjonalny plik prywatnych notatek/faktów; bez niego notatki są puste.")
     storyboard.add_argument("--topic", help="Opcjonalne nadpisanie tematu z fakty.md.")
     storyboard.add_argument("--tone", help="Opcjonalne nadpisanie tonu z fakty.md.")
     storyboard.add_argument("--min-scenes", type=int, help="Minimalna liczba scen (nadpisuje min_scenes z config.yaml).")

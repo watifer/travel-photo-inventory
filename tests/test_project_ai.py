@@ -274,7 +274,19 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(all(right - left >= 20 for left, right in zip(spread_indexes, spread_indexes[1:])))
 
     def test_facts_are_optional_and_plain_notes_do_not_require_fact_tags(self):
-        empty = load_film_facts()
+        # An unrelated global facts file must not leak into a project that did
+        # not explicitly opt in with --facts.
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as cwd:
+            try:
+                os.chdir(cwd)
+                Path("fakty.md").write_text(
+                    "# Prywatne fakty do storyboardu\n\n## Kontekst\n- Temat: poprzednia podróż\n- [F1] Stary fakt.\n",
+                    encoding="utf-8",
+                )
+                empty = load_film_facts()
+            finally:
+                os.chdir(previous_cwd)
         self.assertEqual(empty.text, "")
         self.assertEqual(empty.ids, frozenset())
         blank_file = self.root / "blank-facts.md"
@@ -664,6 +676,44 @@ class AiPipelineTests(unittest.TestCase):
                 project_dir=self.project, min_scenes=1, max_scenes=1,
                 execute=True, client=fake, stream=io.StringIO(),
             )
+        self.assertEqual(result["scene_count"], 1)
+
+    def test_storyboard_without_facts_ignores_fakty_md_in_current_directory(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as cwd:
+            try:
+                os.chdir(cwd)
+                Path("fakty.md").write_text(
+                    "# Fakty z poprzedniego wyjazdu\n- [F1] To nie należy do tego projektu.\n",
+                    encoding="utf-8",
+                )
+
+                def response(kwargs, _call):
+                    prompt = kwargs["contents"]
+                    payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+                    self.assertEqual(payload["facts_md"], "")
+                    return SimpleNamespace(text=json.dumps({
+                        "title": "Chwila w podróży",
+                        "scenes": [{
+                            "scene_order": 1,
+                            "photo_id": photo_ids[0],
+                            "caption": "Światło zatrzymuje nas na moment.",
+                            "duration_s": 5,
+                            "uncertain": False,
+                            "facts_used": [],
+                        }],
+                    }))
+
+                fake = FakeClient(response)
+                with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+                    result = run_storyboard(
+                        "test-project", config_path=self.config, project_dir=self.project,
+                        min_scenes=1, max_scenes=1, execute=True, client=fake,
+                        stream=io.StringIO(),
+                    )
+            finally:
+                os.chdir(previous_cwd)
         self.assertEqual(result["scene_count"], 1)
 
     def test_storyboard_scene_targets_are_configurable_and_scale_to_photo_count(self):

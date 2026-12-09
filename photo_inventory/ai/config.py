@@ -168,10 +168,12 @@ class FilmFacts:
 
 
 def load_film_facts(path: str | os.PathLike[str] | None = None) -> FilmFacts:
-    facts_path = Path(path).expanduser() if path is not None else repository_root() / "fakty.md"
+    if path is None:
+        # Never inherit repository/CWD facts implicitly: those may belong to a
+        # different trip. Notes are loaded only when explicitly selected.
+        return FilmFacts(text="", ids=frozenset(), topic=None, tone=None)
+    facts_path = Path(path).expanduser()
     if not facts_path.is_file():
-        if path is None:
-            return FilmFacts(text="", ids=frozenset(), topic=None, tone=None)
         raise AiError(f"Nie znaleziono pliku notatek {facts_path.name}.")
     try:
         text = facts_path.read_text(encoding="utf-8-sig").strip()
