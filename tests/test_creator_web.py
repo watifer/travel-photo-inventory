@@ -1,0 +1,710 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from PIL import Image
+
+from photo_inventory.ai.config import load_ai_config
+from photo_inventory.creator_web import CreatorApp, create_server
+
+
+class CreatorWebTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        (self.root / "photos" / "day").mkdir(parents=True)
+        Image.new("RGB", (60, 40), (80, 120, 160)).save(self.root / "photos" / "day" / "0.jpg")
+        Image.new("RGB", (60, 40), (90, 130, 170)).save(self.root / "photos" / "day" / "1.jpg")
+        self.app = CreatorApp(self.root)
+        self.project_id = "sample-trip"
+        self.project = self.app.project_root / self.project_id
+        (self.project / "previews").mkdir(parents=True)
+        self.ids = ["000000000001", "000000000002"]
+        for index, photo_id in enumerate(self.ids):
+            Image.new("RGB", (50, 30), (index * 40, 90, 120)).save(self.project / "previews" / f"{photo_id}.jpg")
+        self.write_json("manifest.json", {
+            "project_id": self.project_id,
+            "source_root": str(self.root / "photos"),
+            "photos": [
+                {"photo_id": pid, "relative_path": f"day/{i}.jpg", "preview_path": f"previews/{pid}.jpg", "taken_at": None}
+                for i, pid in enumerate(self.ids)
+            ],
+        })
+        self.write_json("moments.json", {
+            "episodes": [{"moment_id": "moment-1", "photo_ids": self.ids, "alternatives": {self.ids[0]: [self.ids[1]]}}]
+        })
+        self.app._save_state(self.project, {"title": "Wyjazd", "notes": "Byliśmy w górach."})
+        self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [
+            {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
+        ]})
+        self.server = create_server(self.app, "127.0.0.1", 0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.token = self.server.creator_token
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def write_json(self, name, value):
+        (self.project / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def request(self, path, *, data=None, token=None):
+        body = json.dumps(data).encode() if data is not None else None
+        request = Request(self.base + path, data=body, method="POST" if data is not None else "GET")
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        request.add_header("X-Creator-Token", token or self.token)
+        try:
+            with urlopen(request, timeout=4) as response:
+                content_type = response.headers.get("Content-Type", "")
+                content = response.read()
+                return response.status, content_type, content
+        except HTTPError as exc:
+            return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+
+    def wait_job(self, job_id):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            job = self.app.job(job_id)
+            if job["status"] in {"done", "error"}:
+                return job
+            time.sleep(0.01)
+        self.fail("Background task did not finish")
+
+    def test_http_projects_settings_and_key_non_disclosure(self):
+        key = "secret-test-gemini-key-123456"
+        with patch("photo_inventory.creator_web.load_api_key", return_value=key):
+            status, _content_type, body = self.request("/api/settings")
+            self.assertEqual(status, 200)
+            self.assertNotIn(key.encode(), body)
+            self.assertIn(key[-4:].encode(), body)
+            status, _content_type, body = self.request("/api/settings", data={"api_key": key, "model": "gemini-test", "vision_model": "gemini-vision"})
+            self.assertEqual(status, 200)
+            self.assertNotIn(key.encode(), body)
+            self.assertEqual(json.loads(body)["model"], "gemini-test")
+        saved = json.loads(self.app.secret_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["GEMINI_API_KEY"], key)
+        if os.name != "nt":
+            self.assertEqual(self.app.secret_path.stat().st_mode & 0o777, 0o600)
+        status, _content_type, body = self.request("/api/projects")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["projects"][0]["project_id"], self.project_id)
+
+    def test_resume_reuses_saved_concepts_answers_and_selection(self):
+        document = {"schema_version": "story-concepts-v1", "questions": ["Gdzie byliście?"], "concepts": [
+            {"id": index, "working_title": f"Plan {index}", "narrative_approach": f"Podejście {index}"}
+            for index in (1, 2, 3)
+        ]}
+        (self.project / "storyboard.json").unlink()
+        (self.project / "storyboard_preview.html").unlink(missing_ok=True)
+        self.app._write_text_atomic(self.project / "story_concepts.json", json.dumps(document, ensure_ascii=False))
+        self.app.save_project_state(self.project_id, {
+            "answers": "W Gdańsku", "answers_by_question": {" gdzie   byliście? ": "W Gdańsku"}, "selected_concept": 2,
+        })
+        result = self.app.project(self.project_id)
+        self.assertEqual(result["stage"], "concepts")
+        self.assertEqual(result["concepts"]["concepts"][1]["id"], 2)
+        self.assertEqual(result["state"]["answers"], "W Gdańsku")
+        self.assertEqual(result["state"]["answers_by_question"], {"gdzie byliście?": "W Gdańsku"})
+        self.assertEqual(result["state"]["selected_concept"], 2)
+
+    def test_step_two_switches_between_concepts_and_editor_and_maps_answers_by_question(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertIn('id="conceptPicker"', html)
+        self.assertIn('id="cancelConceptChange"', html)
+        self.assertIn('id="activeConceptLabel"', html)
+        self.assertIn("function normalizeQuestionText(text)", script)
+        self.assertIn("function currentQuestionAnswerMap()", script)
+        self.assertIn("function legacyQuestionAnswerMap(doc,answers)", script)
+        self.assertIn("input.dataset.questionKey=key", script)
+        self.assertIn("input.value=answers[key]||''", script)
+        self.assertIn("answers_by_question:currentQuestionAnswerMap()", script)
+        self.assertIn("if(button.id==='regenConcepts')", script)
+        regen_completion = script.split("if(button.id==='regenConcepts')", 1)[1].split("}else if(button.id==='makeStory')", 1)[0]
+        self.assertNotIn("renderEditor", regen_completion)
+        self.assertIn("setStep2Mode('concepts')", regen_completion)
+        self.assertIn("renderConcepts(project.concepts,{resetSelection:true,answerMap:conceptAnswerMap})", script)
+        self.assertIn("if(resetSelection)project.state.selected_concept=null", script)
+        self.assertIn("selectedConcept=null;project.state.selected_concept=null", script)
+        self.assertIn("$('makeStory').disabled=!(hasConcepts&&analysisComplete&&selectedConcept!==null)||busy", script)
+        self.assertIn("setStep2Mode(project.storyboard?'editor':'concepts')", script)
+        self.assertIn("$('cancelConceptChange').classList.toggle('hidden',editing||!project?.storyboard)", script)
+
+    def test_story_edits_alternatives_duration_preview_and_traversal(self):
+        projects_status, _projects_type, projects_body = self.request("/api/projects")
+        self.assertEqual(projects_status, 200)
+        cover_url = json.loads(projects_body)["projects"][0]["cover_url"]
+        for image_url in (cover_url, f"/api/project/{self.project_id}/thumb/{self.ids[0]}", f"/api/project/{self.project_id}/thumb/{self.ids[1]}"):
+            status, content_type, image = self.request(image_url)
+            self.assertEqual(status, 200)
+            self.assertEqual(content_type, "image/jpeg")
+            self.assertTrue(image, "Thumbnail endpoint must return image bytes")
+        manifest = self.app._manifest(self.project)
+        manifest["photos"][0]["preview_path"] = f"previews\\{self.ids[0]}.jpg"
+        self.write_json("manifest.json", manifest)
+        status, content_type, image = self.request(f"/api/project/{self.project_id}/thumb/{self.ids[0]}")
+        self.assertEqual((status, content_type), (200, "image/jpeg"))
+        self.assertTrue(image)
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
+        self.assertEqual(json.loads(body)["photos"][0]["photo_id"], self.ids[1])
+        self.assertIn("similar_photos", json.loads(body))
+        status, _type, body = self.request(f"/api/project/{self.project_id}/scene", data={"action": "update", "index": 0, "duration_s": 7, "caption": "Nad morzem"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["total_duration_s"], 7)
+        self.assertEqual(self.app.project(self.project_id)["storyboard"]["scenes"][0]["caption"], "Nad morzem")
+        status, preview_type, preview = self.request(f"/api/project/{self.project_id}/storyboard-preview")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", preview_type)
+        self.assertIn("Nad morzem".encode(), preview)
+        status, _type, _body = self.request(f"/api/project/{self.project_id}/thumb/../../../../etc/passwd")
+        self.assertIn(status, {400, 404})
+        with self.assertRaises(ValueError):
+            self.app._project_dir("../outside")
+
+    def test_alternative_query_searches_notes_folder_tags_and_filenames_without_changing_burst_group(self):
+        extra_ids = [f"{number:012d}" for number in range(3, 7)]
+        manifest = self.app._manifest(self.project)
+        paths = ["generic/vision.jpg", "generic/tag.jpg", "Różowe-auto/filename.jpg", "generic/vision-twin.jpg"]
+        tags = [["generic"], ["różowe auta"], ["generic"], ["generic"]]
+        for index, (photo_id, relative_path, folder_tags) in enumerate(zip(extra_ids, paths, tags), start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({
+                "photo_id": photo_id, "relative_path": relative_path,
+                "preview_path": f"previews/{photo_id}.jpg", "taken_at": None,
+                "folder_tags": folder_tags,
+            })
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "base", "photo_ids": self.ids, "alternatives": {self.ids[0]: [self.ids[1]]}},
+            {"moment_id": "vision", "bursts": [{"burst_id": "vision-burst", "photo_ids": [extra_ids[0], extra_ids[3]]}]},
+            {"moment_id": "tags", "bursts": [{"burst_id": "tags-burst", "photo_ids": [extra_ids[1]]}]},
+            {"moment_id": "filename", "bursts": [{"burst_id": "filename-burst", "photo_ids": [extra_ids[2]]}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": extra_ids[0], "vision_notes": "Różowy samochód podczas wyjazdu."},
+            {"photo_id": extra_ids[3], "vision_notes": "Różowy samochód podczas wyjazdu."},
+        ]})
+        default_status, _type, default_body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
+        empty_status, _type, empty_body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}?query=")
+        self.assertEqual((default_status, empty_status), (200, 200))
+        default_response, empty_response = json.loads(default_body), json.loads(empty_body)
+        self.assertEqual(default_response, empty_response, "An empty query must preserve the automatic recommendations")
+
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}?query=r%C3%B3%C5%BCowe%20auto")
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
+        result_ids = {photo["photo_id"] for photo in response["similar_photos"]}
+        self.assertEqual(result_ids, set(extra_ids[:3]))
+        self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
+        self.assertFalse(set(self.ids) & result_ids)
+
+    def test_alternatives_require_explicit_description_and_limit_to_one_per_burst(self):
+        extra_ids = ["000000000003", "000000000004", "000000000005"]
+        manifest = self.app._manifest(self.project)
+        for index, photo_id in enumerate(extra_ids, start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({
+                "photo_id": photo_id, "relative_path": f"day{index}/frame.jpg",
+                "preview_path": f"previews/{photo_id}.jpg", "taken_at": None,
+            })
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "morning", "photo_ids": self.ids, "bursts": [{"burst_id": "morning-burst", "photo_ids": self.ids}]},
+            {"moment_id": "evening", "photo_ids": extra_ids[:2], "bursts": [{"burst_id": "evening-burst", "photo_ids": extra_ids[:2]}]},
+            {"moment_id": "city", "photo_ids": extra_ids[2:], "bursts": [{"burst_id": "city-burst", "photo_ids": [extra_ids[2]]}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Widać rodzinę spacerującą po piaszczystych wydmach na pustyni."},
+            {"photo_id": extra_ids[0], "vision_notes": "Piaszczyste wydmy na pustyni o zachodzie słońca."},
+            {"photo_id": extra_ids[2], "vision_notes": "Jasne mury miasta i ludzie na ulicy."},
+        ]})
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
+        similar_ids = [photo["photo_id"] for photo in response["similar_photos"]]
+        self.assertIn(extra_ids[0], similar_ids)
+        self.assertNotIn(extra_ids[1], similar_ids, "An inherited burst description must not make an undescribed sibling eligible")
+        self.assertNotIn(self.ids[0], similar_ids)
+        self.assertNotIn(self.ids[1], similar_ids)
+        self.assertNotIn(extra_ids[2], similar_ids)
+        self.assertEqual(response["similar_photos"], sorted(response["similar_photos"], key=lambda photo: -photo["similarity"]))
+
+    def test_alternatives_filter_people_and_car_interiors_and_ignore_generic_photo_words(self):
+        extra_ids = [f"{number:012d}" for number in range(3, 8)]
+        manifest = self.app._manifest(self.project)
+        for index, photo_id in enumerate(extra_ids, start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({"photo_id": photo_id, "relative_path": f"day{index}/frame.jpg", "preview_path": f"previews/{photo_id}.jpg", "taken_at": None})
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "coast", "photo_ids": [self.ids[0]], "bursts": [{"burst_id": "coast-base", "photo_ids": [self.ids[0]]}]},
+            {"moment_id": "related", "photo_ids": extra_ids, "bursts": [{"burst_id": "related-burst", "photo_ids": extra_ids}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Widok morza, fale i skalisty brzeg; krajobraz z niebem i chmurami."},
+            {"photo_id": extra_ids[0], "vision_notes": "Portret kobiety na tle morza, fale i brzeg; widoczny kadr krajobrazu."},
+            {"photo_id": extra_ids[1], "vision_notes": "Selfie pary na tle oceanu, fale i skalisty brzeg; widok zdjęcia."},
+            {"photo_id": extra_ids[2], "vision_notes": "Wnętrze samochodu, szyby i siedzenia; widok morza oraz fal za oknem."},
+            {"photo_id": extra_ids[3], "vision_notes": "Morze, fale i skalisty brzeg pod niebem z chmurami."},
+            {"photo_id": extra_ids[4], "vision_notes": "Morze i fale, widoczny kadr z chmurami oraz niebem."},
+        ]})
+        response = self.app.alternatives(self.project_id, self.ids[0])
+        similar_ids = [card["photo_id"] for card in response["similar"]]
+        self.assertEqual(similar_ids, [extra_ids[3]], "People/selfie and car interior should be filtered; only one described frame per burst is allowed")
+
+        # A car-interior base must not be matched to a landscape merely because
+        # a window view mentions the same sea vocabulary.
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[0], "vision_notes": "Wnętrze auta: kokpit, kierownica, siedzenia i lusterko."},
+            {"photo_id": extra_ids[0], "vision_notes": "Krajobraz morza, fale i klify pod niebem z chmurami."},
+            {"photo_id": extra_ids[1], "vision_notes": "Wnętrze samochodu, kokpit i siedzenia obok kierownicy."},
+        ]})
+        response = self.app.alternatives(self.project_id, self.ids[0])
+        self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
+
+    def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn(".alt-panel{grid-column:1/-1", html)
+        self.assertIn("alt-panel-head", html)
+        self.assertIn("Ten sam moment", html)
+        self.assertIn("Podobny temat / kadr", html)
+        self.assertIn("alt-search", html)
+        self.assertIn("Opcjonalnie wpisz słowo lub hasło", html)
+        self.assertIn("Wyczyść", html)
+        self.assertIn("query=", html)
+        self.assertIn("max-height:92vh", html)
+        self.assertIn("max-height:62vh", html)
+        self.assertIn("Zamknij alternatywy", html)
+        self.assertIn("sceneNumberForPhoto", html)
+        self.assertIn("sceneEditInFlight=false", html)
+        self.assertIn("el.dataset.conflictDisabled==='true'", html)
+        self.assertIn("Nie udało się zapisać zmiany", html)
+        self.assertIn("Nie udało się wczytać alternatyw", html)
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/scene", data={
+            "action": "add", "photo_id": self.ids[0], "index": 0, "caption": "",
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("Każda scena musi wskazywać inne zdjęcie".encode(), body)
+
+    def test_narrator_mode_is_saved_and_validated_in_creator_state(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"narrator_mode": "we"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["narrator_mode"], "we")
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"narrator_mode": "random"})
+        self.assertEqual(status, 400)
+        self.assertIn("narrator_mode".encode(), body)
+
+    def test_project_creation_is_backgrounded_and_originals_remain_read_only(self):
+        source = self.root / "source"
+        source.mkdir()
+        image = source / "family.jpg"
+        image.write_bytes(b"unchanged")
+        original = image.read_bytes()
+
+        def fake_scan(source_dir, project_id, *, project_dir, progress_callback=None, **_kwargs):
+            project_dir.mkdir(parents=True, exist_ok=True)
+            (project_dir / "previews").mkdir(exist_ok=True)
+            self.app._write_text_atomic(project_dir / "manifest.json", json.dumps({"project_id": project_id, "photos": [{"photo_id": self.ids[0], "relative_path": "family.jpg", "preview_path": f"previews/{self.ids[0]}.jpg"}], "summary": {"photo_count": 1}}))
+            self.app._write_text_atomic(project_dir / "moments.json", json.dumps({"episodes": [], "vision_photo_ids": []}))
+            if progress_callback:
+                progress_callback(1, 1, "Gotowe")
+            return {"summary": {"photo_count": 1}}
+
+        with patch("photo_inventory.project_scan.scan_project", side_effect=fake_scan):
+            project_id, job_id = self.app.create_project({"source_dir": str(source), "title": "Rodzinny urlop", "notes": "Ania w Gdańsku"})
+            self.assertEqual(self.wait_job(job_id)["status"], "done")
+        self.assertEqual(image.read_bytes(), original)
+        self.assertTrue((self.app.project_root / project_id / "creator_state.json").is_file())
+        self.assertTrue((self.app.project_root / project_id / "user_notes.txt").is_file())
+
+    def test_creator_ai_jobs_receive_saved_notes_and_story_preferences(self):
+        notes = "Alicja prowadziła nas przez pustynne szlaki; wieczorem dołączyliśmy do rodziny."
+        vision_path = self.project / "vision_notes.json"
+        vision_path.write_text(json.dumps({"photos": [{"photo_id": self.ids[0], "vision_notes": "Droga przez pustynię."}]}), encoding="utf-8")
+        response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/state", data={
+            "notes": notes, "ordering_mode": "person", "focus_person": "Alicja, moja żona, blondynka",
+        })
+        self.assertEqual(response_status, 200)
+        state = json.loads(response_body)["state"]
+        self.assertEqual(state["ordering_mode"], "person")
+        self.assertTrue(vision_path.exists(), "Saving settings must not clear completed Vision work")
+        expected_concepts = {"schema_version": "story-concepts-v1", "questions": [], "concepts": []}
+
+        def fake_concepts(project_id, **kwargs):
+            (self.project / "story_concepts.json").write_text(json.dumps(expected_concepts), encoding="utf-8")
+            return {"concept_count": 3}
+
+        with patch("photo_inventory.ai.pipeline.run_concepts", side_effect=fake_concepts) as concepts:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/concepts", data={})
+            self.assertEqual(response_status, 200)
+            concepts_job = json.loads(response_body)["job_id"]
+            self.assertEqual(self.wait_job(concepts_job)["status"], "done")
+            concept_kwargs = concepts.call_args.kwargs
+            self.assertEqual(concept_kwargs["ordering_mode"], "person")
+            self.assertEqual(concept_kwargs["focus_person"], "Alicja, moja żona, blondynka")
+            self.assertEqual(Path(concept_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
+
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({"title": "Tytuł wygenerowany", "scenes": [
+                {"photo_id": self.ids[0], "caption": "Scena", "duration_s": 5},
+            ]}), encoding="utf-8")
+            return {"scene_count": 1}
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/storyboard", data={
+                "feedback": "Zachowaj udział Alicji i dodaj scenę przy wydmach.",
+                "ordering_mode": "person", "focus_person": "Alicja, moja żona, blondynka",
+                "title": "Alicja w bezdrożach Omanu",
+            })
+            self.assertEqual(response_status, 200)
+            storyboard_job = json.loads(response_body)["job_id"]
+            self.assertEqual(self.wait_job(storyboard_job)["status"], "done")
+            story_kwargs = storyboard.call_args.kwargs
+            self.assertEqual(story_kwargs["feedback"], "Zachowaj udział Alicji i dodaj scenę przy wydmach.")
+            self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Alicja w bezdrożach Omanu")
+            self.assertEqual(story_kwargs["ordering_mode"], "person")
+            self.assertEqual(story_kwargs["focus_person"], "Alicja, moja żona, blondynka")
+            self.assertEqual(Path(story_kwargs["facts_path"]).read_text(encoding="utf-8"), notes)
+        self.assertTrue(vision_path.exists())
+
+    def test_blank_intro_title_keeps_selected_concept_title_from_ai(self):
+        self.app._save_state(self.project, {"project_name": "Wyjazd", "title": "", "selected_concept": 2})
+
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({"title": "Opowieść z koncepcji", "scenes": [
+                {"photo_id": self.ids[0], "caption": "Scena", "duration_s": 5},
+            ]}), encoding="utf-8")
+            return {"scene_count": 1}
+
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard):
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/storyboard", data={"concept": 2, "force": True})
+            self.assertEqual(status, 200)
+            job = self.wait_job(json.loads(body)["job_id"])
+        self.assertEqual(job["status"], "done", job.get("message"))
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["title"], "Opowieść z koncepcji")
+
+    def test_step_one_custom_title_updates_existing_storyboard_title(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"title": "Alicja w bezdrożach Omanu"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Alicja w bezdrożach Omanu")
+
+    def test_prepare_job_runs_missing_describe_then_concepts(self):
+        order = []
+        concepts = {"schema_version": "story-concepts-v1", "questions": [], "concepts": [
+            {"id": i, "working_title": f"Opowieść {i}", "narrative_approach": "Inna perspektywa"} for i in (1, 2, 3)
+        ]}
+        def fake_describe(project_id, **kwargs):
+            order.append("describe")
+            kwargs["progress_callback"](2, 2, "Opisano 2 z 2 zdjęć")
+            return {"completed_count": 2, "skipped_count": 0}
+        def fake_concepts(project_id, **kwargs):
+            order.append("concepts")
+            (self.project / "story_concepts.json").write_text(json.dumps(concepts), encoding="utf-8")
+            return {"concept_count": 3}
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=fake_describe), patch("photo_inventory.ai.pipeline.run_concepts", side_effect=fake_concepts) as concept_mock:
+            response_status, _content_type, response_body = self.request(f"/api/project/{self.project_id}/prepare", data={})
+            self.assertEqual(response_status, 200)
+            job_id = json.loads(response_body)["job_id"]
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "done", job.get("message"))
+        self.assertEqual(order, ["describe", "concepts"])
+        self.assertEqual(job["result"]["concepts"]["concepts"][0]["id"], 1)
+        self.assertEqual(concept_mock.call_args.kwargs["ordering_mode"], "auto")
+
+    def test_switching_concept_generates_fresh_storyboard_with_force_and_no_feedback(self):
+        old_storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(old_storyboard["scenes"][0]["photo_id"], self.ids[0])
+
+        def fake_storyboard(project_id, **kwargs):
+            (self.project / "storyboard.json").write_text(json.dumps({
+                "title": "Nowy pomysł AI", "concept_id": kwargs["concept"], "scenes": [
+                    {"photo_id": self.ids[1], "caption": "Nowa scena dla wybranej koncepcji", "duration_s": 6},
+                ],
+            }), encoding="utf-8")
+            return {"scene_count": 1}
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/storyboard", data={
+                "concept": 3, "answers": "Jak wyglądała wycieczka?: Spokojna i słoneczna", "title": "Alicja w bezdrożach Omanu", "force": True,
+            })
+            self.assertEqual(status, 200)
+            job = self.wait_job(json.loads(body)["job_id"])
+        self.assertEqual(job["status"], "done", job.get("message"))
+        kwargs = storyboard.call_args.kwargs
+        self.assertEqual(kwargs["concept"], 3)
+        self.assertEqual(kwargs["answers"], "Jak wyglądała wycieczka?: Spokojna i słoneczna")
+        self.assertIsNone(kwargs["feedback"])
+        self.assertTrue(kwargs["force"])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["title"], "Alicja w bezdrożach Omanu")
+        self.assertEqual(saved["concept_id"], 3)
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [self.ids[1]])
+        self.assertNotIn(self.ids[0], [scene["photo_id"] for scene in saved["scenes"]])
+        self.assertNotIn("storyboard.json już istnieje", job["message"])
+
+    def test_prepare_failure_exposes_resumable_progress(self):
+        def temporary_failure(project_id, **kwargs):
+            kwargs["progress_callback"](100, 150, "Zapisano 100 z 150 opisów")
+            raise RuntimeError("HTTP 503 Service Unavailable")
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=temporary_failure):
+            job_id = self.app.start_ai_job(self.project_id, "prepare", {})
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(job["phase"], "describe")
+        self.assertEqual(job["completed"], 100)
+        self.assertEqual(job["total"], 150)
+        self.assertIn("503", job["message"])
+        with patch("photo_inventory.ai.pipeline.run_describe", side_effect=lambda _project_id, **kwargs: (
+            kwargs["progress_callback"](100, 150, "Zapisano 100 z 150 opisów"),
+            (_ for _ in ()).throw(RuntimeError("429 RESOURCE_EXHAUSTED per minute")),
+        )[1]):
+            retry_id = self.app.start_ai_job(self.project_id, "prepare", {})
+            retry_job = self.wait_job(retry_id)
+        self.assertEqual((retry_job["completed"], retry_job["total"]), (100, 150))
+        self.assertIn("liczbę zapytań", retry_job["message"])
+        self.assertIn("Ustawienia", retry_job["message"])
+
+    def test_settings_model_names_read_and_match_with_models_prefix(self):
+        self.app.config_path.write_text("model: gemini-3.8-flash\nvision_model: gemini-3.5-flash-lite\n", encoding="utf-8")
+        status, _content_type, body = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        settings = json.loads(body)
+        self.assertEqual(settings["model"], "gemini-3.8-flash")
+        self.assertEqual(settings["vision_model"], "gemini-3.5-flash-lite")
+        cli_config = load_ai_config(self.app.config_path)
+        self.assertEqual(cli_config.model, settings["model"])
+        self.assertEqual(cli_config.vision_model, settings["vision_model"])
+        with patch("photo_inventory.ai.pipeline.run_list_models", return_value=[
+            ("models/gemini-3.8-flash", "Flash", None, None),
+            ("models/gemini-3.5-flash-lite", "Flash Lite", None, None),
+        ]):
+            job_id = self.app.start_models_job()
+            job = self.wait_job(job_id)
+        self.assertEqual([model["name"] for model in job["result"]["models"]], ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
+        saved = self.app.save_settings({"model": "models/gemini-3.8-flash", "vision_model": "models/gemini-3.5-flash-lite"})
+        self.assertEqual(saved["model"], "gemini-3.8-flash")
+        self.assertEqual(saved["vision_model"], "gemini-3.5-flash-lite")
+        contents = self.app.config_path.read_text(encoding="utf-8")
+        self.assertIn("model: gemini-3.8-flash", contents)
+        self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
+
+    def test_direct_preview_csp_and_no_blob_thumbnail_loader(self):
+        status, content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn("img-src 'self' data: blob:", html)
+        self.assertIn("/api/projects/", html)
+        self.assertNotIn("URL.createObjectURL", html)
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        self.assertNotIn("blob:", script)
+        self.assertIn("loading='lazy'", script)
+        self.assertIn("Podmień to zdjęcie", script)
+        self.assertIn("insertBelowLabel(index)", script)
+        self.assertIn("Wstaw poniżej (po scenie ${index+1})", script)
+        self.assertIn("secondary:{label:insertBelowLabel(index)", script)
+        self.assertIn("add.textContent=insertBelowLabel(index)", script)
+        self.assertNotIn("Dołóż obok", script)
+        self.assertIn("Dodano zdjęcie jako Scena", script)
+        self.assertIn("Czy na pewno usunąć Scenę", script)
+        self.assertNotIn("Odśwież podgląd", html)
+        self.assertIn("Masz już ułożony scenariusz — czy zastąpić go nowym?", script)
+        self.assertIn("AI może poprawić same podpisy, zmienić styl lub humor", html)
+        self.assertIn("podmienić albo usunąć sceny", html)
+        self.assertIn("zachować obecne zdjęcia i zmienić tylko teksty", html)
+        self.assertIn('id="feedbackText" class="feedback-prompt" rows="5"', html)
+        self.assertIn("min-height:120px;resize:vertical", html)
+        self.assertIn("Przykłady: Zachowaj zdjęcia, popraw tylko podpisy.", html)
+        image_status, image_type, image = self.request(f"/api/projects/{self.project_id}/preview/{self.ids[0]}")
+        self.assertEqual((image_status, image_type), (200, "image/jpeg"))
+        self.assertTrue(image)
+        original_status, original_type, original = self.request(f"/api/projects/{self.project_id}/original/{self.ids[0]}")
+        self.assertEqual((original_status, original_type), (200, "image/jpeg"))
+        self.assertTrue(original)
+        with urlopen(self.base + "/", timeout=4) as response:
+            cookie = response.headers.get("Set-Cookie", "").split(";", 1)[0]
+        request = Request(self.base + f"/api/projects/{self.project_id}/preview/{self.ids[1]}", headers={"Cookie": cookie})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "image/jpeg")
+            self.assertTrue(response.read())
+
+    def test_music_volume_is_normalized_for_step_one_resave_and_legacy_zero(self):
+        for legacy, expected in ((0.0, 0.4), (0.2, 0.2), (0.35, 0.4), (0.5, 0.4), (0.65, 0.65)):
+            self.write_json("creator_state.json", {"schema_version": "creator-state-v1", "state": {
+                "title": "Trip name", "subtitle": "Intro title", "music_volume": legacy,
+            }})
+            loaded = self.app.project(self.project_id)["state"]
+            self.assertEqual(loaded["music_volume"], expected)
+            self.assertGreater(loaded["music_volume"], 0)
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={
+                "project_name": "Trip name", "title": "Intro title", "music_volume": 0.2,
+            })
+            self.assertEqual(status, 200)
+            saved = json.loads(body)["state"]
+            self.assertEqual(saved["music_volume"], 0.2)
+            self.assertGreater(saved["music_volume"], 0)
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"music_volume": 0.0})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["music_volume"], 0.4)
+        render_config = (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
+        self.assertIn("music_volume: 0.4", render_config)
+
+    def test_step_one_project_name_and_intro_title_are_distinct(self):
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={
+            "project_name": "Wakacje rodzinne", "title": "Podróż przez Oman", "subtitle": "Oman", "year": "2026",
+        })
+        self.assertEqual(status, 200)
+        state = json.loads(body)["state"]
+        self.assertEqual(state["project_name"], "Wakacje rodzinne")
+        self.assertEqual(state["title"], "Podróż przez Oman")
+        self.assertEqual(state["subtitle"], "Oman")
+        self.assertEqual(state["year"], "2026")
+        self.assertEqual(self.app.project(self.project_id)["title"], "Wakacje rodzinne")
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Podróż przez Oman")
+
+    def test_mp4_download_is_an_attachment_with_safe_filename(self):
+        (self.project / "output_final.mp4").write_bytes(b"mock mp4")
+        self.write_json("storyboard.json", {"title": "Wakacje: Łódź / 2026", "scenes": [
+            {"photo_id": self.ids[0], "caption": "", "duration_s": 5},
+        ]})
+        request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=final", headers={"X-Creator-Token": self.token})
+        with urlopen(request, timeout=4) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Content-Type"), "video/mp4")
+            disposition = response.headers.get("Content-Disposition", "")
+            self.assertIn("attachment", disposition)
+            self.assertIn('filename="Wakacje-Lodz-2026.mp4"', disposition)
+            self.assertEqual(response.read(), b"mock mp4")
+        with self.assertRaises(HTTPError) as invalid:
+            request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=../../etc/passwd", headers={"X-Creator-Token": self.token})
+            urlopen(request, timeout=4)
+        self.assertEqual(invalid.exception.code, 400)
+
+    def test_alternative_thumbnails_open_lightbox_without_action_click_bubbling(self):
+        status, _content_type, page = self.request("/")
+        self.assertEqual(status, 200)
+        html = page.decode("utf-8")
+        self.assertIn(".alt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))", html)
+        self.assertIn("img.onclick=event=>{event.preventDefault();event.stopPropagation();const actions=used?", html)
+        self.assertIn("function openLightbox(photoId,label,actions=null)", html)
+        self.assertIn("function closePhotoLightbox()", html)
+        self.assertIn("if(fromLightbox)closePhotoLightbox()", html)
+        self.assertIn("const keepPanel=!!oldCard?.querySelector('.alt-panel')", html)
+        self.assertIn("if(keepPanel)await showAlternatives(index,photo.photo_id)", html)
+        self.assertIn("scroll-margin-top:92px", html)
+        self.assertIn("lightboxPrimaryAction", html)
+        self.assertIn("replace.onclick=event=>{event.preventDefault();event.stopPropagation();replaceAlternative", html)
+        self.assertIn("add.onclick=event=>{event.preventDefault();event.stopPropagation();addPhotoToStoryboard", html)
+
+    def test_original_photo_path_and_system_open_endpoint(self):
+        path = self.app.original_photo_path(self.project_id, self.ids[0])
+        self.assertEqual(path, (self.root / "photos" / "day" / "0.jpg").resolve())
+        with patch.object(self.app, "open_original_photo") as open_photo:
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": self.ids[1]})
+        self.assertEqual(status, 200)
+        open_photo.assert_called_once_with(self.project_id, self.ids[1])
+
+    def test_active_project_job_blocks_edits_and_parallel_api_jobs_with_409(self):
+        gate = threading.Event()
+        job_id = self.app._start_job("Render", lambda _progress: (gate.wait(4), {"ok": True})[1], project_id=self.project_id)
+        try:
+            deadline = time.monotonic() + 2
+            while self.app.job(job_id)["status"] != "running" and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(self.app.project(self.project_id)["busy"])
+            requests = [
+                (f"/api/project/{self.project_id}/state", {"notes": "Zmiana"}),
+                (f"/api/project/{self.project_id}/scene", {"action": "update", "index": 0, "caption": "Zmiana"}),
+                (f"/api/project/{self.project_id}/storyboard", {"feedback": "Popraw to"}),
+            ]
+            for path, data in requests:
+                status, _content_type, body = self.request(path, data=data)
+                self.assertEqual(status, 409, body.decode("utf-8"))
+                self.assertIn("Trwa generowanie filmu", body.decode("utf-8"))
+        finally:
+            gate.set()
+        self.assertEqual(self.wait_job(job_id)["status"], "done")
+        self.assertFalse(self.app.project(self.project_id)["busy"])
+
+    def test_open_folder_uses_final_render_and_falls_back_to_project_dir(self):
+        (self.project / "output_final.mp4").write_bytes(b"final")
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch("photo_inventory.creator_web.subprocess.Popen") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-folder", data={"profile": "final"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["output_name"], "output_final.mp4")
+        self.assertEqual(opener.call_args.args[0][:2], ["explorer.exe", "/select,"])
+        self.assertTrue(opener.call_args.args[0][2].endswith("output_final.mp4"))
+        (self.project / "output_final.mp4").unlink()
+        with patch.object(self.app, "open_project_path") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-folder", data={"profile": "final"})
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(body)["output_name"])
+        opener.assert_called_once_with(self.project_id)
+
+    def test_open_video_prefers_last_rendered_final_over_draft_profile(self):
+        (self.project / "output_final.mp4").write_bytes(b"final")
+        (self.project / "output_draft.mp4").write_bytes(b"draft")
+        (self.project / ".creator_last_output").write_text("output_final.mp4", encoding="utf-8")
+        with patch.object(self.app, "open_project_path") as opener:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/open-video", data={"profile": "draft"})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["output_name"], "output_final.mp4")
+        opener.assert_called_once_with(self.project_id, "output_final.mp4")
+
+    def test_background_ai_and_render_jobs_report_completion(self):
+        with patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}), patch("photo_inventory.render.run_render") as render:
+            describe_id = self.app.start_ai_job(self.project_id, "describe", {})
+            self.assertEqual(self.wait_job(describe_id)["status"], "done")
+            output = self.project / "output_draft.mp4"
+            output.write_bytes(b"mock mp4")
+            render.return_value = {"output": str(output), "duration_s": 50}
+            render_id = self.app.start_ai_job(self.project_id, "render", {"profile": "draft"})
+            job = self.wait_job(render_id)
+            self.assertEqual(job["status"], "done", job.get("message"))
+            self.assertEqual(job["result"]["duration_s"], 50)
+            self.assertEqual((self.project / ".creator_last_output").read_text(encoding="utf-8"), "output_draft.mp4")
+            render.assert_called_once()
+
+    def test_background_errors_mask_keys_and_explain_quota(self):
+        secret = "creator-private-key-123456"
+        self.app.secret_path.write_text(json.dumps({"GEMINI_API_KEY": secret}), encoding="utf-8")
+        leaked = self.app._start_job("Test", lambda _progress: (_ for _ in ()).throw(RuntimeError(f"bad request {secret}")))
+        error = self.wait_job(leaked)["message"]
+        self.assertNotIn(secret, error)
+        quota = self.app._start_job("Test", lambda _progress: (_ for _ in ()).throw(RuntimeError("429 RESOURCE_EXHAUSTED daily limit")))
+        quota_error = self.wait_job(quota)["message"]
+        self.assertIn("dzienny limit", quota_error)
+        self.assertIn("Ustawienia", quota_error)
+
+    def test_server_is_loopback_only_and_api_requires_token(self):
+        with self.assertRaises(ValueError):
+            create_server(self.app, "0.0.0.0", 0)
+        status, _type, _body = self.request("/api/projects", token="bad")
+        self.assertEqual(status, 403)
+        status, content_type, body = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", content_type)
+        self.assertIn("Kreator filmów".encode(), body)
+
+
+if __name__ == "__main__":
+    unittest.main()

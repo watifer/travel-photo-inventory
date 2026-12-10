@@ -1,6 +1,7 @@
 """Private Gemini configuration and facts-file helpers."""
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -23,6 +24,12 @@ PACE_VALUES = ("spokojne", "naturalne", "dynamiczne")
 MAX_STORY_SCENES = 65
 MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
 MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
+
+
+def normalize_model_name(name: str) -> str:
+    """Return the canonical bare Gemini model name used by config and the UI."""
+    value = name.strip()
+    return value.removeprefix("models/")
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             f"Ustaw prawidłową nazwę modelu (np. `models/gemini-...`) w {config_path.name}; "
             "sprawdź dostępne modele poleceniem `python -m photo_inventory ai --list-models`."
         )
+    model = normalize_model_name(model)
     vision_model = raw.get("vision_model")
     if isinstance(vision_model, str) and not vision_model.strip():
         vision_model = None
@@ -84,7 +92,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
     ):
         raise AiError(f"Pole `vision_model` w {config_path.name} musi być pustym tekstem albo prawidłową nazwą modelu.")
     if isinstance(vision_model, str):
-        vision_model = vision_model.strip()
+        vision_model = normalize_model_name(vision_model)
 
     def integer(name: str, default: int, low: int, high: int) -> int:
         value = raw.get(name, default)
@@ -138,9 +146,18 @@ def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:
     from_environment = os.environ.get("GEMINI_API_KEY", "").strip()
     if from_environment:
         return from_environment
+    creator_secret_path = repository_root() / "data" / "creator_secrets.json"
+    if creator_secret_path.is_file():
+        try:
+            secret_data = json.loads(creator_secret_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AiError("Nie można odczytać lokalnego klucza Kreatora; zapisz go ponownie w Ustawieniach.") from exc
+        local_key = secret_data.get("GEMINI_API_KEY") if isinstance(secret_data, dict) else None
+        if isinstance(local_key, str) and local_key.strip():
+            return local_key.strip()
     raise AiError(
         "Brak klucza Gemini. Dodaj GEMINI_API_KEY=... do lokalnego .env "
-        "(plik jest ignorowany przez Git) albo ustaw zmienną środowiskową GEMINI_API_KEY."
+        "(plik jest ignorowany przez Git), ustaw zmienną środowiskową albo zapisz klucz w Ustawieniach Kreatora."
     )
 
 

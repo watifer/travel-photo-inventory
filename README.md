@@ -45,6 +45,12 @@ python -m pip install -r requirements-ai.txt
 python -m unittest discover -s tests -v
 ```
 
+## Kreator filmów w przeglądarce (Windows)
+
+Aby zacząć bez wpisywania poleceń, uruchom `Uruchom_Kreator.bat` w katalogu projektu. Wymaga środowiska `.venv` z dodatkami AI i renderowania; jeśli go brakuje, skrypt pokaże gotowe polecenia instalacji. Możesz też uruchomić `python -m photo_inventory creator` — domyślnie Kreator nasłuchuje wyłącznie na `127.0.0.1:8765` i otwiera przeglądarkę. `--port 0` wybiera wolny port, a `--no-browser` wyłącza automatyczne otwarcie.
+
+W interfejsie wybierz folder zdjęć, długość i styl historii, popraw scenariusz, a następnie wygeneruj MP4. Zdjęcia źródłowe i muzyka są tylko do odczytu. Dane projektu, miniatury, scenariusz, ustawienia napisów oraz MP4 pozostają w `data/story_projects/<project_id>/`; lokalny klucz Gemini zapisuje się w ignorowanym `data/creator_secrets.json` (lub może pochodzić z `GEMINI_API_KEY` / `.env`). Klucz nie jest wyświetlany ponownie ani zapisywany w logach. Modele można ustawić w panelu Ustawienia. Błąd 429 oznacza limit zapytań na minutę albo dzienny limit konta; odczekaj lub wybierz model o dostępniejszym limicie, w tym osobny model do opisu zdjęć.
+
 ## Lokalna galeria GEO i czasu
 
 Interaktywny przegląd 800 (lub innej liczby) zdjęć uruchomisz poleceniem z katalogu projektu:
@@ -197,7 +203,7 @@ python -m photo_inventory ai storyboard --project-id "oman-2026" `
   --concept 2 --answers "To był stary targ; wpadka z parasolem była nasza" --pace naturalne --execute
 ```
 
-Notatki są opcjonalne. `--facts` przyjmuje zarówno dotychczasowe `fakty.md` z `[F1]`, jak i zwykłe zdania/akapity; jeśli nie podano pliku, etap może działać bez notatek. Bez notatek model ma bezwzględny zakaz wymyślania nazw miejsc, imion i faktów. Podczas poprawek można podać np. `--feedback "wyrzuć jedzenie, daj więcej gór i mniej patosu"`; AI przerobi istniejący storyboard, zachowując resztę scenariusza. Jeśli nie podasz `--pace` ani `--concept`, poprawka odziedziczy zapisane tempo i koncepcję. Wynik zapisze po jawnym `--execute`.
+Notatki są opcjonalne. `--facts` przyjmuje zarówno dotychczasowe `fakty.md` z `[F1]`, jak i zwykłe zdania/akapity; jeśli nie podano pliku, etap może działać bez notatek. Model nie może wyprowadzać nazw miejsc, imion ani faktów ze zdjęć. Jawne odpowiedzi w `--answers`, informacje w `--feedback` i notatki użytkownika są zaufanymi wskazówkami — mogą podawać imiona lub nazwy miejsc także bez osobnego pliku `--facts`. Podczas poprawek można podać np. `--feedback "wyrzuć jedzenie, daj więcej gór i mniej patosu"`; AI przerobi istniejący storyboard, zachowując pozostałe wybory. Jeśli nie podasz `--pace` ani `--concept`, poprawka odziedziczy zapisane tempo i koncepcję. Wynik zapisze po jawnym `--execute`.
 
 Liczbę scen kontrolują `min_scenes` i `max_scenes` w `config.yaml` (domyślnie 25–35; bezpieczne maksimum 65); opcje `--min-scenes` i `--max-scenes` pozwalają testować różne długości z tej samej puli zdjęć. `--pace` przyjmuje `spokojne`, `naturalne` (domyślne) lub `dynamiczne` i jest zapisywane w `storyboard.json`. Tempo wpływa na sugerowany czas scen i domyślny czas przejścia renderera; dodaj `render.transition_s` do konfiguracji tylko wtedy, gdy chcesz jawnie zablokować własny czas przejścia.
 

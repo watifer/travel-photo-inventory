@@ -47,10 +47,11 @@ VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
 STORY_CONCEPTS_SCHEMA = "story-concepts-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Gdy notatek brakuje, absolutnie nie wymyślaj nazw miejsc, imion ani faktów: opowiadaj wyłącznie o tym, co rzeczywiście widać. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie "" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; przykład: scena A „Ruszyliśmy za światłami, nie wiedząc jeszcze, że…”; scena B „…prowadzą prosto do najlepszego widoku dnia.” Nie nadużywaj mostów. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów spoza tego, co widać. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie "" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; przykład: scena A „Ruszyliśmy za światłami, nie wiedząc jeszcze, że…”; scena B „…prowadzą prosto do najlepszego widoku dnia.” Nie nadużywaj mostów. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
 
 CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
 
@@ -389,6 +390,7 @@ def run_describe(
     client: Any | None = None,
     sleep=time.sleep,
     stream: TextIO | None = None,
+    progress_callback: Any | None = None,
 ) -> dict[str, Any]:
     output = stream or sys.stdout
     slug = safe_project_id(project_id)
@@ -434,6 +436,8 @@ def run_describe(
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
     batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
+    if progress_callback is not None:
+        progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
     request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
     api_calls = 0
 
@@ -510,11 +514,13 @@ def run_describe(
                 detail = f"; {'; '.join(last_diagnostics)}" if last_diagnostics else ""
                 print(f"Ostrzeżenie: pominięto zdjęcie {missing_id} po 2 próbach{detail}.", file=output)
 
-        print(
+        progress_message = (
             f"Zapisano partię {batch_number}/{len(batches)} "
-            f"({len(completed)}/{len(selected)} wybranych zdjęć; w projekcie: {len(photos)}).",
-            file=output,
+            f"({len(completed)}/{len(selected)} wybranych zdjęć; w projekcie: {len(photos)})."
         )
+        print(progress_message, file=output)
+        if progress_callback is not None:
+            progress_callback(len(completed), len(selected), progress_message)
     return {
         "dry_run": False,
         "completed_count": len(completed),
@@ -575,6 +581,11 @@ def _print_storyboard_plan(
     force: bool,
     execute: bool,
     stream: TextIO,
+    user_context: bool = False,
+    ordering_mode: str = "auto",
+    focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    narrator_voice: str = "impersonal",
 ) -> None:
     if execute:
         print("TRYB EXECUTE — jawnie zezwolono na wywołanie Gemini API dla tego etapu.", file=stream)
@@ -590,8 +601,12 @@ def _print_storyboard_plan(
     fact_ids = ", ".join(sorted(facts.ids)) or "brak identyfikatorów [F#]"
     if facts.text:
         print(f"Notatki/fakty: {len(facts.text)} znaków; dostępne identyfikatory faktów: {fact_ids}.", file=stream)
+    elif user_context:
+        print("Brak pliku --facts; wykorzystane zostaną jawne odpowiedzi i uwagi użytkownika.", file=stream)
     else:
         print("Notatki użytkownika: brak; scenariusz ma opierać się wyłącznie na zdjęciach.", file=stream)
+    print(f"Preferowany układ: {ordering_mode}" + (f" · bohater: {focus_person}" if focus_person else ""), file=stream)
+    print(f"Narracja: {narrator_mode} → {narrator_voice} · {_narrator_guidance(narrator_voice)}", file=stream)
     print(f"Zdjęcia/vision_notes: {len(vision_notes)}.", file=stream)
     for index, photo in enumerate(vision_notes, start=1):
         print(f"  [{index}/{len(vision_notes)}] {json.dumps(photo, ensure_ascii=False)}", file=stream)
@@ -618,7 +633,13 @@ def _story_prompt(
     feedback: str | None = None,
     existing_storyboard: dict[str, Any] | None = None,
     moments: dict[str, Any] | None = None,
+    ordering_mode: str = "auto",
+    focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    narrator_voice: str | None = None,
+    participants: str | None = None,
 ) -> str:
+    narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
     pace_guidance = {
         "spokojne": "podpisane 5.5–6.5 s, bez podpisu około 4.5 s, przejście 1.2 s; pełniejsze zdania",
         "naturalne": "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s, przejście 1.0 s",
@@ -635,6 +656,11 @@ def _story_prompt(
         "user_feedback": feedback,
         "existing_storyboard_to_revise": existing_storyboard,
         "pace": pace,
+        "ordering_mode": ordering_mode,
+        "focus_person": focus_person,
+        "narrator_mode": narrator_mode,
+        "narrator_voice": narrator_voice,
+        "people_present": participants or "",
     }
     action = (
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
@@ -645,7 +671,9 @@ def _story_prompt(
         "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
-        "Bez notatek absolutnie nie wymyślaj nazw miejsc, osób ani faktów — opowiadaj wyłącznie o tym, co widać. "
+        "Nazwy miejsc, fakty i kontekst jawnie podane przez użytkownika w answers_to_questions lub user_feedback są wiarygodnymi notatkami i wolno używać ich w podpisach nawet bez facts_md. Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw, osób ani faktów. "
+        "Preferowany układ historii: auto proponuje różne ujęcia chronologiczne, tematyczne i skupione na klimacie/ludziach; chronological trzyma się czasu zdjęć; thematic grupuje tematy; person prowadzi narrację wokół focus_person. Zachowaj wskazaną preferencję. "
+        "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
         'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
         "Kadr bez podpisu trwa krócej. W całym filmie najwyżej 1–2 mosty narracyjne, tylko gdy kolejne zdjęcia naturalnie do siebie pasują; wzorzec: "
@@ -723,6 +751,44 @@ def _vision_notes_with_burst_ids(
     ]
 
 
+NARRATOR_MODES = {"auto", "we", "i", "impersonal"}
+
+
+def _resolve_narrator_mode(narrator_mode: str | None, participants: str | None) -> str:
+    mode = narrator_mode or "auto"
+    if not isinstance(mode, str) or mode not in NARRATOR_MODES:
+        raise AiError("--narrator musi być auto, we, i albo impersonal.")
+    if mode != "auto":
+        return mode
+    names = [part.strip() for part in re.split(r"\s*(?:,|;|&|\+|\bi\b|\boraz\b|\band\b)\s*", participants or "", flags=re.IGNORECASE) if part.strip()]
+    if not names:
+        return "impersonal"
+    return "we" if len(names) >= 2 else "i"
+
+
+def _narrator_guidance(mode: str) -> str:
+    return {
+        "we": "Narruj konsekwentnie w pierwszej osobie liczby mnogiej: my, nas, nam, nasze. Bohatera wskazanego w focus_person nazywaj po imieniu w ramach wspólnej historii; nigdy nie przeskakuj na ja.",
+        "i": "Narruj konsekwentnie w pierwszej osobie liczby pojedynczej: ja, mnie, mój. Nie przechodź na my.",
+        "impersonal": "Prowadź film bezosobowo i filmowo; nie używaj zaimków ja ani my i nie sugeruj osobistego narratora.",
+    }[mode]
+
+
+def _validate_story_preferences(ordering_mode: str, focus_person: str | None) -> tuple[str, str | None]:
+    if ordering_mode not in ORDERING_MODES:
+        raise AiError("--ordering musi być auto, chronological, thematic albo person.")
+    if focus_person is not None:
+        focus_person = focus_person.strip()
+        if len(focus_person) > 240 or _contains_private_location_data(focus_person):
+            raise AiError("--focus-person jest za długi albo zawiera współrzędne/ścieżkę.")
+        focus_person = focus_person or None
+    if ordering_mode == "person" and not focus_person:
+        # Person mode remains usable without a name; AI can infer a recurring
+        # visible subject but must not invent identities.
+        return ordering_mode, None
+    return ordering_mode, focus_person
+
+
 def _validate_concepts(response: dict[str, Any]) -> dict[str, Any]:
     questions = response.get("questions")
     concepts = response.get("concepts")
@@ -753,6 +819,10 @@ def run_concepts(
     facts_path: str | Path | None = None,
     config_path: str | Path | None = None,
     project_dir: str | Path | None = None,
+    ordering_mode: str = "auto",
+    focus_person: str | None = None,
+    narrator_mode: str = "auto",
+    participants: str | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -760,6 +830,10 @@ def run_concepts(
     stream: TextIO | None = None,
 ) -> dict[str, Any]:
     output = stream or sys.stdout
+    ordering_mode, focus_person = _validate_story_preferences(ordering_mode, focus_person)
+    if participants is not None and (not isinstance(participants, str) or len(participants) > 180):
+        raise AiError("Pole Kto był ma nieprawidłowy lub przekracza 180 znaków.")
+    narrator_voice = _resolve_narrator_mode(narrator_mode, participants)
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
     _manifest, all_photos = _read_manifest(slug, folder)
@@ -780,6 +854,16 @@ def run_concepts(
     request_payload = {
         "user_notes": facts.text,
         "vision_notes": vision_notes,
+        "ordering_mode": ordering_mode,
+        "focus_person": focus_person,
+        "narrator_mode": narrator_mode,
+        "narrator_voice": narrator_voice,
+        "people_present": participants or "",
+        "narrator_guidance": _narrator_guidance(narrator_voice),
+        "ordering_guidance": (
+            "Zaproponuj 3 różne ujęcia: chronologiczne, tematyczne oraz skupione na klimacie/ludziach."
+            if ordering_mode == "auto" else f"Preferuj układ {ordering_mode} i różnicuj same koncepcje narracyjne."
+        ),
         "moments": _moments_prompt_data(
             moments_document,
             {photo["photo_id"] for photo in photos},
@@ -952,6 +1036,10 @@ def run_storyboard(
     answers: str | None = None,
     feedback: str | None = None,
     pace: str | None = None,
+    ordering_mode: str | None = None,
+    focus_person: str | None = None,
+    narrator_mode: str | None = None,
+    participants: str | None = None,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -986,6 +1074,23 @@ def run_storyboard(
             raise AiError("--feedback wymaga istniejącego, prawidłowego storyboard.json.") from exc
         if not isinstance(existing_storyboard, dict) or not isinstance(existing_storyboard.get("scenes"), list):
             raise AiError("--feedback wymaga istniejącego storyboard.json z listą scen.")
+
+    if ordering_mode is None:
+        inherited_ordering = existing_storyboard.get("ordering_mode") if feedback_text and existing_storyboard else None
+        ordering_mode = inherited_ordering if inherited_ordering in ORDERING_MODES else "auto"
+    if focus_person is None and feedback_text and existing_storyboard and ordering_mode == "person":
+        saved_focus = existing_storyboard.get("focus_person")
+        focus_person = saved_focus if isinstance(saved_focus, str) else None
+    ordering_mode, focus_person = _validate_story_preferences(ordering_mode, focus_person)
+    if narrator_mode is None:
+        inherited_narrator = existing_storyboard.get("narrator_mode") if feedback_text and existing_storyboard else None
+        narrator_mode = inherited_narrator if inherited_narrator in NARRATOR_MODES else "auto"
+    if participants is None and feedback_text and existing_storyboard:
+        saved_participants = existing_storyboard.get("participants")
+        participants = saved_participants if isinstance(saved_participants, str) else None
+    if participants is not None and (not isinstance(participants, str) or len(participants) > 180):
+        raise AiError("Pole Kto był ma nieprawidłowy lub przekracza 180 znaków.")
+    narrator_voice = _resolve_narrator_mode(narrator_mode, participants)
 
     effective_concept = concept
     if feedback_text and effective_concept is None and existing_storyboard is not None:
@@ -1051,6 +1156,11 @@ def run_storyboard(
         force=force or bool(feedback_text),
         execute=execute,
         stream=output,
+        user_context=bool(answer_text or feedback_text),
+        ordering_mode=ordering_mode,
+        focus_person=focus_person,
+        narrator_mode=narrator_mode,
+        narrator_voice=narrator_voice,
     )
     print(f"Tempo: {selected_pace}.", file=output)
     if not execute:
@@ -1086,6 +1196,11 @@ def run_storyboard(
         feedback=feedback_text or None,
         existing_storyboard=existing_storyboard,
         moments=moments,
+        ordering_mode=ordering_mode,
+        focus_person=focus_person,
+        narrator_mode=narrator_mode,
+        narrator_voice=narrator_voice,
+        participants=participants,
     )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
@@ -1105,6 +1220,11 @@ def run_storyboard(
     )
     storyboard["pace"] = selected_pace
     storyboard["concept_id"] = effective_concept
+    storyboard["ordering_mode"] = ordering_mode
+    storyboard["focus_person"] = focus_person
+    storyboard["narrator_mode"] = narrator_mode
+    storyboard["narrator_voice"] = narrator_voice
+    storyboard["participants"] = participants or ""
     if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)
