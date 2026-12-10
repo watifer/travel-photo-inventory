@@ -177,6 +177,44 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app._project_dir("../outside")
 
+    def test_alternative_query_searches_notes_folder_tags_and_filenames_without_changing_burst_group(self):
+        extra_ids = [f"{number:012d}" for number in range(3, 7)]
+        manifest = self.app._manifest(self.project)
+        paths = ["generic/vision.jpg", "generic/tag.jpg", "Różowe-auto/filename.jpg", "generic/vision-twin.jpg"]
+        tags = [["generic"], ["różowe auta"], ["generic"], ["generic"]]
+        for index, (photo_id, relative_path, folder_tags) in enumerate(zip(extra_ids, paths, tags), start=3):
+            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({
+                "photo_id": photo_id, "relative_path": relative_path,
+                "preview_path": f"previews/{photo_id}.jpg", "taken_at": None,
+                "folder_tags": folder_tags,
+            })
+        self.write_json("manifest.json", manifest)
+        self.write_json("moments.json", {"episodes": [
+            {"moment_id": "base", "photo_ids": self.ids, "alternatives": {self.ids[0]: [self.ids[1]]}},
+            {"moment_id": "vision", "bursts": [{"burst_id": "vision-burst", "photo_ids": [extra_ids[0], extra_ids[3]]}]},
+            {"moment_id": "tags", "bursts": [{"burst_id": "tags-burst", "photo_ids": [extra_ids[1]]}]},
+            {"moment_id": "filename", "bursts": [{"burst_id": "filename-burst", "photo_ids": [extra_ids[2]]}]},
+        ]})
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": extra_ids[0], "vision_notes": "Różowy samochód podczas wyjazdu."},
+            {"photo_id": extra_ids[3], "vision_notes": "Różowy samochód podczas wyjazdu."},
+        ]})
+        default_status, _type, default_body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
+        empty_status, _type, empty_body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}?query=")
+        self.assertEqual((default_status, empty_status), (200, 200))
+        default_response, empty_response = json.loads(default_body), json.loads(empty_body)
+        self.assertEqual(default_response, empty_response, "An empty query must preserve the automatic recommendations")
+
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}?query=r%C3%B3%C5%BCowe%20auto")
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
+        result_ids = {photo["photo_id"] for photo in response["similar_photos"]}
+        self.assertEqual(result_ids, set(extra_ids[:3]))
+        self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
+        self.assertFalse(set(self.ids) & result_ids)
+
     def test_alternatives_require_explicit_description_and_limit_to_one_per_burst(self):
         extra_ids = ["000000000003", "000000000004", "000000000005"]
         manifest = self.app._manifest(self.project)
@@ -250,6 +288,10 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("alt-panel-head", html)
         self.assertIn("Ten sam moment", html)
         self.assertIn("Podobny temat / kadr", html)
+        self.assertIn("alt-search", html)
+        self.assertIn("Opcjonalnie wpisz słowo lub hasło", html)
+        self.assertIn("Wyczyść", html)
+        self.assertIn("query=", html)
         self.assertIn("max-height:92vh", html)
         self.assertIn("max-height:62vh", html)
         self.assertIn("Zamknij alternatywy", html)
@@ -485,6 +527,12 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Czy na pewno usunąć Scenę", script)
         self.assertNotIn("Odśwież podgląd", html)
         self.assertIn("Masz już ułożony scenariusz — czy zastąpić go nowym?", script)
+        self.assertIn("AI może poprawić same podpisy, zmienić styl lub humor", html)
+        self.assertIn("podmienić albo usunąć sceny", html)
+        self.assertIn("zachować obecne zdjęcia i zmienić tylko teksty", html)
+        self.assertIn('id="feedbackText" class="feedback-prompt" rows="5"', html)
+        self.assertIn("min-height:120px;resize:vertical", html)
+        self.assertIn("Przykłady: Zachowaj zdjęcia, popraw tylko podpisy.", html)
         image_status, image_type, image = self.request(f"/api/projects/{self.project_id}/preview/{self.ids[0]}")
         self.assertEqual((image_status, image_type), (200, "image/jpeg"))
         self.assertTrue(image)
