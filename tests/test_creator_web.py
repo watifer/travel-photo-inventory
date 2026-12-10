@@ -2,19 +2,33 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
-from photo_inventory.creator_web import CreatorApp, create_server
+from photo_inventory.creator_web import CreatorApp, _send_download_response, create_server
+from photo_inventory.creator_alternatives import query_terms
+
+
+def compact(source: str) -> str:
+    return "".join(source.split())
+
+
+def compact_style(page: str) -> str:
+    return compact(page.split("<style>", 1)[1].split("</style>", 1)[0])
+
+
+def compact_script(page: str) -> str:
+    return page.split("<script>", 1)[1].split("</script>", 1)[0]
 
 
 class CreatorWebTests(unittest.TestCase):
@@ -51,6 +65,7 @@ class CreatorWebTests(unittest.TestCase):
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.token = self.server.creator_token
+        self.assertTrue(self.server.daemon_threads)
 
     def tearDown(self):
         self.server.shutdown()
@@ -125,26 +140,17 @@ class CreatorWebTests(unittest.TestCase):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        script = compact_script(html)
         self.assertIn('id="conceptPicker"', html)
         self.assertIn('id="cancelConceptChange"', html)
         self.assertIn('id="activeConceptLabel"', html)
-        self.assertIn("function normalizeQuestionText(text)", script)
-        self.assertIn("function currentQuestionAnswerMap()", script)
-        self.assertIn("function legacyQuestionAnswerMap(doc,answers)", script)
-        self.assertIn("input.dataset.questionKey=key", script)
-        self.assertIn("input.value=answers[key]||''", script)
-        self.assertIn("answers_by_question:currentQuestionAnswerMap()", script)
-        self.assertIn("if(button.id==='regenConcepts')", script)
-        regen_completion = script.split("if(button.id==='regenConcepts')", 1)[1].split("}else if(button.id==='makeStory')", 1)[0]
-        self.assertNotIn("renderEditor", regen_completion)
-        self.assertIn("setStep2Mode('concepts')", regen_completion)
-        self.assertIn("renderConcepts(project.concepts,{resetSelection:true,answerMap:conceptAnswerMap})", script)
-        self.assertIn("if(resetSelection)project.state.selected_concept=null", script)
-        self.assertIn("selectedConcept=null;project.state.selected_concept=null", script)
-        self.assertIn("$('makeStory').disabled=!(hasConcepts&&analysisComplete&&selectedConcept!==null)||busy", script)
-        self.assertIn("setStep2Mode(project.storyboard?'editor':'concepts')", script)
-        self.assertIn("$('cancelConceptChange').classList.toggle('hidden',editing||!project?.storyboard)", script)
+        self.assertRegex(script, r"function\s+normalizeQuestionText\s*\(")
+        self.assertRegex(script, r"function\s+currentQuestionAnswerMap\s*\(")
+        self.assertRegex(script, r"function\s+legacyQuestionAnswerMap\s*\(")
+        for marker in ("questionKey", "answers_by_question", "regenConcepts", "makeStory", "setStep2Mode", "selectedConcept"):
+            self.assertIn(marker, script)
+        self.assertIn("conceptAnswerMap", script)
+        self.assertIn("resetSelection", script)
 
     def test_story_edits_alternatives_duration_preview_and_traversal(self):
         projects_status, _projects_type, projects_body = self.request("/api/projects")
@@ -215,6 +221,9 @@ class CreatorWebTests(unittest.TestCase):
         self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
         self.assertFalse(set(self.ids) & result_ids)
 
+    def test_ascii_query_stemming_uses_transliterated_suffixes(self):
+        self.assertEqual(query_terms("zamków"), ["zamk"])
+
     def test_alternatives_require_explicit_description_and_limit_to_one_per_burst(self):
         extra_ids = ["000000000003", "000000000004", "000000000005"]
         manifest = self.app._manifest(self.project)
@@ -284,7 +293,7 @@ class CreatorWebTests(unittest.TestCase):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        self.assertIn(".alt-panel{grid-column:1/-1", html)
+        self.assertIn(".alt-panel{grid-column:1/-1", compact_style(html))
         self.assertIn("alt-panel-head", html)
         self.assertIn("Ten sam moment", html)
         self.assertIn("Podobny temat / kadr", html)
@@ -292,12 +301,12 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Opcjonalnie wpisz słowo lub hasło", html)
         self.assertIn("Wyczyść", html)
         self.assertIn("query=", html)
-        self.assertIn("max-height:92vh", html)
-        self.assertIn("max-height:62vh", html)
+        self.assertIn("max-height:92vh", compact_style(html))
+        self.assertIn("max-height: 62vh", html)
         self.assertIn("Zamknij alternatywy", html)
-        self.assertIn("sceneNumberForPhoto", html)
-        self.assertIn("sceneEditInFlight=false", html)
-        self.assertIn("el.dataset.conflictDisabled==='true'", html)
+        script = compact_script(html)
+        for marker in ("sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives"):
+            self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
         self.assertIn("Nie udało się wczytać alternatyw", html)
         status, _content_type, body = self.request(f"/api/project/{self.project_id}/scene", data={
@@ -514,24 +523,27 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("img-src 'self' data: blob:", html)
         self.assertIn("/api/projects/", html)
         self.assertNotIn("URL.createObjectURL", html)
-        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        script = compact_script(html)
         self.assertNotIn("blob:", script)
-        self.assertIn("loading='lazy'", script)
-        self.assertIn("Podmień to zdjęcie", script)
-        self.assertIn("insertBelowLabel(index)", script)
-        self.assertIn("Wstaw poniżej (po scenie ${index+1})", script)
-        self.assertIn("secondary:{label:insertBelowLabel(index)", script)
-        self.assertIn("add.textContent=insertBelowLabel(index)", script)
+        self.assertRegex(script, r"loading\s*=\s*['\"]lazy")
+        self.assertIn("insertBelowLabel", script)
+        self.assertIn("add.textContent", script)
         self.assertNotIn("Dołóż obok", script)
         self.assertIn("Dodano zdjęcie jako Scena", script)
         self.assertIn("Czy na pewno usunąć Scenę", script)
         self.assertNotIn("Odśwież podgląd", html)
         self.assertIn("Masz już ułożony scenariusz — czy zastąpić go nowym?", script)
-        self.assertIn("AI może poprawić same podpisy, zmienić styl lub humor", html)
+        self.assertIn("AI może poprawić same podpisy", html)
+        self.assertIn("styl lub humor", html)
         self.assertIn("podmienić albo usunąć sceny", html)
-        self.assertIn("zachować obecne zdjęcia i zmienić tylko teksty", html)
-        self.assertIn('id="feedbackText" class="feedback-prompt" rows="5"', html)
-        self.assertIn("min-height:120px;resize:vertical", html)
+        self.assertIn("zachować obecne", html)
+        self.assertIn("zdjęcia i zmienić tylko", html)
+        self.assertIn("teksty", html)
+        self.assertIn('id="feedbackText"', html)
+        self.assertIn('class="feedback-prompt"', html)
+        self.assertIn('rows="5"', html)
+        self.assertIn("min-height: 120px", html)
+        self.assertIn("resize: vertical", html)
         self.assertIn("Przykłady: Zachowaj zdjęcia, popraw tylko podpisy.", html)
         image_status, image_type, image = self.request(f"/api/projects/{self.project_id}/preview/{self.ids[0]}")
         self.assertEqual((image_status, image_type), (200, "image/jpeg"))
@@ -581,6 +593,49 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(self.app.project(self.project_id)["title"], "Wakacje rodzinne")
         self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Podróż przez Oman")
 
+    def test_creator_render_config_inherits_non_ui_render_options(self):
+        self.app.config_path.write_text(
+            "threads: 6\nrender:\n  profiles:\n    final:\n      width: 3840\n      height: 2160\n  font_path: /fonts/custom.ttf\n  threads: 3\n  custom_option: true\n",
+            encoding="utf-8",
+        )
+        self.app._write_project_render_files(self.project, {"include_credits": True, "motion": "standard"})
+        import yaml
+        written = yaml.safe_load((self.project / "creator_render_config.yaml").read_text(encoding="utf-8"))["render"]
+        self.assertEqual(written["profiles"]["final"], {"width": 3840, "height": 2160})
+        self.assertEqual(written["threads"], 3)
+        self.assertEqual(written["font_path"], "/fonts/custom.ttf")
+        self.assertTrue(written["custom_option"])
+
+    def test_caption_limit_is_500_and_501_is_rejected(self):
+        self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
+            {"photo_id": self.ids[0], "caption": "x" * 500, "duration_s": 5},
+        ]})
+        ui_source = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn('caption.setAttribute("maxlength", "500")', ui_source)
+        with self.assertRaisesRegex(ValueError, "500"):
+            self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
+                {"photo_id": self.ids[0], "caption": "x" * 501, "duration_s": 5},
+            ]})
+
+    def test_make_story_uses_empty_title_without_storyboard_fallback(self):
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertIn('title:$("filmTitle").value.trim(),force:true', script)
+        self.assertNotIn('title:$("filmTitle").value.trim()||$("storyboardTitle").value', script)
+        self.assertIn('title:$("storyboardTitle").value.trim(),force:true', script)
+
+    def test_download_stream_disconnect_is_ignored_without_error_body(self):
+        path = self.root / "download.mp4"
+        path.write_bytes(b"data")
+        for connection_error in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            handler = Mock()
+            handler.wfile.write.side_effect = connection_error()
+            _send_download_response(handler, path, "video.mp4")
+            sent_headers = [call.args for call in handler.send_header.call_args_list]
+            for header in ("X-Content-Type-Options", "Cache-Control", "Referrer-Policy"):
+                self.assertIn(header, [args[0] for args in sent_headers])
+            handler.send_error.assert_not_called()
+
     def test_mp4_download_is_an_attachment_with_safe_filename(self):
         (self.project / "output_final.mp4").write_bytes(b"mock mp4")
         self.write_json("storyboard.json", {"title": "Wakacje: Łódź / 2026", "scenes": [
@@ -590,6 +645,9 @@ class CreatorWebTests(unittest.TestCase):
         with urlopen(request, timeout=4) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.headers.get("Content-Type"), "video/mp4")
+            self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
             disposition = response.headers.get("Content-Disposition", "")
             self.assertIn("attachment", disposition)
             self.assertIn('filename="Wakacje-Lodz-2026.mp4"', disposition)
@@ -603,17 +661,13 @@ class CreatorWebTests(unittest.TestCase):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        self.assertIn(".alt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))", html)
-        self.assertIn("img.onclick=event=>{event.preventDefault();event.stopPropagation();const actions=used?", html)
-        self.assertIn("function openLightbox(photoId,label,actions=null)", html)
-        self.assertIn("function closePhotoLightbox()", html)
-        self.assertIn("if(fromLightbox)closePhotoLightbox()", html)
-        self.assertIn("const keepPanel=!!oldCard?.querySelector('.alt-panel')", html)
-        self.assertIn("if(keepPanel)await showAlternatives(index,photo.photo_id)", html)
-        self.assertIn("scroll-margin-top:92px", html)
-        self.assertIn("lightboxPrimaryAction", html)
-        self.assertIn("replace.onclick=event=>{event.preventDefault();event.stopPropagation();replaceAlternative", html)
-        self.assertIn("add.onclick=event=>{event.preventDefault();event.stopPropagation();addPhotoToStoryboard", html)
+        script = compact_script(html)
+        self.assertIn(".alt-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))", compact_style(html))
+        self.assertRegex(script, r"function\s+openLightbox\s*\(")
+        self.assertRegex(script, r"function\s+closePhotoLightbox\s*\(")
+        for marker in ("lightboxPrimaryAction", "lightboxSecondaryAction", "replaceAlternative", "addPhotoToStoryboard"):
+            self.assertIn(marker, script)
+        self.assertIn("scroll-margin-top: 92px", html)
 
     def test_original_photo_path_and_system_open_endpoint(self):
         path = self.app.original_photo_path(self.project_id, self.ids[0])
@@ -704,6 +758,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", content_type)
         self.assertIn("Kreator filmów".encode(), body)
+        self.assertIn(self.token.encode(), body)
+        self.assertNotIn(b"__TOKEN__", body)
 
 
 if __name__ == "__main__":

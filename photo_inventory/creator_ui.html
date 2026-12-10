@@ -1,0 +1,2714 @@
+<!doctype html>
+<html lang="pl">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Kreator filmów z podróży</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #243047;
+        --muted: #64748b;
+        --line: #dbe3ea;
+        --paper: #fff;
+        --bg: #f5f3ee;
+        --accent: #246b66;
+        --accent2: #d28755;
+        --soft: #e8f1ee;
+        --warn: #8a5b12;
+        --bad: #a33333;
+        --shadow: 0 8px 28px #293a5012;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font:
+          15px/1.5 system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      header {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 14px max(18px, calc((100vw - 1120px) / 2));
+        background: #fff;
+        border-bottom: 1px solid var(--line);
+      }
+      h1 {
+        font-size: 1.25rem;
+        margin: 0;
+      }
+      h2 {
+        font-size: 1.25rem;
+        margin: 0 0 12px;
+      }
+      h3 {
+        font-size: 1rem;
+        margin: 0 0 8px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .mark {
+        width: 38px;
+        height: 38px;
+        border-radius: 13px;
+        background: var(--soft);
+        display: grid;
+        place-items: center;
+        font-size: 1.25rem;
+      }
+      .sub {
+        font-size: 0.86rem;
+        color: var(--muted);
+      }
+      main {
+        max-width: 1120px;
+        padding: 22px 18px 64px;
+        margin: auto;
+      }
+      .card {
+        background: var(--paper);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        padding: 18px;
+        margin: 0 0 16px;
+        box-shadow: var(--shadow);
+      }
+      .row {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 12px;
+      }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        min-width: 0;
+        margin: 10px 0;
+      }
+      .field label {
+        font-weight: 650;
+        font-size: 0.9rem;
+      }
+      .field input,
+      .field textarea,
+      .field select,
+      .scene-caption,
+      .scene-time {
+        font: inherit;
+        color: var(--ink);
+        border: 1px solid #b9c6d2;
+        border-radius: 9px;
+        padding: 10px;
+        background: white;
+        min-width: 0;
+        width: 100%;
+      }
+      .field textarea {
+        min-height: 92px;
+        resize: vertical;
+      }
+      .help {
+        color: var(--muted);
+        font-size: 0.86rem;
+        margin: 6px 0;
+      }
+      .btn {
+        font: inherit;
+        font-weight: 700;
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 15px;
+        background: var(--accent);
+        color: #fff;
+        cursor: pointer;
+      }
+      .btn:hover {
+        filter: brightness(0.95);
+      }
+      .btn.secondary {
+        background: #eaf0f3;
+        color: var(--ink);
+        border: 1px solid var(--line);
+      }
+      .btn.ghost {
+        background: transparent;
+        border: 1px solid var(--line);
+        color: var(--ink);
+      }
+      .btn.warn {
+        background: #9a5b3b;
+      }
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      .large {
+        font-size: 1.1rem;
+        padding: 14px 20px;
+      }
+      .pill {
+        border-radius: 999px;
+        background: var(--soft);
+        color: #27524e;
+        padding: 4px 10px;
+        font-size: 0.82rem;
+        font-weight: 700;
+      }
+      .hidden {
+        display: none !important;
+      }
+      .section-title {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 10px;
+      }
+      .project-grid,
+      .concept-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+        gap: 12px;
+      }
+      .project-card,
+      .concept-card,
+      .choice {
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        background: #fff;
+        padding: 12px;
+        cursor: pointer;
+      }
+      .project-card:hover,
+      .concept-card:hover,
+      .choice:hover {
+        border-color: var(--accent);
+      }
+      .project-cover {
+        height: 120px;
+        width: 100%;
+        object-fit: cover;
+        background: #e7e9e4;
+        border-radius: 9px;
+      }
+      .project-title {
+        font-weight: 750;
+        margin: 7px 0 2px;
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+      .choice {
+        flex: 1;
+        min-width: 140px;
+        text-align: center;
+      }
+      .choice.selected,
+      .concept-card.selected {
+        border: 2px solid var(--accent);
+        background: #f3faf7;
+      }
+      .progress-track {
+        height: 12px;
+        background: #e8edf0;
+        border-radius: 99px;
+        overflow: hidden;
+        margin: 9px 0;
+      }
+      .progress-bar {
+        height: 100%;
+        width: 0;
+        background: linear-gradient(90deg, #438d79, #d79b60);
+        transition: width 0.25s;
+      }
+      .progress-bar.indeterminate {
+        width: 35% !important;
+        animation: progress-move 1s ease-in-out infinite alternate;
+      }
+      @keyframes progress-move {
+        from {
+          transform: translateX(-90%);
+        }
+        to {
+          transform: translateX(290%);
+        }
+      }
+      .notice {
+        border-radius: 10px;
+        padding: 10px 12px;
+        background: #f7f2e7;
+        color: #72531b;
+        margin: 10px 0;
+      }
+      .steps {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 14px;
+      }
+      .step {
+        padding: 7px 10px;
+        background: #e9ecea;
+        border: 0;
+        border-radius: 8px;
+        font: inherit;
+        font-size: 0.85rem;
+        cursor: pointer;
+      }
+      .step:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .step.active {
+        background: var(--accent);
+        color: white;
+      }
+      .scene-card {
+        display: grid;
+        grid-template-columns: 155px minmax(0, 1fr);
+        gap: 12px;
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        padding: 11px;
+        margin: 10px 0;
+        background: #fff;
+        scroll-margin-top: 92px;
+      }
+      .scene-thumb {
+        width: 155px;
+        height: 125px;
+        object-fit: contain;
+        background: #e8ebee;
+        border-radius: 8px;
+      }
+      .scene-actions {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 8px;
+      }
+      .scene-actions .btn {
+        padding: 6px 9px;
+        font-size: 0.85rem;
+      }
+      .alt-panel {
+        grid-column: 1/-1;
+        min-width: 0;
+        border: 2px solid #a9c9c2;
+        border-radius: 12px;
+        padding: 12px;
+        background: #f7fcfa;
+      }
+      .alt-panel-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 12px;
+        margin-bottom: 10px;
+      }
+      .alt-legend {
+        display: flex;
+        gap: 12px;
+        flex-wrap: wrap;
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+      .alt-legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .legend-dot {
+        width: 12px;
+        height: 12px;
+        border-radius: 4px;
+        display: inline-block;
+      }
+      .legend-dot.same {
+        background: #0e9f91;
+      }
+      .legend-dot.similar {
+        background: #d99316;
+      }
+      .alt-group {
+        border: 2px solid;
+        border-radius: 10px;
+        padding: 10px;
+        margin: 10px 0;
+        background: #fff;
+      }
+      .alt-group.same {
+        border-color: #2aa99d;
+        background: #f1fbf9;
+      }
+      .alt-group.similar {
+        border-color: #d99b2b;
+        background: #fffaf0;
+      }
+      .alt-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+        gap: 10px;
+      }
+      .alt {
+        min-width: 0;
+        border: 1px solid #cbd5df;
+        border-radius: 10px;
+        padding: 8px;
+        background: #fff;
+      }
+      .alt.same {
+        border-color: #76c9bf;
+      }
+      .alt.similar {
+        border-color: #e7bd69;
+      }
+      .alt img {
+        width: 100%;
+        height: 124px;
+        object-fit: contain;
+        background: #e8ebee;
+        border-radius: 7px;
+        cursor: zoom-in;
+      }
+      .alt .btn {
+        display: block;
+        width: 100%;
+        margin-top: 6px;
+      }
+      .alt-badge {
+        display: block;
+        font-size: 0.8rem;
+        font-weight: 700;
+        color: #8b5a05;
+        margin: 5px 0;
+      }
+      .feedback-prompt {
+        display: block;
+        width: 100%;
+        min-height: 120px;
+        resize: vertical;
+        font: inherit;
+        line-height: 1.5;
+        padding: 11px;
+        border: 1px solid #b9c6d2;
+        border-radius: 9px;
+      }
+      .feedback-actions {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 8px;
+      }
+      .alt-group-head {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        flex-wrap: wrap;
+      }
+      .alt-search {
+        display: grid;
+        grid-template-columns: minmax(180px, 1fr) auto;
+        gap: 6px;
+        min-width: min(100%, 420px);
+        flex: 1;
+      }
+      .alt-search input {
+        font: inherit;
+        min-width: 0;
+        padding: 8px 10px;
+        border: 1px solid #b9c6d2;
+        border-radius: 8px;
+      }
+      .alt-search-buttons {
+        display: flex;
+        gap: 6px;
+      }
+      .alt-search-hint {
+        grid-column: 1/-1;
+      }
+      .scene-card.just-added {
+        animation: scene-highlight 2.7s ease-out;
+      }
+      @keyframes scene-highlight {
+        0%,
+        70% {
+          box-shadow: 0 0 0 4px #4c9a68;
+          background: #eaf7ed;
+        }
+        100% {
+          box-shadow: 0 0 0 0 transparent;
+          background: #fff;
+        }
+      }
+      .total {
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+      }
+      .modal {
+        position: fixed;
+        inset: 0;
+        z-index: 30;
+        background: #17203388;
+        display: grid;
+        place-items: center;
+        padding: 15px;
+        overflow-y: auto;
+      }
+      .modal-box {
+        max-width: 640px;
+        width: 100%;
+        max-height: 92vh;
+        min-height: 0;
+        overflow-y: auto;
+        background: white;
+        border-radius: 16px;
+        padding: 20px;
+        box-shadow: var(--shadow);
+      }
+      .modal-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .status {
+        min-height: 1.4em;
+        color: var(--muted);
+        margin: 7px 0;
+      }
+      .status.bad {
+        color: var(--bad);
+      }
+      .status.good {
+        color: var(--accent);
+      }
+      details.more {
+        margin: 14px 0;
+        padding: 10px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      details.more summary {
+        cursor: pointer;
+        font-weight: 700;
+      }
+      .toast {
+        position: fixed;
+        bottom: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 40;
+        background: #233047;
+        color: white;
+        border-radius: 10px;
+        padding: 10px 14px;
+        max-width: 90vw;
+      }
+      .editor-top {
+        position: sticky;
+        top: 68px;
+        z-index: 5;
+        background: #f5f3eef0;
+        padding: 8px 0;
+      }
+      .empty {
+        padding: 20px;
+        text-align: center;
+        color: var(--muted);
+      }
+      @media (max-width: 620px) {
+        header {
+          position: static;
+        }
+        .scene-card {
+          grid-template-columns: 1fr;
+        }
+        .scene-thumb {
+          width: 100%;
+          height: 190px;
+        }
+        .editor-top {
+          position: static;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <div class="mark">✦</div>
+        <div>
+          <h1>Kreator filmów z podróży</h1>
+          <div class="sub">Twoje zdjęcia zostają na tym komputerze</div>
+        </div>
+      </div>
+      <button class="btn secondary" id="settingsBtn">⚙ Ustawienia</button>
+    </header>
+    <main>
+      <div id="notice" class="notice hidden"></div>
+      <div id="landing">
+        <section class="card">
+          <div class="section-title">
+            <div>
+              <h2>Ostatnie projekty</h2>
+              <div class="muted">
+                Wróć do filmu dokładnie w miejscu, w którym skończyłeś.
+              </div>
+            </div>
+            <button class="btn large" id="newBtn">＋ Nowy film</button>
+          </div>
+          <div id="recent" class="project-grid">
+            <div class="empty">Wczytuję projekty…</div>
+          </div>
+        </section>
+        <section class="card hidden" id="newForm">
+          <div class="section-title">
+            <div>
+              <h2>Nowy film</h2>
+              <div class="muted">
+                Wybierz folder. Oryginalne zdjęcia i muzyka są tylko do odczytu.
+              </div>
+            </div>
+            <button class="btn ghost" id="cancelNew">Zamknij</button>
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label>Folder ze zdjęciami</label>
+              <div class="row">
+                <input
+                  id="sourcePath"
+                  placeholder="Wybierz folder lub wklej ścieżkę"
+                /><button class="btn secondary" id="pickSource">
+                  Wybierz…
+                </button>
+              </div>
+            </div>
+            <div class="field">
+              <label>Muzyka (opcjonalnie)</label>
+              <div class="row">
+                <input
+                  id="musicPath"
+                  placeholder="Plik lub folder z muzyką"
+                /><button class="btn secondary" id="pickMusic">Wybierz…</button>
+              </div>
+            </div>
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label for="projectName">Nazwa projektu (na liście)</label
+              ><input
+                id="projectName"
+                maxlength="120"
+                placeholder="np. Wyjazd do Omanu"
+              />
+            </div>
+            <div class="field">
+              <label>Długość filmu</label>
+              <div class="row">
+                <button class="choice" data-length="short">
+                  Krótki<br /><span class="muted"
+                    >~18–25 zdjęć / ~2 min</span
+                  ></button
+                ><button class="choice selected" data-length="standard">
+                  Standardowy<br /><span class="muted"
+                    >~25–35 zdjęć / ~3 min</span
+                  ></button
+                ><button class="choice" data-length="long">
+                  Długi<br /><span class="muted"
+                    >~45–55 zdjęć / ~5 min</span
+                  ></button
+                ><button class="choice" data-length="custom">
+                  Własny<br /><span class="muted">do 65 scen</span>
+                </button>
+              </div>
+              <div id="customScenes" class="grid hidden">
+                <div class="field">
+                  <label for="minScenes">Minimum scen</label
+                  ><input
+                    id="minScenes"
+                    type="number"
+                    min="1"
+                    max="65"
+                    value="25"
+                  />
+                </div>
+                <div class="field">
+                  <label for="maxScenes">Maksimum scen (do 65)</label
+                  ><input
+                    id="maxScenes"
+                    type="number"
+                    min="1"
+                    max="65"
+                    value="35"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label for="pace">Tempo pokazu</label
+              ><select id="pace">
+                <option value="spokojne">Spokojne</option>
+                <option value="naturalne" selected>Naturalne</option>
+                <option value="dynamiczne">Dynamiczne</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ordering">Układ historii</label
+              ><select id="ordering">
+                <option value="auto">Zaskocz mnie</option>
+                <option value="chronological">Chronologicznie</option>
+                <option value="thematic">Tematycznie</option>
+                <option value="person">Wokół wybranej osoby</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="narratorMode">Kto opowiada (podmiot narracji)</label
+              ><select id="narratorMode">
+                <option value="auto">Automatycznie · dopasuj do osób</option>
+                <option value="we">My · pierwsza osoba liczby mnogiej</option>
+                <option value="i">
+                  Ja · pierwsza osoba liczby pojedynczej
+                </option>
+                <option value="impersonal">Bezosobowo / filmowo</option>
+              </select>
+              <div class="help">
+                „Automatycznie” wybiera „my” dla co najmniej dwóch osób, „ja”
+                dla jednej, a przy pustym polu „Kto był” — styl bezosobowy.
+              </div>
+            </div>
+            <div class="field hidden" id="focusWrap">
+              <label for="focusPerson">Kto jest bohaterem?</label
+              ><input
+                id="focusPerson"
+                maxlength="240"
+                placeholder="np. babcia Ania, czerwony plecak"
+              />
+            </div>
+          </div>
+          <div class="field">
+            <label for="notes">Kilka słów o wyjeździe (opcjonalnie)</label
+            ><textarea
+              id="notes"
+              placeholder="Nazwy miejsc, osoby, zabawne sytuacje — zwykły tekst wystarczy."
+            ></textarea>
+          </div>
+          <div class="card" style="box-shadow: none">
+            <h3>Tytuł i napisy końcowe</h3>
+            <div class="grid">
+              <div class="field">
+                <label for="filmTitle"
+                  >Tytuł filmu na planszy początkowej (opcjonalnie)</label
+                ><input
+                  id="filmTitle"
+                  maxlength="120"
+                  placeholder="Puste pole = tytuł wybranej koncepcji"
+                />
+              </div>
+              <div class="field">
+                <label for="subtitle">Podtytuł (opcjonalnie)</label
+                ><input id="subtitle" maxlength="100" placeholder="np. Oman" />
+              </div>
+              <div class="field">
+                <label for="year">Rok / dodatkowy podtytuł (opcjonalnie)</label
+                ><input id="year" maxlength="100" placeholder="np. 2026" />
+              </div>
+            </div>
+            <label class="row"
+              ><input id="includeCredits" type="checkbox" checked /> Pokaż
+              napisy końcowe</label
+            >
+            <div id="creditsFields" class="grid">
+              <div class="field">
+                <label>Kto był</label
+                ><input
+                  id="creditPeople"
+                  maxlength="180"
+                  placeholder="np. Ania i Tomek, albo Ania"
+                />
+              </div>
+              <div class="field">
+                <label>Miejsca / wyprawa</label
+                ><input id="creditPlaces" maxlength="180" />
+              </div>
+              <div class="field">
+                <label>Muzyka / inne</label
+                ><input id="creditOther" maxlength="180" />
+              </div>
+            </div>
+          </div>
+          <details class="more">
+            <summary>Więcej ustawień</summary>
+            <div class="grid">
+              <div class="field">
+                <label>Styl przejść</label
+                ><select id="transitions">
+                  <option value="classic">Klasyczne przenikanie</option>
+                  <option value="mixed" selected>Filmowe mieszane</option>
+                  <option value="dynamic">Dynamiczne</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Ruch kamery Ken Burns</label
+                ><select id="motion">
+                  <option value="soft">Delikatny</option>
+                  <option value="standard" selected>Standardowy</option>
+                  <option value="off">Wyłączony</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Pionowe zdjęcia</label
+                ><select id="portrait">
+                  <option value="blur" selected>Rozmyte tło</option>
+                  <option value="black">Czarne pasy</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Styl napisów</label
+                ><select id="captionStyle">
+                  <option value="cinema" selected>Kinowe bez tła</option>
+                  <option value="adaptive">Dopasowane do jasności</option>
+                  <option value="box">Na ciemnym pasku</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Głośność muzyki</label
+                ><select id="musicVolume">
+                  <option value="0.2">Cicho</option>
+                  <option value="0.4" selected>Standardowo</option>
+                  <option value="0.65">Głośniej</option>
+                </select>
+              </div>
+            </div>
+          </details>
+          <div class="row">
+            <button class="btn large" id="createBtn">
+              Utwórz projekt i przejdź dalej</button
+            ><button class="btn large hidden" id="saveProjectSettings">
+              Zapisz ustawienia projektu
+            </button>
+          </div>
+          <div class="status" id="createStatus"></div>
+        </section>
+      </div>
+      <section class="card hidden" id="workspace">
+        <div class="section-title">
+          <div>
+            <h2 id="projectHeading">Projekt</h2>
+            <div class="muted" id="projectMeta"></div>
+          </div>
+          <button class="btn secondary" id="homeBtn">
+            ← Ostatnie projekty
+          </button>
+        </div>
+        <div id="busyNotice" class="notice hidden" role="status">
+          Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.
+        </div>
+        <nav class="steps">
+          <button type="button" class="step" data-step="1">
+            1 · Zdjęcia i podstawy</button
+          ><button type="button" class="step" data-step="2">
+            2 · Pomysł i scenariusz</button
+          ><button type="button" class="step" data-step="3">
+            3 · Zrób film
+          </button>
+        </nav>
+        <section id="step2">
+          <div class="card" style="box-shadow: none">
+            <div class="section-title">
+              <h3>Analiza zdjęć i pomysły</h3>
+              <button class="btn secondary" id="backToSettings">
+                ← Zmień ustawienia projektu
+              </button>
+            </div>
+            <div class="muted" id="scanSummary"></div>
+            <div class="progress-track">
+              <div class="progress-bar" id="progressBar"></div>
+            </div>
+            <div class="status" id="taskStatus"></div>
+            <div class="row">
+              <button class="btn large" id="prepareBtn">
+                Przeanalizuj zdjęcia i zaproponuj pomysły</button
+              ><button class="btn secondary hidden" id="resumeAnalysisBtn">
+                Wznów analizę
+              </button>
+            </div>
+          </div>
+          <div class="notice hidden" id="selectionInfo"></div>
+          <div class="card" id="conceptPicker" style="box-shadow: none">
+            <div class="section-title">
+              <h3>Pomysły na opowieść</h3>
+              <button class="btn secondary" id="regenConcepts">
+                Wygeneruj inne pomysły
+              </button>
+            </div>
+            <div id="questions"></div>
+            <div id="concepts" class="concept-grid"></div>
+            <div class="row">
+              <button class="btn" id="makeStory" disabled>
+                Ułóż scenariusz</button
+              ><button class="btn ghost hidden" id="cancelConceptChange">
+                Anuluj — wróć do obecnego scenariusza
+              </button>
+            </div>
+          </div>
+          <div id="editor" class="card hidden">
+            <div class="field">
+              <label for="storyboardTitle"
+                >Tytuł filmu na planszy początkowej</label
+              ><input id="storyboardTitle" maxlength="140" />
+            </div>
+            <div class="editor-top row">
+              <div>
+                <b id="activeConceptLabel"></b>
+                <div>
+                  <b id="sceneCount">0 scen</b> ·
+                  <span class="total" id="filmDuration">0:00</span>
+                  przewidywanego filmu
+                </div>
+              </div>
+              <button class="btn secondary" id="backConcepts">
+                Zmień koncepcję / wróć do pomysłów
+              </button>
+            </div>
+            <div id="scenes"></div>
+            <div class="row">
+              <button class="btn secondary" id="addPhoto">
+                ＋ Dodaj dowolne zdjęcie z folderu</button
+              ><button class="btn secondary" id="aiFeedback">
+                Popraw przez AI
+              </button>
+            </div>
+            <div id="photoPicker" class="hidden"></div>
+            <div id="feedbackBox" class="hidden">
+              <p class="help">
+                Opisz, co chcesz zmienić: AI może poprawić same podpisy, zmienić
+                styl lub humor, dopisać podane fakty i nazwy miejsc, a także
+                podmienić albo usunąć sceny. Jeśli chcesz zachować obecne
+                zdjęcia i zmienić tylko teksty, napisz to wprost.
+              </p>
+              <textarea
+                id="feedbackText"
+                class="feedback-prompt"
+                rows="5"
+                placeholder="Przykłady: Zachowaj zdjęcia, popraw tylko podpisy. · Dodaj więcej humoru i skróć teksty. · Dopisz fakt: nocowaliśmy w Sur."
+              ></textarea>
+              <div class="feedback-actions">
+                <button class="btn" id="sendFeedback">Popraw scenariusz</button>
+              </div>
+              <div class="progress-track">
+                <div class="progress-bar" id="feedbackBar"></div>
+              </div>
+              <div class="status" id="feedbackStatus" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+        <section id="step3" class="hidden">
+          <div class="card" style="box-shadow: none">
+            <div class="section-title">
+              <h3>Jakość filmu</h3>
+              <button class="btn secondary" id="backToEditor">
+                ← Wróć do edycji scenariusza i zdjęć
+              </button>
+            </div>
+            <div class="row">
+              <button class="choice selected" data-profile="draft">
+                Szybki<br /><span class="muted"
+                  >Na telefon / WhatsApp · 1080p</span
+                ></button
+              ><button class="choice" data-profile="final">
+                Pełna jakość<br /><span class="muted"
+                  >Na telewizor / YouTube · 1440p</span
+                >
+              </button>
+            </div>
+            <p id="renderSummary"></p>
+            <button class="btn large" id="renderBtn">Generuj film MP4</button>
+            <div class="progress-track">
+              <div class="progress-bar" id="renderBar"></div>
+            </div>
+            <div class="status" id="renderStatus"></div>
+            <div class="row">
+              <button class="btn secondary hidden" id="openVideo">
+                Otwórz film</button
+              ><a class="btn hidden" id="downloadVideo" download
+                >Pobierz film na dysk</a
+              >
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+    <div class="modal hidden" id="settingsModal">
+      <div class="modal-box">
+        <div class="modal-head">
+          <h2>Ustawienia</h2>
+          <button class="btn ghost" id="closeSettings">Zamknij</button>
+        </div>
+        <div class="field">
+          <label for="apiKey">Klucz Gemini API</label
+          ><input
+            id="apiKey"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Wklej klucz, aby zapisać lub zmienić"
+          />
+          <div class="muted" id="keyStatus"></div>
+          <button class="btn ghost" id="clearKey">Usuń zapisany klucz</button>
+        </div>
+        <div class="field">
+          <label>Model dla scenariusza i pomysłów</label
+          ><select id="mainModel">
+            <option value="">Wybierz model…</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Model do opisów zdjęć (Etap A)</label
+          ><select id="visionModel">
+            <option value="">
+              Taki sam jak model główny (zalecane: wybierz Flash Lite dla
+              wyższego limitu)
+            </option>
+          </select>
+          <div class="help">
+            Modele Flash Lite mają zwykle wyższy dzienny limit zapytań. Możesz
+            użyć ich tylko do opisu zdjęć.
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn secondary" id="fetchModels">
+            Pobierz dostępne modele</button
+          ><button class="btn" id="saveSettings">Zapisz ustawienia</button>
+        </div>
+        <div class="status" id="settingsStatus"></div>
+      </div>
+    </div>
+    <div class="toast hidden" id="toast"></div>
+    <div
+      class="modal hidden"
+      id="photoLightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Podgląd zdjęcia"
+    >
+      <div class="modal-box">
+        <div class="modal-head">
+          <h2 id="lightboxTitle">Zdjęcie</h2>
+          <button class="btn ghost" id="closeLightbox">Zamknij</button>
+        </div>
+        <img
+          id="lightboxImage"
+          alt="Powiększone zdjęcie"
+          style="
+            display: block;
+            max-width: 100%;
+            max-height: 62vh;
+            margin: 12px auto;
+            object-fit: contain;
+          "
+        />
+        <div class="row">
+          <button
+            class="btn secondary hidden"
+            id="lightboxPrimaryAction"
+          ></button
+          ><button
+            class="btn secondary hidden"
+            id="lightboxSecondaryAction"
+          ></button
+          ><button class="btn secondary" id="openSystemPhoto">
+            Otwórz w systemowej przeglądarce zdjęć
+          </button>
+        </div>
+      </div>
+    </div>
+    <script>
+      const TOKEN = __TOKEN__;
+      let project = null,
+        selectedConcept = null,
+        modelsJob = null,
+        taskId = null,
+        renderTaskId = null,
+        selectedProfile = "draft",
+        allPhotos = [],
+        sceneEditInFlight = false,
+        step2Mode = "concepts",
+        conceptAnswerMap = {},
+        previousConceptId = null;
+      const $ = (id) => document.getElementById(id);
+      let toastTimer;
+      async function api(path, body = null, method = null) {
+        const response = await fetch(path, {
+          method: method || (body ? "POST" : "GET"),
+          headers: {
+            "X-Creator-Token": TOKEN,
+            ...(body ? { "Content-Type": "application/json" } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+          cache: "no-store",
+        });
+        let result = {};
+        try {
+          result = await response.json();
+        } catch {}
+        if (!response.ok) {
+          const error = new Error(
+            result.error || "Nie udało się wykonać tej czynności.",
+          );
+          error.status = response.status;
+          throw error;
+        }
+        return result;
+      }
+      function toast(text) {
+        $("toast").textContent = text;
+        $("toast").classList.remove("hidden");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3000);
+      }
+      function showNotice(text, action = false) {
+        $("notice").textContent = text;
+        $("notice").classList.remove("hidden");
+        if (action) {
+          const b = document.createElement("button");
+          b.className = "btn secondary";
+          b.textContent = "Otwórz Ustawienia";
+          b.onclick = () => $("settingsModal").classList.remove("hidden");
+          $("notice").append(" ", b);
+        }
+      }
+      function humanError(e) {
+        const text =
+          e.status === 409
+            ? "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu."
+            : e.message || "Wystąpił błąd.";
+        if (text.includes("429") || text.toLowerCase().includes("limit"))
+          showNotice(text, true);
+        else showNotice(text);
+      }
+      function setStep(n) {
+        if (n === 3 && !project?.storyboard) return;
+        document
+          .querySelectorAll(".step")
+          .forEach((s) =>
+            s.classList.toggle("active", s.dataset.step === String(n)),
+          );
+        $("newForm").classList.toggle("hidden", n !== 1);
+        $("step2").classList.toggle("hidden", n !== 2);
+        $("step3").classList.toggle("hidden", n !== 3);
+      }
+      function episodeLabel(n) {
+        const mod100 = n % 100,
+          mod10 = n % 10;
+        return n === 1
+          ? "epizod"
+          : mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)
+            ? "epizody"
+            : "epizodów";
+      }
+      function stageLabel(stage) {
+        return (
+          {
+            scanned: "Zeskanowany",
+            described: "Zdjęcia opisane",
+            concepts: "Pomysły gotowe",
+            storyboard: "Scenariusz gotowy",
+            film: "Film gotowy",
+          }[stage] || "Nowy projekt"
+        );
+      }
+      function updateDownloadLink() {
+        if (project)
+          $("downloadVideo").href =
+            "/api/projects/" +
+            encodeURIComponent(project.project_id) +
+            "/download?profile=" +
+            encodeURIComponent(selectedProfile);
+      }
+      function normalizeModelName(name) {
+        return String(name || "")
+          .trim()
+          .replace(/^models\//, "");
+      }
+      const MUSIC_LEVELS = [0.2, 0.4, 0.65];
+      function normalizeMusicVolume(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n) || n <= 0) return 0.4;
+        return MUSIC_LEVELS.reduce(
+          (best, level) =>
+            Math.abs(level - n) < Math.abs(best - n) ? level : best,
+          MUSIC_LEVELS[0],
+        );
+      }
+      const SAME_MODEL_LABEL =
+        "Taki sam jak model główny (zalecane: wybierz Flash Lite dla wyższego limitu)";
+      function populateModelSelects(currentMain, currentVision, models = []) {
+        const canonicalMain = normalizeModelName(currentMain),
+          canonicalVision = normalizeModelName(currentVision);
+        const prepare = (id, current, items, isVision) => {
+          const select = $(id);
+          select.replaceChildren();
+          const first = document.createElement("option");
+          first.value = "";
+          first.textContent = isVision ? SAME_MODEL_LABEL : "Wybierz model…";
+          select.append(first);
+          const normalized = (items || [])
+            .map((m) => ({
+              name: normalizeModelName(m.name),
+              display_name: m.display_name,
+            }))
+            .filter((m) => m.name);
+          const found = new Set(normalized.map((m) => m.name));
+          if (current && !found.has(current)) {
+            const saved = document.createElement("option");
+            saved.value = current;
+            saved.textContent = `${current} (aktualnie w config.yaml)`;
+            select.append(saved);
+          }
+          for (const model of normalized) {
+            if (
+              select.querySelector(`option[value="${CSS.escape(model.name)}"]`)
+            )
+              continue;
+            const option = document.createElement("option");
+            option.value = model.name;
+            option.textContent = model.display_name
+              ? `${model.name} · ${model.display_name}`
+              : model.name;
+            select.append(option);
+          }
+          select.value = current || "";
+        };
+        prepare("mainModel", canonicalMain, models, false);
+        prepare("visionModel", canonicalVision, models, true);
+      }
+      function syncActions() {
+        if (!project) return;
+        const hasConcepts = !!(
+          project.concepts &&
+          Array.isArray(project.concepts.concepts) &&
+          project.concepts.concepts.length
+        );
+        const completed = Number(project.vision_completed_count || 0),
+          pending = Number(project.vision_pending_count || 0);
+        const resumeNeeded = completed > 0 && pending > 0;
+        const analysisComplete =
+          pending === 0 && completed >= Number(project.selected_count || 0);
+        const busy = !!project.busy || sceneEditInFlight;
+        $("prepareBtn").classList.toggle("hidden", hasConcepts || resumeNeeded);
+        $("resumeAnalysisBtn").classList.toggle(
+          "hidden",
+          hasConcepts || !resumeNeeded,
+        );
+        $("prepareBtn").textContent =
+          pending === 0 && completed > 0
+            ? "Przygotuj pomysły na opowieść"
+            : "Przeanalizuj zdjęcia i zaproponuj pomysły";
+        $("resumeAnalysisBtn").textContent =
+          `Wznów analizę (zostało ${pending} zdjęć)`;
+        $("regenConcepts").classList.toggle(
+          "hidden",
+          !hasConcepts || !analysisComplete,
+        );
+        $("makeStory").disabled =
+          !(hasConcepts && analysisComplete && selectedConcept !== null) ||
+          busy;
+        document.querySelector('[data-step="1"]').disabled = busy;
+        document.querySelector('[data-step="3"]').disabled =
+          !project.storyboard || busy;
+        document.querySelector('[data-step="2"]').disabled = busy;
+        $("busyNotice").classList.toggle("hidden", !busy);
+        document
+          .querySelectorAll(
+            "#newForm input,#newForm select,#newForm textarea,#newForm button",
+          )
+          .forEach((el) => {
+            el.disabled =
+              busy ||
+              (["sourcePath", "pickSource"].includes(el.id) && !!project);
+          });
+        document
+          .querySelectorAll(
+            "#editor input,#editor textarea,#editor button,#conceptPicker button",
+          )
+          .forEach((el) => {
+            el.disabled = busy || el.dataset.conflictDisabled === "true";
+          });
+        $("makeStory").disabled =
+          !(hasConcepts && analysisComplete && selectedConcept !== null) ||
+          busy;
+        ["prepareBtn", "resumeAnalysisBtn", "regenConcepts"].forEach(
+          (id) => ($(id).disabled = busy),
+        );
+        $("renderBtn").disabled = busy;
+        if (busy)
+          $("busyNotice").textContent =
+            "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.";
+        if (completed > 0 && pending > 0)
+          $("taskStatus").textContent =
+            `Zapisano bezpiecznie ${completed} z ${completed + pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`;
+      }
+      async function refreshProjects() {
+        const r = await api("/api/projects", null, "GET");
+        const root = $("recent");
+        root.replaceChildren();
+        if (!r.projects.length) {
+          root.innerHTML =
+            '<div class="empty">Nie ma jeszcze projektów. Kliknij „Nowy film”, aby zacząć.</div>';
+          return;
+        }
+        for (const p of r.projects) {
+          const c = document.createElement("button");
+          c.className = "project-card";
+          c.type = "button";
+          const img = document.createElement("img");
+          img.className = "project-cover";
+          if (p.cover_url) setImage(img, p.cover_url);
+          img.alt = "";
+          const title = document.createElement("div");
+          title.className = "project-title";
+          title.textContent = p.title;
+          const meta = document.createElement("div");
+          meta.className = "muted";
+          meta.textContent = `${p.photo_count} zdjęć · ${stageLabel(p.stage)}`;
+          c.append(img, title, meta);
+          c.onclick = () => openProject(p.project_id);
+          root.append(c);
+        }
+      }
+      function normalizeQuestionText(text) {
+        return String(text || "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLocaleLowerCase("pl");
+      }
+      function currentQuestionAnswerMap() {
+        const map = { ...(project?.state?.answers_by_question || {}) };
+        document
+          .querySelectorAll("#questions input[data-question-key]")
+          .forEach((input) => {
+            const key = input.dataset.questionKey,
+              value = input.value.trim();
+            if (value) map[key] = value;
+            else delete map[key];
+          });
+        return map;
+      }
+      function legacyQuestionAnswerMap(doc, answers) {
+        const map = {},
+          lines = String(answers || "").split("\n");
+        (doc?.questions || []).forEach((question, index) => {
+          const key = normalizeQuestionText(question),
+            value = (lines[index] || "").trim();
+          if (key && value) map[key] = value;
+        });
+        return map;
+      }
+      function questionAnswerText() {
+        return [...document.querySelectorAll("#questions input[data-question]")]
+          .map((input) => {
+            const answer = input.value.trim();
+            return answer ? `${input.dataset.question}: ${answer}` : "";
+          })
+          .filter(Boolean)
+          .join("\n");
+      }
+      function formState() {
+        return {
+          project_name: $("projectName").value.trim(),
+          title: $("filmTitle").value.trim(),
+          source_dir: $("sourcePath").value.trim(),
+          music_path: $("musicPath").value.trim(),
+          notes: $("notes").value,
+          answers: questionAnswerText(),
+          answers_by_question: currentQuestionAnswerMap(),
+          selected_concept: selectedConcept,
+          subtitle: $("subtitle").value.trim(),
+          year: $("year").value.trim(),
+          pace: $("pace").value,
+          ordering_mode: $("ordering").value,
+          focus_person: $("focusPerson").value.trim(),
+          narrator_mode: $("narratorMode").value,
+          duration_preset:
+            document.querySelector("[data-length].selected")?.dataset.length ||
+            "standard",
+          min_scenes: Number($("minScenes").value),
+          max_scenes: Number($("maxScenes").value),
+          include_credits: $("includeCredits").checked,
+          credit_people: $("creditPeople").value.trim(),
+          credit_places: $("creditPlaces").value.trim(),
+          credit_other: $("creditOther").value.trim(),
+          transitions: $("transitions").value,
+          motion: $("motion").value,
+          portrait_background: $("portrait").value,
+          caption_style: $("captionStyle").value,
+          music_volume: normalizeMusicVolume($("musicVolume").value),
+        };
+      }
+      function applyState(s) {
+        $("projectHeading").textContent = s.project_name || project.title;
+        $("pace").value = s.pace || "naturalne";
+        $("ordering").value = s.ordering_mode || "auto";
+        $("focusPerson").value = s.focus_person || "";
+        $("narratorMode").value = s.narrator_mode || "auto";
+        $("focusWrap").classList.toggle(
+          "hidden",
+          $("ordering").value !== "person",
+        );
+        $("notes").value = s.notes || "";
+        $("sourcePath").value = s.source_dir || "";
+        $("musicPath").value = s.music_path || "";
+        $("projectName").value = s.project_name || project.title || "";
+        $("filmTitle").value = s.title || "";
+        $("subtitle").value = s.subtitle || "";
+        $("year").value = s.year || "";
+        $("includeCredits").checked = s.include_credits !== false;
+        $("creditsFields").classList.toggle(
+          "hidden",
+          !$("includeCredits").checked,
+        );
+        $("creditPeople").value = s.credit_people || "";
+        $("creditPlaces").value = s.credit_places || "";
+        $("creditOther").value = s.credit_other || "";
+        $("minScenes").value = s.min_scenes || 25;
+        $("maxScenes").value = s.max_scenes || 35;
+        $("transitions").value = s.transitions || "mixed";
+        $("motion").value = s.motion || "standard";
+        $("portrait").value = s.portrait_background || "blur";
+        $("captionStyle").value = s.caption_style || "cinema";
+        $("musicVolume").value = String(
+          normalizeMusicVolume(s.music_volume ?? 0.4),
+        );
+        document
+          .querySelectorAll("[data-length]")
+          .forEach((b) =>
+            b.classList.toggle(
+              "selected",
+              b.dataset.length === (s.duration_preset || "standard"),
+            ),
+          );
+        updateCustomScenes();
+      }
+      async function openProject(id) {
+        try {
+          project = await api(
+            "/api/project/" + encodeURIComponent(id),
+            null,
+            "GET",
+          );
+          $("landing").classList.add("hidden");
+          $("workspace").classList.remove("hidden");
+          $("workspace").insertBefore($("newForm"), $("step2"));
+          $("createBtn").classList.add("hidden");
+          $("saveProjectSettings").classList.remove("hidden");
+          $("sourcePath").disabled = true;
+          $("pickSource").disabled = true;
+          applyState(project.state || {});
+          $("projectHeading").textContent = project.title;
+          $("projectMeta").textContent =
+            `${project.photo_count} zdjęć · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
+          $("scanSummary").textContent =
+            `Znaleziono ${project.photo_count} zdjęć; wybrano ${project.selected_count} reprezentacji do analizy AI.`;
+          syncActions();
+          if (project.photo_count > 150) {
+            $("selectionInfo").textContent =
+              `Znaleziono ${project.photo_count} zdjęć — automatycznie wybrano ${project.selected_count} najlepszych reprezentacji do analizy AI, pozostałe ${Math.max(0, project.photo_count - project.selected_count)} ujęć jest dostępne jako alternatywy.`;
+            $("selectionInfo").classList.remove("hidden");
+          } else $("selectionInfo").classList.add("hidden");
+          if (project.concepts) renderConcepts(project.concepts);
+          syncActions();
+          if (project.storyboard) renderEditor(project.storyboard);
+          setStep2Mode(project.storyboard ? "editor" : "concepts");
+          document.querySelector('[data-step="3"]').disabled =
+            !project.storyboard;
+          document.querySelector('[data-step="2"]').disabled = false;
+          if (project.stage === "film") {
+            setStep(3);
+            $("renderStatus").textContent = "Film jest gotowy.";
+            $("openVideo").classList.remove("hidden");
+            $("downloadVideo").classList.remove("hidden");
+            updateDownloadLink();
+          } else if (project.stage === "storyboard") {
+            setStep(2);
+            $("editor").classList.remove("hidden");
+          } else setStep(2);
+        } catch (e) {
+          humanError(e);
+        }
+      }
+      async function pick(mode, inputId) {
+        try {
+          const r = await api("/api/dialog", { mode });
+          pollJob(r.job_id, (j) => {
+            if (j.status === "done" && j.result?.path) {
+              $(inputId).value = j.result.path;
+              if (mode === "folder")
+                $("projectName").value =
+                  $("projectName").value || j.result.name || "";
+            } else if (j.status === "error") toast(j.message);
+          });
+        } catch (e) {
+          toast(
+            "Wpisz ścieżkę ręcznie, jeśli okno wyboru nie zadziała: " +
+              e.message,
+          );
+        }
+      }
+      function pollJob(id, callback) {
+        let stopped = false;
+        const run = async () => {
+          if (stopped) return;
+          try {
+            const j = await api(
+              "/api/jobs/" + encodeURIComponent(id),
+              null,
+              "GET",
+            );
+            callback(j);
+            if (j.status === "done" || j.status === "error") return;
+            setTimeout(run, 700);
+          } catch (e) {
+            toast(e.message);
+          }
+        };
+        run();
+        return () => (stopped = true);
+      }
+      $("newBtn").onclick = () => {
+        $("createBtn").classList.remove("hidden");
+        $("saveProjectSettings").classList.add("hidden");
+        $("sourcePath").disabled = false;
+        $("pickSource").disabled = false;
+        $("newForm").classList.remove("hidden");
+        $("newForm").querySelector("h2").textContent = "Nowy film";
+        $("sourcePath").value = "";
+        $("musicPath").value = "";
+        $("projectName").value = "";
+        $("filmTitle").value = "";
+        $("notes").value = "";
+        $("subtitle").value = "";
+        $("year").value = "";
+        $("creditPeople").value = "";
+        $("creditPlaces").value = "";
+        $("creditOther").value = "";
+        $("includeCredits").checked = true;
+        $("includeCredits").dispatchEvent(new Event("change"));
+        $("pace").value = "naturalne";
+        $("focusPerson").value = "";
+        $("narratorMode").value = "auto";
+        $("ordering").value = "auto";
+        $("ordering").dispatchEvent(new Event("change"));
+        $("transitions").value = "mixed";
+        $("motion").value = "standard";
+        $("portrait").value = "blur";
+        $("captionStyle").value = "cinema";
+        $("musicVolume").value = "0.4";
+        $("minScenes").value = 25;
+        $("maxScenes").value = 35;
+        document
+          .querySelectorAll("[data-length]")
+          .forEach((x) =>
+            x.classList.toggle("selected", x.dataset.length === "standard"),
+          );
+        updateCustomScenes();
+        $("sourcePath").focus();
+      };
+      $("cancelNew").onclick = () => {
+        if (project) {
+          setStep(2);
+        } else $("newForm").classList.add("hidden");
+      };
+      $("pickSource").onclick = () => pick("folder", "sourcePath");
+      $("pickMusic").onclick = () => pick("music", "musicPath");
+      $("ordering").onchange = () =>
+        $("focusWrap").classList.toggle(
+          "hidden",
+          $("ordering").value !== "person",
+        );
+      $("includeCredits").onchange = () =>
+        $("creditsFields").classList.toggle(
+          "hidden",
+          !$("includeCredits").checked,
+        );
+      function updateCustomScenes() {
+        const custom =
+          document.querySelector("[data-length].selected")?.dataset.length ===
+          "custom";
+        $("customScenes").classList.toggle("hidden", !custom);
+      }
+      document.querySelectorAll("[data-length]").forEach(
+        (b) =>
+          (b.onclick = () => {
+            document
+              .querySelectorAll("[data-length]")
+              .forEach((x) => x.classList.remove("selected"));
+            b.classList.add("selected");
+            const p = { short: [18, 25], standard: [25, 35], long: [45, 55] }[
+              b.dataset.length
+            ];
+            if (p) {
+              $("minScenes").value = p[0];
+              $("maxScenes").value = p[1];
+            }
+            updateCustomScenes();
+          }),
+      );
+      $("minScenes").onchange = () => {
+        if (Number($("minScenes").value) > 65) $("minScenes").value = 65;
+      };
+      $("maxScenes").onchange = () => {
+        if (Number($("maxScenes").value) > 65) $("maxScenes").value = 65;
+      };
+      async function saveState() {
+        if (!project) return;
+        try {
+          const r = await api(
+            "/api/project/" + encodeURIComponent(project.project_id) + "/state",
+            formState(),
+          );
+          project.state = r.state;
+          return r.state;
+        } catch (e) {
+          toast(e.message);
+          throw e;
+        }
+      }
+      async function persistProjectSettings() {
+        try {
+          const changes = formState();
+          changes.source_dir = project.state.source_dir;
+          const saved = await api(
+            "/api/project/" + encodeURIComponent(project.project_id) + "/state",
+            changes,
+          );
+          project.state = saved.state;
+          project.title = saved.state.project_name || project.title;
+          $("projectHeading").textContent = project.title;
+          $("createStatus").textContent =
+            "Ustawienia zapisane. Opisy zdjęć pozostają gotowe — nie będą analizowane ponownie.";
+          toast("Ustawienia projektu zapisane");
+          return true;
+        } catch (e) {
+          humanError(e);
+          return false;
+        }
+      }
+      document.querySelectorAll(".step").forEach(
+        (button) =>
+          (button.onclick = async () => {
+            const next = Number(button.dataset.step);
+            if (
+              next !== 1 &&
+              project &&
+              !$("newForm").classList.contains("hidden")
+            ) {
+              if (!(await persistProjectSettings())) return;
+            }
+            setStep(next);
+          }),
+      );
+      $("backToSettings").onclick = () => setStep(1);
+      $("backToEditor").onclick = () => setStep(2);
+      $("saveProjectSettings").onclick = async () => {
+        if (await persistProjectSettings()) setStep(2);
+      };
+      $("createBtn").onclick = async () => {
+        const state = formState();
+        if (!state.source_dir) {
+          $("createStatus").textContent =
+            "Wybierz folder ze zdjęciami lub wpisz jego ścieżkę.";
+          return;
+        }
+        if (state.min_scenes > state.max_scenes || state.max_scenes > 65) {
+          $("createStatus").textContent =
+            "Zakres scen musi mieścić się w limicie 65.";
+          return;
+        }
+        try {
+          $("createBtn").disabled = true;
+          $("createStatus").textContent = "Tworzę projekt i skanuję zdjęcia…";
+          const r = await api("/api/projects", state);
+          project = {
+            project_id: r.project_id,
+            title: state.project_name,
+            state,
+            busy: true,
+          };
+          $("landing").classList.add("hidden");
+          $("workspace").classList.remove("hidden");
+          $("projectHeading").textContent = state.project_name;
+          $("projectMeta").textContent =
+            "Przygotowuję bezpieczny, lokalny skan zdjęć…";
+          setStep(2);
+          syncActions();
+          pollJob(r.job_id, async (j) => {
+            $("taskStatus").textContent = j.message || "Skanowanie…";
+            $("progressBar").style.width = (j.progress || 0) + "%";
+            if (j.status === "done") {
+              await openProject(r.project_id);
+              $("taskStatus").textContent =
+                "Skan zakończony. Oryginały pozostały bez zmian.";
+              $("progressBar").style.width = "100%";
+              $("createBtn").disabled = false;
+              await refreshProjects();
+            }
+            if (j.status === "error") {
+              humanError({ message: j.message });
+              $("createStatus").textContent = j.message;
+              $("createBtn").disabled = false;
+            }
+          });
+        } catch (e) {
+          humanError(e);
+          $("createStatus").textContent = e.message;
+          $("createBtn").disabled = false;
+        }
+      };
+      async function refreshProject() {
+        if (project)
+          project = await api(
+            "/api/project/" + encodeURIComponent(project.project_id),
+            null,
+            "GET",
+          );
+      }
+      function showTaskButton(button, id, label) {
+        const isRender = button.id === "renderBtn",
+          isFeedback = button.id === "sendFeedback";
+        const status = isRender
+          ? $("renderStatus")
+          : isFeedback
+            ? $("feedbackStatus")
+            : $("taskStatus");
+        const bar = isRender
+          ? $("renderBar")
+          : isFeedback
+            ? $("feedbackBar")
+            : $("progressBar");
+        button.disabled = true;
+        if (isFeedback) bar.classList.add("indeterminate");
+        status.textContent = label;
+        pollJob(id, async (j) => {
+          status.textContent = j.message || label;
+          bar.style.width = (j.progress || 0) + "%";
+          if (j.status === "done") {
+            button.disabled = false;
+            bar.classList.remove("indeterminate");
+            bar.style.width = "100%";
+            await refreshProject();
+            syncActions();
+            if (button.id === "regenConcepts") {
+              project.state.selected_concept = null;
+              renderConcepts(project.concepts, {
+                resetSelection: true,
+                answerMap: conceptAnswerMap,
+              });
+              setStep2Mode("concepts");
+            } else if (button.id === "makeStory") {
+              if (project.concepts) renderConcepts(project.concepts);
+              if (project.storyboard) renderEditor(project.storyboard);
+              setStep2Mode(project.storyboard ? "editor" : "concepts");
+            } else {
+              if (project.storyboard) renderEditor(project.storyboard);
+              if (project.concepts) renderConcepts(project.concepts);
+              if (project.storyboard && step2Mode === "editor")
+                setStep2Mode("editor");
+            }
+            if (isRender) {
+              $("openVideo").classList.remove("hidden");
+              $("downloadVideo").classList.remove("hidden");
+              updateDownloadLink();
+              status.textContent =
+                "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
+            } else if (isFeedback) {
+              status.textContent =
+                "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
+            }
+            toast("Gotowe");
+          }
+          if (j.status === "error") {
+            button.disabled = false;
+            bar.classList.remove("indeterminate");
+            await refreshProject();
+            syncActions();
+            if (
+              button.id === "prepareBtn" ||
+              button.id === "resumeAnalysisBtn"
+            ) {
+              if (j.phase === "describe") {
+                const total = Number(j.total || project.selected_count || 0),
+                  completed = Number(
+                    j.completed || project.vision_completed_count || 0,
+                  ),
+                  remaining = Math.max(0, total - completed);
+                if (remaining > 0) {
+                  $("resumeAnalysisBtn").classList.remove("hidden");
+                  $("resumeAnalysisBtn").textContent =
+                    `Wznów analizę (zostało ${remaining} zdjęć)`;
+                  status.textContent = `${j.message} Bezpiecznie zapisano ${completed} z ${total} opisów; zostało ${remaining}.`;
+                } else status.textContent = j.message;
+              } else status.textContent = j.message;
+            } else {
+              humanError({ message: j.message });
+              status.textContent = j.message;
+            }
+          }
+        });
+      }
+      async function startTask(endpoint, button, label, body = {}) {
+        try {
+          const r = await api(
+            "/api/project/" + encodeURIComponent(project.project_id) + endpoint,
+            body,
+          );
+          project.busy = true;
+          syncActions();
+          showTaskButton(button, r.job_id, label);
+        } catch (e) {
+          humanError(e);
+        }
+      }
+      function prepareStory(button) {
+        setStep2Mode("concepts");
+        startTask(
+          "/prepare",
+          button,
+          "Analizuję wybrane zdjęcia i przygotowuję pomysły…",
+        );
+      }
+      $("prepareBtn").onclick = () => prepareStory($("prepareBtn"));
+      $("resumeAnalysisBtn").onclick = () =>
+        prepareStory($("resumeAnalysisBtn"));
+      $("regenConcepts").onclick = async () => {
+        conceptAnswerMap = currentQuestionAnswerMap();
+        selectedConcept = null;
+        project.state.selected_concept = null;
+        setStep2Mode("concepts");
+        try {
+          await saveState();
+          await startTask(
+            "/concepts",
+            $("regenConcepts"),
+            "Przygotowuję inne pomysły…",
+            {
+              force: true,
+              ordering_mode: $("ordering").value,
+              focus_person: $("focusPerson").value,
+              narrator_mode: $("narratorMode").value,
+              participants: $("creditPeople").value.trim(),
+            },
+          );
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      function renderConcepts(
+        doc,
+        { resetSelection = false, answerMap = null } = {},
+      ) {
+        const choices = Array.isArray(doc?.concepts) ? doc.concepts : [];
+        if (resetSelection) project.state.selected_concept = null;
+        const savedSelection = resetSelection
+          ? null
+          : project?.state?.selected_concept;
+        selectedConcept = choices.some((c) => c.id === savedSelection)
+          ? savedSelection
+          : null;
+        project.state.selected_concept = selectedConcept;
+        $("regenConcepts").classList.toggle("hidden", !choices.length);
+        $("concepts").replaceChildren();
+        choices.forEach((c) => {
+          const card = document.createElement("button");
+          card.className =
+            "concept-card" + (selectedConcept === c.id ? " selected" : "");
+          card.innerHTML = `<b>${c.id}. ${esc(c.working_title)}</b><p class="muted">${esc(c.narrative_approach)}</p>`;
+          card.onclick = () => {
+            selectedConcept = c.id;
+            project.state.selected_concept = c.id;
+            document
+              .querySelectorAll(".concept-card")
+              .forEach((x) => x.classList.remove("selected"));
+            card.classList.add("selected");
+            syncActions();
+            saveState();
+          };
+          $("concepts").append(card);
+        });
+        const inheritedMap = project?.state?.answers_by_question;
+        const answers =
+          answerMap ||
+          (inheritedMap && typeof inheritedMap === "object"
+            ? inheritedMap
+            : legacyQuestionAnswerMap(doc, project?.state?.answers));
+        project.state.answers_by_question = { ...answers };
+        $("questions").replaceChildren();
+        (doc?.questions || []).forEach((question) => {
+          const q = String(question),
+            key = normalizeQuestionText(q),
+            field = document.createElement("div");
+          field.className = "field";
+          const label = document.createElement("label");
+          label.textContent = q;
+          const input = document.createElement("input");
+          input.dataset.answer = "";
+          input.dataset.question = q;
+          input.dataset.questionKey = key;
+          input.maxLength = 400;
+          input.value = answers[key] || "";
+          input.placeholder = "Twoja odpowiedź (opcjonalnie)";
+          field.append(label, input);
+          $("questions").append(field);
+        });
+        syncActions();
+      }
+      function setStep2Mode(mode) {
+        step2Mode =
+          mode === "editor" && project?.storyboard ? "editor" : "concepts";
+        const editing = step2Mode === "editor";
+        $("conceptPicker").classList.toggle("hidden", editing);
+        $("editor").classList.toggle("hidden", !editing);
+        $("cancelConceptChange").classList.toggle(
+          "hidden",
+          editing || !project?.storyboard,
+        );
+        const conceptId =
+          project?.storyboard?.concept_id ?? project?.state?.selected_concept;
+        const concept = project?.concepts?.concepts?.find(
+            (item) => item.id === conceptId,
+          ),
+          conceptTitle =
+            project?.storyboard?.concept_title || concept?.working_title;
+        $("activeConceptLabel").textContent = conceptTitle
+          ? `Aktywna koncepcja ${conceptId}: ${conceptTitle}`
+          : conceptId
+            ? `Aktywna koncepcja ${conceptId}`
+            : "Gotowy scenariusz";
+      }
+      function esc(s) {
+        const d = document.createElement("div");
+        d.textContent = s ?? "";
+        return d.innerHTML;
+      }
+      function setImage(img, url) {
+        img.loading = "lazy";
+        img.src = url;
+      }
+      $("makeStory").onclick = async () => {
+        if (selectedConcept === null) {
+          toast("Wybierz jedną z koncepcji.");
+          return;
+        }
+        if (
+          project.storyboard &&
+          !window.confirm(
+            "Masz już ułożony scenariusz — czy zastąpić go nowym?",
+          )
+        )
+          return;
+        const answers = questionAnswerText();
+        conceptAnswerMap = currentQuestionAnswerMap();
+        project.state.answers = answers;
+        project.state.answers_by_question = conceptAnswerMap;
+        project.state.selected_concept = selectedConcept;
+        setStep2Mode("concepts");
+        try {
+          await saveState();
+          await startTask(
+            "/storyboard",
+            $("makeStory"),
+            "Układam scenariusz…",
+            {
+              concept: selectedConcept,
+              answers,
+              pace: $("pace").value,
+              ordering_mode: $("ordering").value,
+              focus_person: $("focusPerson").value,
+              narrator_mode: $("narratorMode").value,
+              participants: $("creditPeople").value.trim(),
+              min_scenes: Number($("minScenes").value),
+              max_scenes: Number($("maxScenes").value),
+              title: $("filmTitle").value.trim(),
+              force: true,
+            },
+          );
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("storyboardTitle").onchange = () =>
+        editScene({
+          action: "title",
+          title: $("storyboardTitle").value.trim(),
+        });
+
+      function renderEditor(storyboard) {
+        if (!storyboard?.scenes) return;
+        if (step2Mode === "editor") $("editor").classList.remove("hidden");
+        $("storyboardTitle").value =
+          storyboard.title || project.state.title || "";
+        $("scenes").replaceChildren();
+        let total = 0;
+        storyboard.scenes.forEach((scene, i) => {
+          total += Number(scene.duration_s) || 0;
+          const card = document.createElement("article");
+          card.className = "scene-card";
+          card.dataset.sceneIndex = String(i);
+          const img = document.createElement("img");
+          img.className = "scene-thumb";
+          setImage(
+            img,
+            "/api/projects/" +
+              encodeURIComponent(project.project_id) +
+              "/preview/" +
+              encodeURIComponent(scene.photo_id),
+          );
+          img.alt = "Zdjęcie sceny " + (i + 1);
+          img.title = "Kliknij, aby powiększyć zdjęcie";
+          img.style.cursor = "zoom-in";
+          img.onclick = () => openLightbox(scene.photo_id, i + 1);
+          const body = document.createElement("div");
+          const title = document.createElement("b");
+          title.textContent = `Scena ${i + 1}`;
+          const label = document.createElement("div");
+          label.className = "muted";
+          label.textContent =
+            allPhotos.find((p) => p.photo_id === scene.photo_id)
+              ?.relative_path || scene.photo_id;
+          const caption = document.createElement("textarea");
+          caption.className = "scene-caption";
+          caption.setAttribute("maxlength", "500");
+          caption.value = scene.caption || "";
+          caption.placeholder = "Pusty podpis = wizualny oddech";
+          caption.onchange = () =>
+            editScene({ action: "update", index: i, caption: caption.value });
+          const time = document.createElement("input");
+          time.className = "scene-time";
+          time.type = "number";
+          time.min = "2";
+          time.max = "12";
+          time.step = ".5";
+          time.value = scene.duration_s;
+          time.onchange = () =>
+            editScene({
+              action: "update",
+              index: i,
+              duration_s: Number(time.value),
+            });
+          const actions = document.createElement("div");
+          actions.className = "scene-actions";
+          [
+            ["↑", "move-up"],
+            ["↓", "move-down"],
+            ["Inne ujęcia z tego momentu", "alternatives"],
+            ["Usuń", "delete"],
+          ].forEach(([text, action]) => {
+            const b = document.createElement("button");
+            b.className = "btn secondary";
+            b.textContent = text;
+            b.onclick = () => {
+              if (action === "alternatives")
+                showAlternatives(i, scene.photo_id);
+              else if (action === "delete") {
+                const prompt = `Czy na pewno usunąć Scenę ${i + 1}? Wskazówka: zamiast usuwać, możesz też podmienić zdjęcie na inne ujęcie z tego momentu albo wyczyścić sam podpis, żeby zostawić kadr jako oddech wizualny.`;
+                if (window.confirm(prompt)) editScene({ action, index: i });
+              } else editScene({ action, index: i });
+            };
+            actions.append(b);
+          });
+          body.append(title, label, caption, time, actions);
+          card.append(img, body);
+          $("scenes").append(card);
+        });
+        $("sceneCount").textContent = `${storyboard.scenes.length} scen`;
+        const estimated =
+          total +
+          (project.state.include_credits ? 29 : 5) -
+          storyboard.scenes.length;
+        $("filmDuration").textContent = fmt(estimated);
+        $("renderSummary").textContent =
+          `${storyboard.scenes.length} scen · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+      }
+
+      function fmt(s) {
+        const n = Math.max(0, Math.round(s));
+        return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`;
+      }
+      async function editScene(operation) {
+        if (sceneEditInFlight) {
+          toast(
+            "Trwa zapisywanie poprzedniej zmiany sceny. Spróbuj ponownie za chwilę.",
+          );
+          return null;
+        }
+        sceneEditInFlight = true;
+        syncActions();
+        try {
+          const r = await api(
+            "/api/project/" + encodeURIComponent(project.project_id) + "/scene",
+            operation,
+          );
+          project.storyboard = r.storyboard;
+          renderEditor(project.storyboard);
+          return r;
+        } catch (e) {
+          humanError(e);
+          toast(
+            `Nie udało się zapisać zmiany: ${e.message || "błąd walidacji"}`,
+          );
+          return null;
+        } finally {
+          sceneEditInFlight = false;
+          syncActions();
+        }
+      }
+      function sceneNumberForPhoto(photoId, exceptIndex = -1) {
+        const index =
+          project?.storyboard?.scenes?.findIndex(
+            (scene, i) => i !== exceptIndex && scene.photo_id === photoId,
+          ) ?? -1;
+        return index >= 0 ? index + 1 : null;
+      }
+      function insertBelowLabel(index) {
+        return `Wstaw poniżej (po scenie ${index + 1})`;
+      }
+      async function replaceAlternative(photo, index, fromLightbox = false) {
+        const used = sceneNumberForPhoto(photo.photo_id, index);
+        if (used) {
+          toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
+          return;
+        }
+        if (fromLightbox) closePhotoLightbox();
+        const oldCard = $("scenes").querySelector(
+          `[data-scene-index="${index}"]`,
+        );
+        const keepPanel = !!oldCard?.querySelector(".alt-panel");
+        const anchorTop = oldCard?.getBoundingClientRect().top ?? null;
+        const result = await editScene({
+          action: "replace",
+          index,
+          photo_id: photo.photo_id,
+        });
+        if (!result) return;
+        if (keepPanel) await showAlternatives(index, photo.photo_id);
+        const newCard = $("scenes").querySelector(
+          `[data-scene-index="${index}"]`,
+        );
+        if (anchorTop !== null && newCard) {
+          const delta = newCard.getBoundingClientRect().top - anchorTop;
+          if (delta) window.scrollBy({ top: delta, behavior: "auto" });
+        }
+      }
+      function makeAlternativeCard(photo, index, kind) {
+        const item = document.createElement("div");
+        item.className = `alt ${kind}`;
+        const used = sceneNumberForPhoto(photo.photo_id, index);
+        const img = document.createElement("img");
+        setImage(img, photo.thumb_url);
+        img.alt = photo.relative_path;
+        img.title = "Kliknij, aby powiększyć";
+        img.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const actions = used
+            ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
+            : {
+                primary: {
+                  label: "Podmień to zdjęcie",
+                  run: () => replaceAlternative(photo, index, true),
+                },
+                secondary: {
+                  label: insertBelowLabel(index),
+                  run: () => addPhotoToStoryboard(photo, index),
+                },
+              };
+          openLightbox(photo.photo_id, photo.relative_path, actions);
+        };
+        const label = document.createElement("div");
+        label.textContent = photo.relative_path;
+        item.append(img, label);
+        if (used) {
+          const badge = document.createElement("span");
+          badge.className = "alt-badge";
+          badge.textContent = `Już w Scenie ${used}`;
+          item.append(badge);
+        }
+        const replace = document.createElement("button");
+        replace.className = "btn secondary";
+        replace.textContent = "Podmień to zdjęcie";
+        replace.disabled = !!used;
+        replace.dataset.conflictDisabled = used ? "true" : "false";
+        replace.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        replace.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          replaceAlternative(photo, index);
+        };
+        const add = document.createElement("button");
+        add.className = "btn secondary";
+        add.textContent = insertBelowLabel(index);
+        add.disabled = !!used;
+        add.dataset.conflictDisabled = used ? "true" : "false";
+        add.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        add.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          addPhotoToStoryboard(photo, index);
+        };
+        item.append(replace, add);
+        return item;
+      }
+      function appendAlternativeGroup(
+        panel,
+        title,
+        items,
+        kind,
+        index,
+        basePhotoId = null,
+      ) {
+        const group = document.createElement("section");
+        group.className = `alt-group ${kind}`;
+        const heading = document.createElement("div");
+        heading.className = kind === "similar" ? "alt-group-head" : "";
+        const titleNode = document.createElement("h4");
+        titleNode.textContent = title;
+        heading.append(titleNode);
+        if (kind !== "similar") {
+          group.append(heading);
+          if (!items?.length) {
+            const empty = document.createElement("div");
+            empty.className = "muted";
+            empty.textContent = "Brak innych zdjęć z tego samego momentu.";
+            group.append(empty);
+          } else {
+            const grid = document.createElement("div");
+            grid.className = "alt-grid";
+            items.forEach((photo) =>
+              grid.append(makeAlternativeCard(photo, index, kind)),
+            );
+            group.append(grid);
+          }
+          panel.append(group);
+          return;
+        }
+        const search = document.createElement("div");
+        search.className = "alt-search";
+        const input = document.createElement("input");
+        input.type = "search";
+        input.maxLength = 200;
+        input.placeholder =
+          "Słowo lub hasło, np. wielbłąd, plaża, kawa, różowe auto";
+        input.setAttribute(
+          "aria-label",
+          "Szukaj podobnych zdjęć po słowie lub haśle",
+        );
+        const buttons = document.createElement("div");
+        buttons.className = "alt-search-buttons";
+        const searchButton = document.createElement("button");
+        searchButton.type = "button";
+        searchButton.className = "btn secondary";
+        searchButton.textContent = "Szukaj";
+        const clearButton = document.createElement("button");
+        clearButton.type = "button";
+        clearButton.className = "btn ghost";
+        clearButton.textContent = "Wyczyść";
+        const hint = document.createElement("div");
+        hint.className = "muted alt-search-hint";
+        hint.textContent =
+          "Opcjonalnie wpisz słowo lub hasło (np. wielbłąd, plaża, kawa, różowe auto) — zostaw puste dla dopasowania automatycznego";
+        buttons.append(searchButton, clearButton);
+        search.append(input, buttons, hint);
+        heading.append(search);
+        group.append(heading);
+        const results = document.createElement("div");
+        results.className = "alt-results";
+        group.append(results);
+        const renderResults = (photos) => {
+          results.replaceChildren();
+          if (!photos?.length) {
+            const empty = document.createElement("div");
+            empty.className = "muted";
+            empty.textContent = input.value.trim()
+              ? "Nie znaleziono zdjęć pasujących do hasła."
+              : "Brak podobnych kadrów na podstawie lokalnych opisów.";
+            results.append(empty);
+            return;
+          }
+          const grid = document.createElement("div");
+          grid.className = "alt-grid";
+          photos.forEach((photo) =>
+            grid.append(makeAlternativeCard(photo, index, kind)),
+          );
+          results.append(grid);
+        };
+        const runSearch = async (value) => {
+          searchButton.disabled = true;
+          clearButton.disabled = true;
+          try {
+            const endpoint =
+              "/api/project/" +
+              encodeURIComponent(project.project_id) +
+              "/alternatives/" +
+              encodeURIComponent(basePhotoId);
+            const suffix = value.trim()
+              ? "?query=" + encodeURIComponent(value.trim())
+              : "";
+            const response = await api(endpoint + suffix, null, "GET");
+            renderResults(response.similar_photos || []);
+          } catch (error) {
+            humanError(error);
+            toast(
+              `Nie udało się wyszukać zdjęć: ${error.message || "błąd serwera"}`,
+            );
+          } finally {
+            searchButton.disabled = false;
+            clearButton.disabled = false;
+          }
+        };
+        searchButton.onclick = () => runSearch(input.value);
+        input.onkeydown = (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            runSearch(input.value);
+          }
+        };
+        clearButton.onclick = () => {
+          input.value = "";
+          runSearch("");
+        };
+        renderResults(items);
+        panel.append(group);
+      }
+      async function showAlternatives(index, photoId) {
+        const card = $("scenes").querySelector(`[data-scene-index="${index}"]`);
+        const existing = card?.querySelector(".alt-panel");
+        if (existing) {
+          existing.remove();
+          return;
+        }
+        try {
+          const r = await api(
+            "/api/project/" +
+              encodeURIComponent(project.project_id) +
+              "/alternatives/" +
+              encodeURIComponent(photoId),
+            null,
+            "GET",
+          );
+          const panel = document.createElement("section");
+          panel.className = "alt-panel";
+          panel.setAttribute("aria-label", "Inne ujęcia");
+          const head = document.createElement("div");
+          head.className = "alt-panel-head";
+          const copy = document.createElement("div");
+          const title = document.createElement("h3");
+          title.textContent = "Inne ujęcia";
+          const legend = document.createElement("div");
+          legend.className = "alt-legend";
+          legend.innerHTML =
+            '<span><i class="legend-dot same"></i> Ten sam moment</span><span><i class="legend-dot similar"></i> Podobny temat / kadr</span>';
+          copy.append(title, legend);
+          const close = document.createElement("button");
+          close.className = "btn ghost";
+          close.type = "button";
+          close.textContent = "Zamknij alternatywy";
+          close.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            panel.remove();
+          };
+          head.append(copy, close);
+          panel.append(head);
+          appendAlternativeGroup(
+            panel,
+            "Ten sam moment",
+            r.photos || [],
+            "same",
+            index,
+          );
+          appendAlternativeGroup(
+            panel,
+            "Podobny temat / kadr",
+            r.similar_photos || [],
+            "similar",
+            index,
+            photoId,
+          );
+          card?.append(panel);
+        } catch (error) {
+          humanError(error);
+          toast(
+            `Nie udało się wczytać alternatyw: ${error.message || "błąd serwera"}`,
+          );
+        }
+      }
+      async function addPhotoToStoryboard(photo, afterIndex = null) {
+        const used = sceneNumberForPhoto(photo.photo_id);
+        if (used) {
+          toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
+          return null;
+        }
+        const newIndex =
+          afterIndex === null
+            ? project.storyboard.scenes.length
+            : afterIndex + 1;
+        const result = await editScene({
+          action: "add",
+          photo_id: photo.photo_id,
+          index: afterIndex,
+          caption: "",
+        });
+        if (!result) return;
+        $("photoPicker").classList.add("hidden");
+        $("photoPicker").replaceChildren();
+        closePhotoLightbox();
+        toast(
+          `Dodano zdjęcie jako Scena ${newIndex + 1} (bez napisu — oddech wizualny)`,
+        );
+        highlightScene(newIndex);
+      }
+      function highlightScene(index) {
+        requestAnimationFrame(() => {
+          const target = $("scenes").querySelector(
+            `[data-scene-index="${index}"]`,
+          );
+          if (!target) return;
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("just-added");
+          setTimeout(() => target.classList.remove("just-added"), 2700);
+        });
+      }
+      function makePickerCard(photo) {
+        const item = document.createElement("div");
+        item.className = "alt";
+        const used = sceneNumberForPhoto(photo.photo_id);
+        const img = document.createElement("img");
+        setImage(img, photo.thumb_url);
+        img.alt = photo.relative_path;
+        img.title = "Kliknij, aby powiększyć";
+        img.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openLightbox(
+            photo.photo_id,
+            photo.relative_path,
+            used
+              ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
+              : {
+                  primary: {
+                    label: "Dodaj do filmu",
+                    run: () => addPhotoToStoryboard(photo),
+                  },
+                },
+          );
+        };
+        const label = document.createElement("div");
+        label.textContent = photo.relative_path;
+        item.append(img, label);
+        if (used) {
+          const badge = document.createElement("span");
+          badge.className = "alt-badge";
+          badge.textContent = `Już w Scenie ${used}`;
+          item.append(badge);
+        }
+        const add = document.createElement("button");
+        add.className = "btn secondary";
+        add.textContent = "Dodaj to zdjęcie";
+        add.disabled = !!used;
+        add.dataset.conflictDisabled = used ? "true" : "false";
+        add.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        add.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          addPhotoToStoryboard(photo);
+        };
+        item.append(add);
+        return item;
+      }
+      $("addPhoto").onclick = async () => {
+        if (!$("photoPicker").classList.contains("hidden")) {
+          $("photoPicker").classList.add("hidden");
+          return;
+        }
+        try {
+          const r = await api(
+            "/api/project/" +
+              encodeURIComponent(project.project_id) +
+              "/photos",
+            null,
+            "GET",
+          );
+          allPhotos = r.photos;
+          $("photoPicker").replaceChildren();
+          $("photoPicker").classList.remove("hidden");
+          r.episodes.forEach((e) => {
+            const h = document.createElement("h3");
+            h.textContent = e.title;
+            $("photoPicker").append(h);
+            const grid = document.createElement("div");
+            grid.className = "alt-grid";
+            e.photos.forEach((photo) => grid.append(makePickerCard(photo)));
+            $("photoPicker").append(grid);
+          });
+        } catch (error) {
+          humanError(error);
+          toast(
+            `Nie udało się wczytać zdjęć: ${error.message || "błąd serwera"}`,
+          );
+        }
+      };
+      let lightboxPhotoId = null,
+        lightboxPrimaryHandler = null,
+        lightboxSecondaryHandler = null;
+      function configureLightboxAction(id, action, handler) {
+        const button = $(id);
+        button.classList.toggle("hidden", !action);
+        button.textContent = action?.label || "";
+        button.disabled = !!action?.disabled;
+        button.onclick = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          const run = handler;
+          closePhotoLightbox();
+          run?.();
+        };
+      }
+      function closePhotoLightbox() {
+        $("photoLightbox").classList.add("hidden");
+        lightboxPhotoId = null;
+        lightboxPrimaryHandler = null;
+        lightboxSecondaryHandler = null;
+        configureLightboxAction("lightboxPrimaryAction", null, null);
+        configureLightboxAction("lightboxSecondaryAction", null, null);
+        if (project) syncActions();
+      }
+      $("closeLightbox").onclick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closePhotoLightbox();
+      };
+      $("photoLightbox").onclick = (e) => {
+        if (e.target === $("photoLightbox")) closePhotoLightbox();
+      };
+      async function openLightbox(photoId, label, actions = null) {
+        lightboxPhotoId = photoId;
+        lightboxPrimaryHandler = actions?.primary?.run || null;
+        lightboxSecondaryHandler = actions?.secondary?.run || null;
+        $("lightboxTitle").textContent = label
+          ? `Podgląd · ${label}`
+          : "Podgląd zdjęcia";
+        $("lightboxImage").src =
+          "/api/projects/" +
+          encodeURIComponent(project.project_id) +
+          "/original/" +
+          encodeURIComponent(photoId);
+        configureLightboxAction(
+          "lightboxPrimaryAction",
+          actions?.primary,
+          lightboxPrimaryHandler,
+        );
+        configureLightboxAction(
+          "lightboxSecondaryAction",
+          actions?.secondary,
+          lightboxSecondaryHandler,
+        );
+        $("photoLightbox").classList.remove("hidden");
+      }
+      $("openSystemPhoto").onclick = async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          await api(
+            "/api/projects/" +
+              encodeURIComponent(project.project_id) +
+              "/open-original",
+            { photo_id: lightboxPhotoId },
+          );
+          toast("Otworzono oryginalne zdjęcie w systemowej przeglądarce.");
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("backConcepts").onclick = async () => {
+        previousConceptId =
+          project.storyboard?.concept_id ??
+          project.state.selected_concept ??
+          selectedConcept;
+        selectedConcept = null;
+        project.state.selected_concept = null;
+        try {
+          await saveState();
+          setStep2Mode("concepts");
+          $("conceptPicker").scrollIntoView({
+            behavior: "smooth",
+            block: "start",
+          });
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("cancelConceptChange").onclick = async () => {
+        selectedConcept =
+          previousConceptId ?? project.storyboard?.concept_id ?? null;
+        project.state.selected_concept = selectedConcept;
+        try {
+          await saveState();
+          setStep2Mode("editor");
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("aiFeedback").onclick = () =>
+        $("feedbackBox").classList.toggle("hidden");
+      $("sendFeedback").onclick = () => {
+        const text = $("feedbackText").value.trim();
+        if (!text) return;
+        startTask("/storyboard", $("sendFeedback"), "Poprawiam scenariusz…", {
+          feedback: text,
+          pace: project.storyboard.pace,
+          concept: project.storyboard.concept_id,
+          ordering_mode:
+            project.storyboard.ordering_mode || $("ordering").value,
+          focus_person:
+            project.storyboard.focus_person || $("focusPerson").value,
+          narrator_mode: $("narratorMode").value,
+          participants: $("creditPeople").value.trim(),
+          min_scenes: Number($("minScenes").value),
+          max_scenes: Number($("maxScenes").value),
+          title: $("storyboardTitle").value.trim(),
+          force: true,
+        });
+      };
+      document.querySelectorAll("[data-profile]").forEach(
+        (b) =>
+          (b.onclick = () => {
+            selectedProfile = b.dataset.profile;
+            document
+              .querySelectorAll("[data-profile]")
+              .forEach((x) => x.classList.toggle("selected", x === b));
+            updateDownloadLink();
+          }),
+      );
+      $("renderBtn").onclick = async () => {
+        const saved = await editScene({
+          action: "title",
+          title: $("storyboardTitle").value.trim(),
+        });
+        if (saved)
+          startTask("/render", $("renderBtn"), "Przygotowuję render…", {
+            profile: selectedProfile,
+          });
+      };
+      $("openVideo").onclick = () =>
+        api(
+          "/api/project/" +
+            encodeURIComponent(project.project_id) +
+            "/open-video",
+          { profile: selectedProfile },
+        ).catch(humanError);
+      $("homeBtn").onclick = async () => {
+        $("landing").append($("newForm"));
+        $("newForm").classList.add("hidden");
+        $("workspace").classList.add("hidden");
+        $("landing").classList.remove("hidden");
+        $("createBtn").classList.remove("hidden");
+        $("saveProjectSettings").classList.add("hidden");
+        $("sourcePath").disabled = false;
+        $("pickSource").disabled = false;
+        project = null;
+        await refreshProjects();
+      };
+      $("settingsBtn").onclick = async () => {
+        try {
+          const s = await api("/api/settings", null, "GET");
+          $("keyStatus").textContent = s.key.masked
+            ? "Klucz ustawiony: " + s.key.masked
+            : "Brak zapisanego klucza";
+          populateModelSelects(s.model, s.vision_model);
+          $("settingsModal").classList.remove("hidden");
+        } catch (e) {
+          toast(e.message);
+        }
+      };
+      $("closeSettings").onclick = () =>
+        $("settingsModal").classList.add("hidden");
+      $("clearKey").onclick = async () => {
+        try {
+          const s = await api("/api/settings", { clear_key: true });
+          $("keyStatus").textContent = s.key.masked
+            ? "Klucz ustawiony: " + s.key.masked
+            : "Brak zapisanego klucza";
+          toast("Zapisany klucz usunięty");
+        } catch (e) {
+          toast(e.message);
+        }
+      };
+      $("fetchModels").onclick = async () => {
+        try {
+          const keepMain = $("mainModel").value,
+            keepVision = $("visionModel").value;
+          const r = await api("/api/settings/models", {});
+          $("settingsStatus").textContent = "Pobieram listę modeli…";
+          pollJob(r.job_id, (j) => {
+            if (j.status === "done") {
+              const options = j.result.models || [];
+              populateModelSelects(keepMain, keepVision, options);
+              $("settingsStatus").textContent =
+                `Znaleziono ${options.length} modeli. Zachowałem dotychczasowe wybory.`;
+            }
+            if (j.status === "error") {
+              $("settingsStatus").textContent = j.message;
+              humanError({ message: j.message });
+            }
+          });
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("saveSettings").onclick = async () => {
+        try {
+          const r = await api("/api/settings", {
+            api_key: $("apiKey").value,
+            model: $("mainModel").value,
+            vision_model: $("visionModel").value,
+          });
+          $("apiKey").value = "";
+          $("keyStatus").textContent = r.key.masked
+            ? "Klucz ustawiony: " + r.key.masked
+            : "Brak zapisanego klucza";
+          $("settingsStatus").textContent = "Ustawienia zapisane lokalnie.";
+          toast("Zapisano ustawienia");
+        } catch (e) {
+          $("settingsStatus").textContent = e.message;
+        }
+      };
+      $("landing").classList.remove("hidden");
+      refreshProjects().catch(humanError);
+    </script>
+  </body>
+</html>

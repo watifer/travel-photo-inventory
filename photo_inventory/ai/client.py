@@ -1,7 +1,6 @@
 """Thin Gemini SDK adapter with explicit, bounded retry handling."""
 from __future__ import annotations
 
-import json
 import math
 import re
 import time
