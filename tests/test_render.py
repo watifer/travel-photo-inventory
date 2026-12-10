@@ -19,6 +19,11 @@ from photo_inventory.render import (
     CreditsData,
     CreditsSection,
     RenderConfig,
+    CreditsLayout,
+    SegmentAsset,
+    _build_filter_graph,
+    AUDIO_EXTENSIONS,
+    _load_audio_tracks,
     RenderError,
     RenderProfile,
     RenderScene,
@@ -285,6 +290,45 @@ class RendererTests(unittest.TestCase):
         _combined, boundary_indices = _combine_batch_plans(six_scene_plan, six_scene_batches)
         self.assertIn(7, boundary_indices)
         self.assertIn(7, _forced_fade_indices(six_scene_plan))
+
+    def test_chunked_scene_fades_only_at_movie_boundaries(self):
+        profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(index, self.ids[(index - 1) % 2], f"Scena {index}", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 16)
+        ]
+        config = RenderConfig(include_credits=False, first_scene_fade_in_s=0.8, last_scene_fade_out_s=0.8)
+        plan = build_timeline_plan(scenes, profile, config, credits_duration_s=8.0, credits_line_count=4)
+        batches = _split_render_plan(plan, 4)
+        self.assertEqual(plan.total_scene_count, 15)
+        self.assertTrue(all(batch.plan.total_scene_count == 15 for batch in batches))
+        fade_in = "fade=t=in:st=0:d=0.800000:color=black"
+        fade_out = "fade=t=out:st=3.200000:d=0.800000:color=black"
+        for batch_index, batch in enumerate(batches):
+            assets = [SegmentAsset(self.source / "day 1.jpg") for _ in batch.plan.segments]
+            graph = _build_filter_graph(
+                batch.plan, assets,
+                input_indexes=[(index,) for index in range(len(assets))],
+                audio_indexes=(), music=None, config=config,
+                credits_layout=CreditsLayout((), (), 0, 0),
+            )
+            self.assertEqual(graph.count(fade_in), int(batch_index == 0))
+            self.assertEqual(graph.count(fade_out), int(batch_index == len(batches) - 1))
+
+    def test_aac_and_flac_are_supported_music_extensions(self):
+        self.assertTrue({".aac", ".flac"}.issubset(AUDIO_EXTENSIONS))
+        music_dir = self.root / "music-new-formats"
+        music_dir.mkdir()
+        for filename in ("track.aac", "track.flac"):
+            (music_dir / filename).write_bytes(b"mock audio")
+        probe_output = json.dumps({"streams": [{"duration": "10", "sample_rate": "48000"}], "format": {"duration": "10"}})
+        with patch("photo_inventory.render.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=probe_output, stderr="")):
+            plan = _load_audio_tracks(music_dir, "ffprobe", 0.0)
+        self.assertEqual([track.path.suffix for track in plan.tracks], [".aac", ".flac"])
+        empty_dir = self.root / "empty-music"
+        empty_dir.mkdir()
+        with self.assertRaisesRegex(RenderError, "AAC ani FLAC"):
+            _load_audio_tracks(empty_dir, "ffprobe", 0.0)
 
     def test_exif_orientation_is_transposed_and_portrait_background_modes_work(self):
         image_path = self.source / "day 1.jpg"

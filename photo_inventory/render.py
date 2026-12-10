@@ -26,7 +26,7 @@ MANIFEST_SCHEMA = "photo-story-manifest-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$", flags=re.ASCII)
-AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a"})
+AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".aac", ".flac"})
 VIDEO_PRESETS = frozenset({"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"})
 XFADE_TRANSITIONS = frozenset({
     "fade", "wipeleft", "wiperight", "wipeup", "wipedown", "slideleft", "slideright",
@@ -173,6 +173,7 @@ class RenderPlan:
     transition_frames: int
     total_frames: int
     credits_line_count: int
+    total_scene_count: int | None = None
 
     @property
     def duration_s(self) -> float:
@@ -1055,6 +1056,7 @@ def build_timeline_plan(
         transition_frames=transition_frames,
         total_frames=total_frames,
         credits_line_count=credits_line_count if config.include_credits else 0,
+        total_scene_count=len(scenes),
     )
 
 
@@ -1097,6 +1099,7 @@ def _slice_render_plan(plan: RenderPlan, start: int, stop: int) -> RenderPlan:
         transition_frames=plan.transition_frames,
         total_frames=total_frames,
         credits_line_count=credits_line_count,
+        total_scene_count=plan.total_scene_count or plan.scene_count,
     )
 
 
@@ -1144,6 +1147,7 @@ def _combine_batch_plans(
         transition_frames=source_plan.transition_frames,
         total_frames=source_plan.total_frames,
         credits_line_count=source_plan.credits_line_count,
+        total_scene_count=source_plan.total_scene_count or source_plan.scene_count,
     )
     if sum(segment.input_frames for segment in segments) - combined.transition_frames * len(transitions) != combined.total_frames:
         raise RenderError("Błąd wewnętrzny kompensacji czasu przy łączeniu paczek.")
@@ -1181,12 +1185,12 @@ def _load_audio_tracks(music_arg: str | os.PathLike[str], ffprobe: str, crossfad
         )
         from_directory = True
         if not tracks_paths:
-            raise RenderError("Katalog --music nie zawiera plików MP3, WAV ani M4A.")
+            raise RenderError("Katalog --music nie zawiera plików MP3, WAV, M4A, AAC ani FLAC.")
     else:
         if _is_link_or_junction(requested):
             raise RenderError("Plik --music jest symlinkiem/junction; wskaż lokalny plik audio.")
         if requested.suffix.casefold() not in AUDIO_EXTENSIONS:
-            raise RenderError("--music musi wskazywać plik MP3, WAV, M4A albo katalog z takimi plikami.")
+            raise RenderError("--music musi wskazywać plik MP3, WAV, M4A, AAC albo FLAC, lub katalog z takimi plikami.")
         tracks_paths = [requested.resolve(strict=True)]
         from_directory = False
     tracks: list[AudioTrack] = []
@@ -1445,7 +1449,7 @@ def _build_filter_graph(
             scene_filters = [zoompan]
             scene_duration_s = segment.duration_frames / fps
             is_first_scene = motion == 0
-            is_last_scene = motion == plan.scene_count - 1
+            is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
             fade_out_end_s = scene_duration_s
             if is_first_scene and is_last_scene:
                 first_fade = min(config.first_scene_fade_in_s, scene_duration_s)
@@ -2057,7 +2061,7 @@ def build_render_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-dir", help="Katalog projektu; domyślnie data/story_projects/<id>/.")
     parser.add_argument("--config", default="config.yaml", help="Ustawienia renderowania; domyślnie config.yaml.")
     parser.add_argument("--profile", choices=("draft", "final"), default="draft")
-    parser.add_argument("--music", help="Plik MP3/WAV/M4A albo katalog z utworami.")
+    parser.add_argument("--music", help="Plik MP3/WAV/M4A/AAC/FLAC albo katalog z utworami.")
     parser.add_argument("--credits", help="Lokalny plik credits YAML lub Markdown.")
     parser.add_argument("--no-credits", action="store_true", help="Pomiń segment napisów końcowych.")
     parser.add_argument("--output", help="Docelowy plik MP4; domyślnie output_<profile>.mp4 w katalogu projektu.")

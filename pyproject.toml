@@ -24,3 +24,6 @@ photo-inventory = "photo_inventory.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["photo_inventory*"]
+
+[tool.setuptools.package-data]
+photo_inventory = ["creator_ui.html"]
