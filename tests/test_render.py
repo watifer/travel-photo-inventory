@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -16,6 +17,13 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageFont
 
 from photo_inventory.cli import main
+from photo_inventory.render_voiceover import (
+    SpeechWindow,
+    build_duck_envelope,
+    build_voiceover_mux_command,
+    compose_voiceover_track,
+    fit_voiceover_timeline,
+)
 from photo_inventory.render import (
     MANIFEST_SCHEMA,
     STORYBOARD_SCHEMA,
@@ -25,6 +33,7 @@ from photo_inventory.render import (
     CreditsLayout,
     SegmentAsset,
     _build_filter_graph,
+    _prepare_assets,
     _execute_ffmpeg,
     _FfmpegProcessGroup,
     _parse_ffmpeg_progress,
@@ -37,12 +46,13 @@ from photo_inventory.render import (
     RenderError,
     RenderProfile,
     RenderScene,
+    AudioTrack,
+    MusicPlan,
     _credit_duration,
     _credit_font_size,
     _credit_lead_gap,
     _credit_row_gap,
     _credits_rows,
-    wrap_text,
     _combine_batch_plans,
     _forced_fade_indices,
     _pace_transition_seconds,
@@ -469,6 +479,206 @@ class RendererTests(unittest.TestCase):
         self.assertGreater(layout.image_height, short_layout.image_height)
         self.assertGreater(_credit_duration(layout, config, width=1920, height=1080),
                            _credit_duration(short_layout, config, width=1920, height=1080))
+
+    def test_voiceover_timeline_rebuilds_after_frame_rounded_scene_extension_without_mutation(self):
+        config = RenderConfig(narration_mode="voiceover", include_credits=False)
+        profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(1, self.ids[0], "Długa opowieść.", 2.8, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+            RenderScene(2, self.ids[1], "Krótko.", 2.8, self.source / "day 2.jpg", "day 2.jpg", 40, 80),
+        ]
+        plan, fitted, windows, extensions = fit_voiceover_timeline(
+            scenes, profile, config, credits_duration_s=1, credits_line_count=0,
+            speech_durations={1: 3.2, 2: 0.5}, lead_in_s=0.35, tail_margin_s=0.5,
+        )
+        self.assertEqual(scenes[0].duration_s, 2.8, "Saved storyboard objects remain unchanged")
+        self.assertEqual(fitted[0].duration_s, 4.2)
+        self.assertEqual(extensions[0].scene_order, 1)
+        self.assertGreater(windows[1].start_s, 0.0)
+        by_scene = {segment.scene.scene_order: segment for segment in plan.segments if segment.scene}
+        outgoing = {transition.after_label: transition for transition in plan.transitions}
+        for window in windows:
+            segment = by_scene[window.scene_order]
+            transition = outgoing[segment.label]
+            self.assertLessEqual(window.end_s + 0.5, transition.offset_frame / profile.fps + 1e-9)
+        self.assertAlmostEqual(windows[0].start_s, 4.5, places=2)
+        self.assertAlmostEqual(windows[1].start_s, 8.7, places=2)
+
+    def test_voiceover_pcm_track_has_exact_film_sample_count_and_places_clips(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clip = root / "clip.wav"
+            with wave.open(str(clip), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(1000)
+                output.writeframes(b"".join((1000).to_bytes(2, "little", signed=True) for _ in range(100)))
+            track = compose_voiceover_track(
+                {1: clip}, [SpeechWindow(1, 0.5, 0.6, clip)], duration_s=2.0,
+                output_path=root / "voiceover_track.wav", sample_rate=1000,
+            )
+            with wave.open(str(track), "rb") as source:
+                self.assertEqual(source.getnframes(), 2000)
+                samples = [int.from_bytes(source.readframes(1), "little", signed=True) for _ in range(1)]
+                source.rewind()
+                raw = source.readframes(2000)
+            pcm = [int.from_bytes(raw[index:index + 2], "little", signed=True) for index in range(0, len(raw), 2)]
+            self.assertEqual(samples, [0])
+            self.assertEqual(pcm[499], 0)
+            self.assertEqual(pcm[500:600], [1000] * 100)
+            self.assertEqual(pcm[-1], 0)
+
+    def test_duck_envelope_is_flat_escaped_and_merges_close_speech(self):
+        windows = [
+            SpeechWindow(1, 1.0, 2.0, Path("one.wav")),
+            SpeechWindow(2, 2.5, 3.0, Path("two.wav")),
+            SpeechWindow(3, 5.0, 5.5, Path("three.wav")),
+        ]
+        expression = build_duck_envelope(
+            windows, duck_level=0.28, fade_down_s=0.35, fade_up_s=0.5, merge_gap_s=1.0,
+        )
+        self.assertIn("1-(1-0.280000000)", expression)
+        self.assertIn(r"clip(", expression)
+        self.assertIn(r"\,", expression)
+        self.assertEqual(expression.count("clip(min("), 2, "The near pair merges into one flat trapezoid term")
+        self.assertNotIn("if(", expression)
+
+    def test_voiceover_caption_layers_are_omitted_but_subtitle_mode_keeps_them(self):
+        plan = build_timeline_plan(
+            [RenderScene(1, self.ids[0], "Spokojny kadr.", 4, self.source / "day 1.jpg", "day 1.jpg", 80, 40)],
+            RenderProfile("draft", 320, 180, 30, "superfast", 25, "128k"),
+            RenderConfig(narration_mode="voiceover", include_credits=False, intro_duration_s=1, transition_s=0.2, outro_duration_s=1),
+            credits_duration_s=1,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("photo_inventory.render.render_caption_png") as caption:
+                voice_assets = _prepare_assets(
+                    plan, title="Test", subtitle=None, year=None, credits_layout=CreditsLayout((), (), 1, 0),
+                    config=RenderConfig(narration_mode="voiceover", include_credits=False, intro_duration_s=1, transition_s=0.2, outro_duration_s=1),
+                    font_path=_font_path(), temporary_dir=Path(temporary),
+                )
+            self.assertIsNone(voice_assets[2].secondary)
+            caption.assert_not_called()
+
+    def test_default_subtitles_dry_run_never_invokes_tts(self):
+        with self._mock_binaries(), patch("photo_inventory.tts.prepare_tts_clip") as synth:
+            result = run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True, stream=io.StringIO())
+        self.assertTrue(result["dry_run"])
+        synth.assert_not_called()
+
+    def test_voiceover_prepares_cached_audio_before_video_extends_frames_and_mixes_once(self):
+        storyboard_path = self.project / "storyboard.json"
+        storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        for scene in storyboard["scenes"]:
+            scene["duration_s"] = 2.8
+        storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        config_path = self.root / "voiceover.yaml"
+        config_path.write_text(
+            "render:\n  narration_mode: voiceover\n  voice_id: marek\n  voice_speed: normal\n"
+            "  intro_duration_s: 1\n  transition_s: 0.2\n  outro_duration_s: 1\n"
+            "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 25\n      preset: superfast\n      crf: 25\n      audio_bitrate: 96k\n",
+            encoding="utf-8",
+        )
+        class SyntheticTTS:
+            def __init__(self):
+                self.calls = []
+            def generate_audio(self, *, model, gemini_voice, text):
+                self.calls.append((model, gemini_voice, text))
+                return (1000).to_bytes(2, "little", signed=True) * (24000 * 2), "audio/L16;rate=24000"
+        backend = SyntheticTTS()
+        commands = []
+        def fake_execute(command, **_kwargs):
+            commands.append(command)
+            Path(command[-1]).write_bytes(b"synthetic-mp4")
+        output = self.project / "voiceover-output.mp4"
+        log = io.StringIO()
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch("photo_inventory.render.render_caption_png") as caption:
+            result = run_render(
+                "render-test", project_dir=self.project, config_path=config_path,
+                output_path=output, force=True, stream=log, tts_backend=backend,
+            )
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(backend.calls[0][1], "Charon")
+        self.assertEqual(len(commands), 2, "Video encode then exactly one final audio mix")
+        self.assertIn("-an", commands[0])
+        self.assertIn("-filter_complex_script", commands[1])
+        self.assertIn("-map", commands[1])
+        caption.assert_not_called()
+        self.assertIn("Scena 1 wydłużona", log.getvalue())
+        self.assertIn("z cache: 0 · wygenerowane: 2", log.getvalue())
+        self.assertGreater(result["duration_s"], 10)
+        self.assertTrue(output.is_file())
+
+    def test_voiceover_with_empty_captions_skips_tts_and_mixes_no_duck(self):
+        storyboard_path = self.project / "storyboard.json"
+        storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        for scene in storyboard["scenes"]:
+            scene["caption"] = "  "
+        storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        config_path = self.root / "voiceover.yaml"
+        config_path.write_text(
+            "render:\n  narration_mode: voiceover\n  voice_id: marek\n  voice_speed: normal\n"
+            "  intro_duration_s: 1\n  transition_s: 0.2\n  outro_duration_s: 1\n"
+            "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 25\n      preset: superfast\n      crf: 25\n      audio_bitrate: 96k\n",
+            encoding="utf-8",
+        )
+        def fake_execute(command, **_kwargs):
+            Path(command[-1]).write_bytes(b"synthetic-mp4")
+        output = self.project / "voiceover-output.mp4"
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch("photo_inventory.tts.prepare_tts_clip") as synth:
+            result = run_render(
+                "render-test", project_dir=self.project, config_path=config_path,
+                output_path=output, force=True, stream=io.StringIO(),
+            )
+        self.assertTrue(Path(result["output"]).is_file())
+        synth.assert_not_called()
+
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 5, 48000),), 5, False, 0)
+        command, graph = build_voiceover_mux_command(
+            "/mock/ffmpeg", self.root / "video.mp4", self.root / "mix.mp4", self.root / "mix.txt",
+            voiceover_path=None, music=music, config=RenderConfig(), duration_s=3,
+            audio_bitrate="96k", duck_expression="",
+        )
+        self.assertIn("[musicbase]anull[aout]", graph)
+        self.assertNotIn("amix=", graph)
+        self.assertNotIn("volume='", graph)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg not installed; offline filter integration skipped")
+    def test_voiceover_mux_filter_runs_with_and_without_music(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ffmpeg = shutil.which("ffmpeg")
+            video = root / "silent.mp4"
+            subprocess.run([
+                ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=160x90:r=25:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", "-y", str(video),
+            ], check=True, timeout=30)
+            voice = root / "voice.wav"
+            music_file = root / "music.wav"
+            for path, frequency in ((voice, 440), (music_file, 220)):
+                subprocess.run([
+                    ffmpeg, "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={frequency}:duration=1:sample_rate=24000",
+                    "-ac", "1", "-c:a", "pcm_s16le", "-y", str(path),
+                ], check=True, timeout=30)
+            config = RenderConfig(music_volume=0.2, music_fade_in_s=0.05, music_fade_out_s=0.2)
+            profile = RenderProfile("draft", 160, 90, 25, "superfast", 25, "96k")
+            speech = [SpeechWindow(1, 0.2, 0.6, voice)]
+            envelope = build_duck_envelope(speech, duck_level=0.28, fade_down_s=0.1, fade_up_s=0.1)
+            for include_music in (False, True):
+                output = root / f"mixed-{include_music}.mp4"
+                script = root / f"graph-{include_music}.txt"
+                music = MusicPlan((AudioTrack(music_file, 1.0, 24000),), 1.0, False, 0) if include_music else None
+                command, graph = build_voiceover_mux_command(
+                    ffmpeg, video, output, script, voiceover_path=voice, music=music,
+                    config=config, duration_s=1.0, audio_bitrate=profile.audio_bitrate,
+                    duck_expression=envelope if include_music else "",
+                )
+                self.assertIn("amix=inputs=2:duration=first:dropout_transition=0:normalize=0", graph) if include_music else self.assertIn("[voice]anull[aout]", graph)
+                if include_music:
+                    self.assertIn("afade=t=out", graph)
+                    self.assertIn("volume='", graph)
+                subprocess.run(command, check=True, timeout=30, capture_output=True)
+                self.assertGreater(output.stat().st_size, 0)
 
     def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
         output = io.StringIO()

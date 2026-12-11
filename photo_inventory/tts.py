@@ -1,0 +1,529 @@
+"""Offline-testable Gemini TTS, PCM normalization, and private atomic clip cache."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from .ai.client import AiError, call_with_retry
+from .ai.config import load_api_key
+
+PROMPT_VERSION = "v1"
+DEFAULT_SAMPLE_RATE = 24_000
+VOICE_PRESETS = {
+    "marek": {"label": "Marek (głęboki, dokumentalny)", "gemini_voice": "Charon"},
+    "piotr": {"label": "Piotr (ciepły, narracyjny)", "gemini_voice": "Orus"},
+}
+SPEED_PRESETS = {
+    "slow": {"label": "Trochę wolniej", "factor": 0.90},
+    "normal": {"label": "Normalna", "factor": 1.00},
+    "fast": {"label": "Trochę szybciej", "factor": 1.12},
+}
+
+
+class TTSError(ValueError):
+    """Safe, Polish-facing speech synthesis/cache error."""
+
+
+@dataclass(frozen=True)
+class TTSConfig:
+    model: str = "gemini-2.5-flash-preview-tts"
+    voices: dict[str, dict[str, str]] | None = None
+    speeds: dict[str, dict[str, Any]] | None = None
+    lead_in_s: float = 0.35
+    tail_margin_s: float = 0.50
+    duck_level: float = 0.28
+    duck_fade_down_s: float = 0.35
+    duck_fade_up_s: float = 0.50
+    duck_merge_gap_s: float = 1.00
+    silence_trim_threshold: int = 120
+    silence_trim_margin_s: float = 0.05
+    target_rms_dbfs: float = -18.0
+    max_gain_db: float = 12.0
+    peak_ceiling_dbfs: float = -1.5
+    min_active_rms_dbfs: float = -50.0
+    sample_rate: int = DEFAULT_SAMPLE_RATE
+    max_retries: int = 3
+    retry_initial_delay_s: float = 0.5
+    retry_max_delay_s: float = 4.0
+
+
+def _read_config_doc(config_path: str | os.PathLike[str] | None) -> dict[str, Any]:
+    path = Path(config_path).expanduser() if config_path is not None else Path(__file__).resolve().parents[1] / "config.yaml"
+    if not path.is_file():
+        return {}
+    try:
+        import yaml
+        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except ImportError as exc:
+        raise TTSError('Brakuje PyYAML. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+    except Exception as exc:
+        raise TTSError(f"Nie można odczytać konfiguracji lektora ({type(exc).__name__}).") from exc
+    return value if isinstance(value, dict) else {}
+
+
+def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSConfig:
+    raw = _read_config_doc(config_path).get("tts", {})
+    if not isinstance(raw, dict):
+        raise TTSError("Sekcja `tts` w config.yaml musi być mapą ustawień.")
+    voices: dict[str, dict[str, str]] = {}
+    voice_raw = raw.get("voices", VOICE_PRESETS)
+    if not isinstance(voice_raw, dict):
+        raise TTSError("`tts.voices` musi być mapowaniem głosów.")
+    for key in ("marek", "piotr"):
+        entry = voice_raw.get(key, VOICE_PRESETS[key])
+        if not isinstance(entry, dict):
+            raise TTSError(f"`tts.voices.{key}` musi zawierać etykietę i gemini_voice.")
+        label, gemini_voice = entry.get("label", VOICE_PRESETS[key]["label"]), entry.get("gemini_voice", VOICE_PRESETS[key]["gemini_voice"])
+        if not isinstance(label, str) or not label.strip() or not isinstance(gemini_voice, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", gemini_voice):
+            raise TTSError(f"Nieprawidłowa konfiguracja głosu `tts.voices.{key}`.")
+        voices[key] = {"label": label.strip(), "gemini_voice": gemini_voice}
+    speeds: dict[str, dict[str, Any]] = {}
+    speed_raw = raw.get("speeds", SPEED_PRESETS)
+    if not isinstance(speed_raw, dict):
+        raise TTSError("`tts.speeds` musi być mapowaniem tempa.")
+    for key in ("slow", "normal", "fast"):
+        entry = speed_raw.get(key, SPEED_PRESETS[key])
+        if not isinstance(entry, dict):
+            raise TTSError(f"`tts.speeds.{key}` musi zawierać etykietę i factor.")
+        label, factor = entry.get("label", SPEED_PRESETS[key]["label"]), entry.get("factor", SPEED_PRESETS[key]["factor"])
+        if not isinstance(label, str) or not label.strip() or isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0.5 <= float(factor) <= 2.0:
+            raise TTSError(f"Nieprawidłowa konfiguracja tempa `tts.speeds.{key}`.")
+        speeds[key] = {"label": label.strip(), "factor": float(factor)}
+
+    def number(name: str, default: float, low: float, high: float) -> float:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or not low <= float(value) <= high:
+            raise TTSError(f"`tts.{name}` musi mieścić się w zakresie {low}–{high}.")
+        return float(value)
+
+    def integer(name: str, default: int, low: int, high: int) -> int:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise TTSError(f"`tts.{name}` musi być liczbą całkowitą z zakresu {low}–{high}.")
+        return value
+
+    model = raw.get("model", "gemini-2.5-flash-preview-tts")
+    if not isinstance(model, str) or not model.strip() or len(model) > 160:
+        raise TTSError("`tts.model` musi być nazwą modelu Gemini TTS.")
+    duck_level = number("duck_level", 0.28, 0.000001, 1.0)
+    down = number("duck_fade_down_s", 0.35, 0.000001, 60.0)
+    up = number("duck_fade_up_s", 0.50, 0.000001, 60.0)
+    return TTSConfig(
+        model=model.strip(),
+        voices=voices, speeds=speeds,
+        lead_in_s=number("lead_in_s", 0.35, 0.0, 60.0), tail_margin_s=number("tail_margin_s", 0.50, 0.0, 60.0),
+        duck_level=duck_level, duck_fade_down_s=down, duck_fade_up_s=up,
+        duck_merge_gap_s=number("duck_merge_gap_s", 1.0, 0.0, 60.0),
+        silence_trim_threshold=integer("silence_trim_threshold", 120, 0, 32767),
+        silence_trim_margin_s=number("silence_trim_margin_s", 0.05, 0.0, 10.0),
+        target_rms_dbfs=number("target_rms_dbfs", -18.0, -90.0, 0.0),
+        max_gain_db=number("max_gain_db", 12.0, 0.0, 60.0),
+        peak_ceiling_dbfs=number("peak_ceiling_dbfs", -1.5, -90.0, 0.0),
+        min_active_rms_dbfs=number("min_active_rms_dbfs", -50.0, -100.0, 0.0),
+        sample_rate=integer("sample_rate", DEFAULT_SAMPLE_RATE, 8000, 96000),
+        max_retries=integer("max_retries", 3, 0, 10),
+        retry_initial_delay_s=number("retry_initial_delay_s", 0.5, 0.01, 30.0),
+        retry_max_delay_s=number("retry_max_delay_s", 4.0, 0.01, 120.0),
+    )
+
+
+def normalize_text(text: str) -> str:
+    if not isinstance(text, str):
+        raise TTSError("Tekst lektora musi być tekstem.")
+    value = " ".join(text.strip().split())
+    if not value:
+        raise TTSError("Nie ma tekstu do przeczytania przez lektora.")
+    if len(value) > 2000:
+        raise TTSError("Tekst lektora jest zbyt długi (maksymalnie 2000 znaków na klip).")
+    return value
+
+
+def cache_key(model: str, gemini_voice: str, text: str, prompt_version: str = PROMPT_VERSION) -> str:
+    payload = {
+        "model": model,
+        "gemini_voice": gemini_voice,
+        "text": normalize_text(text),
+        "prompt_version": prompt_version,
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def canonical_factor(factor: float) -> str:
+    return f"{float(factor):.6g}"
+
+
+def _cache_paths(cache_dir: Path, key: str, factor: float) -> tuple[Path, Path]:
+    base = cache_dir / f"{key}.wav"
+    final = base if math.isclose(factor, 1.0, abs_tol=1e-12) else cache_dir / f"{key}_atempo_{canonical_factor(factor)}.wav"
+    return base, final
+
+
+def _valid_wav(path: Path) -> bool:
+    try:
+        with wave.open(str(path), "rb") as handle:
+            channels, frames = handle.getnchannels(), handle.getnframes()
+            if (
+                handle.getcomptype() != "NONE"
+                or handle.getsampwidth() != 2
+                or channels not in (1, 2)
+                or frames < 1
+                or handle.getframerate() < 1
+            ):
+                return False
+            return len(handle.readframes(frames)) == frames * channels * 2
+    except (OSError, EOFError, wave.Error, ValueError):
+        return False
+
+
+@dataclass(frozen=True)
+class TTSPreflight:
+    key: str
+    base_path: Path
+    final_path: Path
+    final_cached: bool
+    base_cached: bool
+    requires_api: bool
+    requires_ffmpeg: bool
+    ffmpeg_path: str | None = None
+    api_key: str | None = None
+
+
+@dataclass(frozen=True)
+class PreparedClip:
+    path: Path
+    cache_key: str
+    cached: bool
+    generated: bool
+    duration_s: float
+    sample_rate: int
+
+
+class TTSBackend(Protocol):
+    def generate_audio(self, *, model: str, gemini_voice: str, text: str) -> tuple[bytes, str]: ...
+
+
+_locks_guard = threading.Lock()
+_key_locks: dict[str, threading.Lock] = {}
+
+
+def _key_lock(key: str) -> threading.Lock:
+    with _locks_guard:
+        return _key_locks.setdefault(key, threading.Lock())
+
+
+def preflight_tts_clip(
+    text: str,
+    *,
+    cache_dir: str | os.PathLike[str],
+    voice_id: str = "marek",
+    speed: str = "normal",
+    config: TTSConfig | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+    backend: TTSBackend | None = None,
+    api_key_loader: Callable[[], str] = load_api_key,
+    ffmpeg_path: str | None = None,
+) -> TTSPreflight:
+    active = config or load_tts_config(config_path)
+    voices, speeds = active.voices or VOICE_PRESETS, active.speeds or SPEED_PRESETS
+    if voice_id not in voices:
+        raise TTSError("Wybierz jeden z dostępnych głosów lektora.")
+    if speed not in speeds:
+        raise TTSError("Wybierz jedno z dostępnych temp lektora.")
+    normalized = normalize_text(text)
+    factor = float(speeds[speed]["factor"])
+    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized)
+    cache = Path(cache_dir)
+    base, final = _cache_paths(cache, key, factor)
+    base_ok = _valid_wav(base)
+    final_ok = _valid_wav(final)
+    if final_ok:
+        return TTSPreflight(key, base, final, True, base_ok, False, False)
+    requires_ffmpeg = not math.isclose(factor, 1.0, abs_tol=1e-12)
+    executable = ffmpeg_path or shutil.which("ffmpeg")
+    if requires_ffmpeg and not executable:
+        raise TTSError("Do przygotowania tempa lektora potrzebny jest FFmpeg (`ffmpeg` w PATH). Zainstaluj FFmpeg i spróbuj ponownie.")
+    requires_api = not base_ok
+    api_key = None
+    if requires_api and backend is None:
+        try:
+            api_key = api_key_loader()
+        except (AiError, OSError, ValueError) as exc:
+            raise TTSError(f"Brak klucza Gemini do wygenerowania lektora: {exc}") from exc
+    return TTSPreflight(key, base, final, False, base_ok, requires_api, requires_ffmpeg, executable, api_key)
+
+
+def decode_audio(payload: bytes, mime_type: str, *, config: TTSConfig | None = None) -> tuple[list[int], int]:
+    active = config or TTSConfig()
+    if not isinstance(payload, (bytes, bytearray)) or not payload:
+        raise TTSError("Gemini nie zwrócił danych audio.")
+    mime = (mime_type or "").split(";", 1)[0].strip().casefold()
+    if mime in {"audio/l16", "audio/pcm", "audio/x-pcm", "pcm"}:
+        rate = DEFAULT_SAMPLE_RATE
+        match = re.search(r"(?:^|;)\s*rate\s*=\s*(\d+)", mime_type or "", re.IGNORECASE)
+        if match:
+            rate = int(match.group(1))
+        if len(payload) % 2:
+            raise TTSError("Odpowiedź PCM ma nieparzystą liczbę bajtów i jest uszkodzona.")
+        samples = [int.from_bytes(payload[index:index + 2], "little", signed=True) for index in range(0, len(payload), 2)]
+        if not samples or rate <= 0:
+            raise TTSError("Odpowiedź PCM jest pusta lub ma nieprawidłową częstotliwość próbkowania.")
+        return samples, rate
+    if mime != "audio/wav":
+        raise TTSError(f"Nieobsługiwany format audio Gemini: {mime_type or 'brak MIME type'}.")
+    import io
+    try:
+        with wave.open(io.BytesIO(payload), "rb") as handle:
+            if handle.getcomptype() != "NONE" or handle.getsampwidth() != 2:
+                raise TTSError("WAV lektora musi być nieskompresowanym 16-bit PCM.")
+            channels, rate, frames = handle.getnchannels(), handle.getframerate(), handle.getnframes()
+            if channels not in {1, 2} or rate <= 0 or frames <= 0:
+                raise TTSError("WAV lektora musi zawierać niepuste mono lub stereo PCM.")
+            data = handle.readframes(frames)
+    except TTSError:
+        raise
+    except (OSError, EOFError, wave.Error, ValueError) as exc:
+        raise TTSError("Odpowiedź WAV lektora jest uszkodzona albo nieobsługiwana.") from exc
+    if len(data) != frames * channels * 2:
+        raise TTSError("Odpowiedź WAV lektora jest ucięta.")
+    raw = [int.from_bytes(data[index:index + 2], "little", signed=True) for index in range(0, len(data), 2)]
+    if channels == 2:
+        samples = [(raw[index] + raw[index + 1]) // 2 for index in range(0, len(raw), 2)]
+    else:
+        samples = raw
+    return samples, rate
+
+
+def trim_and_normalize(samples: list[int], sample_rate: int, *, config: TTSConfig | None = None) -> list[int]:
+    active = config or TTSConfig()
+    if sample_rate <= 0 or not samples:
+        raise TTSError("Nie można przetworzyć pustego audio lektora.")
+    threshold = active.silence_trim_threshold
+    indexes = [index for index, sample in enumerate(samples) if abs(sample) > threshold]
+    if indexes:
+        margin = round(active.silence_trim_margin_s * sample_rate)
+        start, end = max(0, indexes[0] - margin), min(len(samples), indexes[-1] + margin + 1)
+        samples = samples[start:end]
+    square_sum = sum(float(sample) * float(sample) for sample in samples)
+    rms = math.sqrt(square_sum / max(1, len(samples)))
+    if rms <= 0:
+        return [0] * len(samples)
+    rms_dbfs = 20.0 * math.log10(rms / 32768.0)
+    if rms_dbfs < active.min_active_rms_dbfs:
+        return samples
+    target_gain_db = active.target_rms_dbfs - rms_dbfs
+    gain_db = min(target_gain_db, active.max_gain_db)
+    peak = max(abs(sample) for sample in samples)
+    if peak:
+        ceiling = 32768.0 * (10.0 ** (active.peak_ceiling_dbfs / 20.0))
+        peak_gain_db = 20.0 * math.log10(ceiling / peak)
+        gain_db = min(gain_db, peak_gain_db)
+    gain = 10.0 ** (gain_db / 20.0)
+    return [max(-32768, min(32767, int(round(sample * gain)))) for sample in samples]
+
+
+def _write_wav_atomic(path: Path, samples: list[int], sample_rate: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=".wav", dir=path.parent)
+    os.close(descriptor)
+    try:
+        with wave.open(temp_name, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(sample_rate)
+            payload = bytearray()
+            for sample in samples:
+                payload.extend(int(sample).to_bytes(2, "little", signed=True))
+            handle.writeframes(bytes(payload))
+        with open(temp_name, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temp_name, path)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def _duration(path: Path) -> tuple[float, int]:
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getnframes() <= 0 or handle.getframerate() <= 0:
+                raise wave.Error("empty WAV")
+            return handle.getnframes() / handle.getframerate(), handle.getframerate()
+    except (OSError, EOFError, wave.Error) as exc:
+        raise TTSError(f"Plik cache lektora {path.name} nie jest prawidłowym WAV.") from exc
+
+
+class GeminiTTSBackend:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        timeout_ms: int = 60_000,
+        max_retries: int = 3,
+        retry_initial_delay_s: float = 0.5,
+        retry_max_delay_s: float = 4.0,
+    ):
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as exc:
+            raise TTSError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+        self.max_retries = max_retries
+        self.retry_initial_delay_s = retry_initial_delay_s
+        self.retry_max_delay_s = retry_max_delay_s
+        try:
+            retry = types.HttpRetryOptions(attempts=1)
+            self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms, retry_options=retry))
+        except Exception as exc:
+            raise TTSError(f"Nie można utworzyć klienta Gemini TTS ({type(exc).__name__}).") from exc
+
+    def generate_audio(self, *, model: str, gemini_voice: str, text: str) -> tuple[bytes, str]:
+        try:
+            from google.genai import types
+        except ImportError as exc:
+            raise TTSError("Brakuje pakietu google-genai.") from exc
+        generation_config = {
+            "response_modalities": ["AUDIO"],
+            "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": gemini_voice}}},
+        }
+        response = call_with_retry(
+            lambda: self.client.models.generate_content(
+                model=model,
+                contents="Przeczytaj po polsku naturalnym, spokojnym głosem lektora podróżniczego: " + normalize_text(text),
+                config=generation_config,
+            ),
+            max_retries=self.max_retries,
+            initial_delay_s=self.retry_initial_delay_s,
+            max_delay_s=self.retry_max_delay_s,
+            model=model,
+        )
+        parts: list[Any] = []
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            content = getattr(candidates[0], "content", None)
+            parts = getattr(content, "parts", None) or []
+        parts = parts or (getattr(response, "parts", None) or [])
+        for part in parts:
+            inline = getattr(part, "inline_data", None)
+            if inline is None and isinstance(part, dict):
+                inline = part.get("inline_data") or part.get("inlineData")
+            if inline is None:
+                continue
+            data = getattr(inline, "data", None) if not isinstance(inline, dict) else inline.get("data")
+            mime = getattr(inline, "mime_type", None) if not isinstance(inline, dict) else inline.get("mime_type") or inline.get("mimeType")
+            if isinstance(data, bytes) and data:
+                return data, str(mime or "audio/L16;rate=24000")
+        raise TTSError("Gemini nie zwrócił prawidłowej ścieżki audio dla lektora.")
+
+
+def prepare_tts_clip(
+    text: str,
+    *,
+    cache_dir: str | os.PathLike[str],
+    voice_id: str = "marek",
+    speed: str = "normal",
+    config: TTSConfig | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+    backend: TTSBackend | None = None,
+    api_key_loader: Callable[[], str] = load_api_key,
+    ffmpeg_path: str | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+) -> PreparedClip:
+    active = config or load_tts_config(config_path)
+    normalized = normalize_text(text)
+    voices, speeds = active.voices or VOICE_PRESETS, active.speeds or SPEED_PRESETS
+    if voice_id not in voices or speed not in speeds:
+        raise TTSError("Nieprawidłowy wybór głosu lub tempa lektora.")
+    factor = float(speeds[speed]["factor"])
+    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized)
+    cache = Path(cache_dir)
+    base, final = _cache_paths(cache, key, factor)
+    with _key_lock(f"{cache.resolve()}:{key}"):
+        preflight = preflight_tts_clip(
+            normalized, cache_dir=cache, voice_id=voice_id, speed=speed, config=active,
+            backend=backend, api_key_loader=api_key_loader, ffmpeg_path=ffmpeg_path,
+        )
+        if preflight.final_cached:
+            duration, rate = _duration(final)
+            return PreparedClip(final, key, True, False, duration, rate)
+        cache.mkdir(parents=True, exist_ok=True)
+        generated = False
+        if not preflight.base_cached:
+            if progress_callback:
+                progress_callback("Generuję nowy klip lektora…")
+            api_key = preflight.api_key
+            active_backend = backend
+            if active_backend is None:
+                if not api_key:
+                    try:
+                        api_key = api_key_loader()
+                    except Exception as exc:
+                        raise TTSError(f"Brak klucza Gemini do wygenerowania lektora: {exc}") from exc
+                active_backend = GeminiTTSBackend(
+                    api_key,
+                    max_retries=active.max_retries,
+                    retry_initial_delay_s=active.retry_initial_delay_s,
+                    retry_max_delay_s=active.retry_max_delay_s,
+                )
+            try:
+                audio_bytes, mime_type = active_backend.generate_audio(
+                    model=active.model, gemini_voice=voices[voice_id]["gemini_voice"], text=normalized,
+                )
+            except TTSError:
+                raise
+            except AiError as exc:
+                raise TTSError(str(exc)) from exc
+            except Exception as exc:
+                raise TTSError(f"Nie udało się wygenerować głosu lektora ({type(exc).__name__}).") from exc
+            samples, sample_rate = decode_audio(audio_bytes, mime_type, config=active)
+            samples = trim_and_normalize(samples, sample_rate, config=active)
+            _write_wav_atomic(base, samples, sample_rate)
+            generated = True
+        if final != base:
+            executable = preflight.ffmpeg_path or ffmpeg_path or shutil.which("ffmpeg")
+            if not executable:
+                raise TTSError("Do przygotowania tempa lektora potrzebny jest FFmpeg (`ffmpeg` w PATH). Zainstaluj FFmpeg i spróbuj ponownie.")
+            descriptor, temp_name = tempfile.mkstemp(prefix=f".{final.stem}.", suffix=".wav", dir=cache)
+            os.close(descriptor)
+            try:
+                command = [
+                    executable, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-i", str(base), "-filter:a", f"atempo={canonical_factor(factor)}",
+                    "-ac", "1", "-ar", str(active.sample_rate), "-c:a", "pcm_s16le", temp_name,
+                ]
+                try:
+                    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=120)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise TTSError("Nie udało się uruchomić FFmpeg do zmiany tempa lektora.") from exc
+                if result.returncode != 0 or not _valid_wav(Path(temp_name)):
+                    raise TTSError("FFmpeg nie utworzył prawidłowego pliku lektora w wybranym tempie.")
+                os.replace(temp_name, final)
+            finally:
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
+        duration, rate = _duration(final)
+        return PreparedClip(final, key, False, generated, duration, rate)
+
+
+def project_cache_dir(project_dir: str | os.PathLike[str]) -> Path:
+    return Path(project_dir) / "tts_cache"
+
+
+def preview_cache_dir(repository_root: str | os.PathLike[str]) -> Path:
+    return Path(repository_root) / "data" / "tts_previews"

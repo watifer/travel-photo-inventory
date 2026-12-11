@@ -70,6 +70,9 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         # Compatibility for direct app callers using the pre-project_name shape.
         previous["project_name"] = previous.get("title", "")
     choices = {
+        "narration_mode": {"subtitles", "voiceover"},
+        "voice_id": {"marek", "piotr"},
+        "voice_speed": {"slow", "normal", "fast"},
         "pace": {"spokojne", "naturalne", "dynamiczne"},
         "ordering_mode": {"auto", "chronological", "thematic", "person"},
         "duration_preset": {"short", "standard", "long", "custom"},
@@ -139,6 +142,9 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
     previous.setdefault("caption_style", "cinema")
+    previous.setdefault("narration_mode", "subtitles")
+    previous.setdefault("voice_id", "marek")
+    previous.setdefault("voice_speed", "normal")
     previous.setdefault("video_encoder", "auto")
     previous.setdefault("narrator_mode", "auto")
     return previous
@@ -305,6 +311,9 @@ class CreatorApp:
             "ken_burns_zoom": {"soft": 0.1, "standard": 0.18, "off": 0.0}[motion],
             "ken_burns_pan": {"soft": 0.5, "standard": 0.72, "off": 0.0}[motion],
             "music_volume": normalize_music_volume(state.get("music_volume", 0.4)),
+            "narration_mode": state.get("narration_mode", "subtitles"),
+            "voice_id": state.get("voice_id", "marek"),
+            "voice_speed": state.get("voice_speed", "normal"),
         }
         self._write_text_atomic(folder / "creator_render_config.yaml", dumper({"render": render_values}))
 
@@ -612,6 +621,22 @@ class CreatorApp:
         )
         result["index_available"] = index_available
         return result
+
+    def tts_preview(self, payload: dict[str, Any]) -> bytes:
+        from .tts import prepare_tts_clip, preview_cache_dir
+        voice_id = payload.get("voice_id", "marek")
+        speed = payload.get("voice_speed", payload.get("speed", "normal"))
+        if voice_id not in {"marek", "piotr"} or speed not in {"slow", "normal", "fast"}:
+            raise ValueError("Wybierz prawidłowy głos i tempo lektora.")
+        clip = prepare_tts_clip(
+            "Cześć, tak brzmi mój głos, gdy opowiadam historię z Twojej wyprawy.",
+            cache_dir=preview_cache_dir(self.repo_root),
+            voice_id=voice_id,
+            speed=speed,
+            config_path=self.config_path,
+            backend=getattr(self, "tts_backend", None),
+        )
+        return clip.path.read_bytes()
 
     def vision_status(self) -> dict[str, Any]:
         from .vision_index import model_status
@@ -1089,6 +1114,7 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
+                    narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
@@ -1118,6 +1144,7 @@ class CreatorApp:
                 result = run_render(
                     project_id, project_dir=folder,
                     config_path=folder / "creator_render_config.yaml",
+                    tts_config_path=self.config_path,
                     profile=profile, music_path=state.get("music_path") or None,
                     credits_path=folder / "credits.yaml" if state.get("include_credits", True) else None,
                     include_credits=state.get("include_credits", True),
@@ -1379,6 +1406,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             path = unquote(urlsplit(self.path).path)
             try:
                 data = self.body()
+                if path == "/api/tts/preview":
+                    self.send_bytes(200, app.tts_preview(data), "audio/wav")
+                    return
                 if path == "/api/projects":
                     project_id, job_id = app.create_project(data)
                     result = {"project_id": project_id, "job_id": job_id}

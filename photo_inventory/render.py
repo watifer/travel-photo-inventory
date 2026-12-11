@@ -83,6 +83,9 @@ class RenderConfig:
     music_fade_out_s: float = 2.8
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
+    narration_mode: str = "subtitles"
+    voice_id: str = "marek"
+    voice_speed: str = "normal"
     include_credits: bool = True
     threads: int = 0
     parallel_batches: int = 0
@@ -345,6 +348,15 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     music_fade_out_s = _config_float(section, "music_fade_out_s", 2.8, 0.0, 30.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
+    narration_mode = _config_text(section, "narration_mode", "subtitles") or "subtitles"
+    voice_id = _config_text(section, "voice_id", "marek") or "marek"
+    voice_speed = _config_text(section, "voice_speed", "normal") or "normal"
+    if narration_mode not in {"subtitles", "voiceover"}:
+        raise RenderError("render.narration_mode musi mieć wartość `subtitles` albo `voiceover`.")
+    if voice_id not in {"marek", "piotr"}:
+        raise RenderError("render.voice_id musi mieć wartość `marek` albo `piotr`.")
+    if voice_speed not in {"slow", "normal", "fast"}:
+        raise RenderError("render.voice_speed musi mieć wartość `slow`, `normal` albo `fast`.")
     threads = _config_int(section, "threads", 0, 0, 256)
     parallel_batches = _config_int(section, "parallel_batches", 0, 0, 3)
     video_encoder = _config_text(section, "video_encoder", "libx264") or "libx264"
@@ -374,6 +386,9 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         music_fade_out_s=music_fade_out_s,
         music_volume=music_volume,
         music_crossfade_s=music_crossfade_s,
+        narration_mode=narration_mode,
+        voice_id=voice_id,
+        voice_speed=voice_speed,
         include_credits=include_credits,
         threads=threads,
         parallel_batches=parallel_batches,
@@ -1404,9 +1419,27 @@ def _print_plan(
     dry_run: bool,
     stream: TextIO,
     video_encoder: str = "libx264",
+    narration_mode: str = "subtitles",
+    voice_label: str = "Marek (głęboki, dokumentalny)",
+    voice_speed_label: str = "Normalna",
+    voice_clip_count: int = 0,
+    voice_cached_count: int = 0,
+    voice_generated_count: int = 0,
+    scene_extensions: Iterable[Any] = (),
 ) -> None:
     profile = plan.profile
     print("PLAN RENDERU (dry-run)" if dry_run else "PLAN RENDERU", file=stream)
+    if narration_mode == "voiceover":
+        print(f"Lektor: {voice_label.split(' (', 1)[0]} · tempo: {voice_speed_label.casefold()}", file=stream)
+        print(f"Sceny z lektorem: {voice_clip_count} · z cache: {voice_cached_count} · wygenerowane: {voice_generated_count}.", file=stream)
+        for extension in scene_extensions:
+            print(
+                f"Scena {extension.scene_order} wydłużona: {extension.previous_s:.2f} s → "
+                f"{extension.new_s:.2f} s (lektor {extension.speech_s:.2f} s)",
+                file=stream,
+            )
+    else:
+        print("Lektor: Napisy na zdjęciach", file=stream)
     print(f"Projekt: {project_id} | profil: {profile.name} | {profile.width}×{profile.height} @ {profile.fps} fps", file=stream)
     print(f"Tytuł: {title}", file=stream)
     print(f"Kodowanie wideo: {video_encoder}", file=stream)
@@ -1940,7 +1973,7 @@ def _prepare_assets(
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
             caption_path = None
-            if segment.scene.caption.strip():
+            if segment.scene.caption.strip() and config.narration_mode != "voiceover":
                 caption_path = temporary_dir / f"segment-{index:03d}-caption.png"
                 render_caption_png(
                     segment.scene.caption,
@@ -2198,6 +2231,8 @@ def run_render(
     force: bool = False,
     stream: TextIO | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    tts_config_path: str | os.PathLike[str] | None = None,
+    tts_backend: Any | None = None,
 ) -> dict[str, Any]:
     """Render a project; progress_callback receives (completed_frames, total_frames, message)."""
     output_stream = stream or sys.stdout
@@ -2211,8 +2246,6 @@ def run_render(
     if profile not in profiles:
         raise RenderError("--profile musi mieć wartość `draft` albo `final`.")
     render_profile = profiles[profile]
-    selected_video_encoder = _resolve_video_encoder(config.video_encoder, ffmpeg, output_stream)
-    config = replace(config, video_encoder=selected_video_encoder)
     folder = (
         Path(project_dir).expanduser().resolve(strict=True)
         if project_dir is not None
@@ -2232,14 +2265,6 @@ def run_render(
     credits_duration = _credit_duration(
         credits_layout, config, width=render_profile.width, height=render_profile.height
     )
-    plan = build_timeline_plan(
-        scenes,
-        render_profile,
-        config,
-        credits_duration_s=credits_duration,
-        credits_line_count=credits_layout.line_count,
-    )
-    music = _load_audio_tracks(music_path, ffprobe, config.music_crossfade_s) if music_path is not None else None
     output_candidate = (
         Path(output_path).expanduser()
         if output_path is not None
@@ -2256,6 +2281,77 @@ def run_render(
         raise RenderError("--output wskazuje katalog, a nie plik MP4.")
     if output_file.exists() and not force and not dry_run:
         raise RenderError("Plik MP4 już istnieje. Dodaj --force, aby go zastąpić.")
+    music = _load_audio_tracks(music_path, ffprobe, config.music_crossfade_s) if music_path is not None else None
+    speech_clips: dict[int, Any] = {}
+    speech_durations: dict[int, float] = {}
+    voice_windows: list[Any] = []
+    scene_extensions: list[Any] = []
+    voice_cached_count = 0
+    voice_generated_count = 0
+    tts_config = None
+    if config.narration_mode == "voiceover":
+        spoken_scenes = [scene for scene in scenes if scene.caption.strip()]
+        if spoken_scenes:
+            from .tts import load_tts_config, preflight_tts_clip, prepare_tts_clip, project_cache_dir
+            tts_config = load_tts_config(tts_config_path or config_path)
+            cache_dir = project_cache_dir(folder)
+            if not dry_run:
+                # Preflight every requested clip before any video assets or FFmpeg render jobs start.
+                preflights = [
+                    preflight_tts_clip(
+                        scene.caption, cache_dir=cache_dir, voice_id=config.voice_id,
+                        speed=config.voice_speed, config=tts_config, backend=tts_backend,
+                        ffmpeg_path=ffmpeg,
+                    )
+                    for scene in spoken_scenes
+                ]
+                cached_before = sum(item.final_cached for item in preflights)
+                print(
+                    f"Przygotowanie lektora: {cached_before} klipów w cache, "
+                    f"{len(spoken_scenes) - cached_before} do przygotowania.",
+                    file=output_stream, flush=True,
+                )
+                for index, scene in enumerate(spoken_scenes, start=1):
+                    message = f"Przygotowywanie lektora ({index}/{len(spoken_scenes)})..."
+                    print(message, file=output_stream, flush=True)
+                    if progress_callback:
+                        progress_callback(index - 1, len(spoken_scenes), message)
+                    prepared = prepare_tts_clip(
+                        scene.caption, cache_dir=cache_dir, voice_id=config.voice_id,
+                        speed=config.voice_speed, config=tts_config, backend=tts_backend,
+                        ffmpeg_path=ffmpeg,
+                    )
+                    speech_clips[scene.scene_order] = prepared
+                    speech_durations[scene.scene_order] = prepared.duration_s
+                voice_cached_count = sum(item.cached for item in speech_clips.values())
+                voice_generated_count = len(speech_clips) - voice_cached_count
+            else:
+                print("DRY-RUN: klipy lektora nie są pobierane ani generowane.", file=output_stream)
+
+    if config.narration_mode == "voiceover" and speech_durations:
+        from .render_voiceover import fit_voiceover_timeline, SpeechWindow
+        plan, scenes, voice_windows, scene_extensions = fit_voiceover_timeline(
+            scenes, render_profile, config,
+            credits_duration_s=credits_duration,
+            credits_line_count=credits_layout.line_count,
+            speech_durations=speech_durations,
+            lead_in_s=tts_config.lead_in_s,
+            tail_margin_s=tts_config.tail_margin_s,
+        )
+        voice_windows = [
+            SpeechWindow(window.scene_order, window.start_s, window.end_s, speech_clips[window.scene_order].path)
+            for window in voice_windows
+        ]
+    else:
+        plan = build_timeline_plan(
+            scenes,
+            render_profile,
+            config,
+            credits_duration_s=credits_duration,
+            credits_line_count=credits_layout.line_count,
+        )
+    selected_video_encoder = _resolve_video_encoder(config.video_encoder, ffmpeg, output_stream)
+    config = replace(config, video_encoder=selected_video_encoder)
     _print_plan(
         plan,
         project_id=slug,
@@ -2266,6 +2362,13 @@ def run_render(
         dry_run=dry_run,
         stream=output_stream,
         video_encoder=selected_video_encoder,
+        narration_mode=config.narration_mode,
+        voice_label=(tts_config.voices or {}).get(config.voice_id, {}).get("label", config.voice_id.title()) if tts_config else config.voice_id.title(),
+        voice_speed_label=(tts_config.speeds or {}).get(config.voice_speed, {}).get("label", config.voice_speed) if tts_config else config.voice_speed,
+        voice_clip_count=len([scene for scene in scenes if scene.caption.strip()]) if config.narration_mode == "voiceover" else 0,
+        voice_cached_count=voice_cached_count,
+        voice_generated_count=voice_generated_count,
+        scene_extensions=scene_extensions,
     )
     if dry_run:
         print("DRY-RUN: dostępność ffmpeg/ffprobe i wejścia sprawdzone; plik MP4 nie został utworzony.", file=output_stream)
@@ -2311,6 +2414,17 @@ def run_render(
     try:
         with tempfile.TemporaryDirectory(prefix="photo-inventory-render-") as temporary:
             temporary_dir = Path(temporary)
+            voiceover_track_path = None
+            if config.narration_mode == "voiceover" and voice_windows:
+                from .render_voiceover import compose_voiceover_track
+                voiceover_track_path = temporary_dir / "voiceover_track.wav"
+                compose_voiceover_track(
+                    {scene_order: clip.path for scene_order, clip in speech_clips.items()},
+                    voice_windows,
+                    duration_s=plan.duration_s,
+                    output_path=voiceover_track_path,
+                    sample_rate=tts_config.sample_rate if tts_config else 24_000,
+                )
             report_progress(f"Przygotowywanie zasobów dla {len(scenes)} scen...", 0)
             assets = _prepare_assets(
                 plan,
@@ -2440,7 +2554,7 @@ def run_render(
                     temp_output,
                     filter_script,
                     plan,
-                    music=music,
+                    music=music if config.narration_mode == "subtitles" else None,
                     config=config,
                 )
                 report_progress(f"{combine_stage} · 0%", mux_progress_start)
@@ -2469,7 +2583,7 @@ def run_render(
                     filter_script,
                     plan,
                     assets,
-                    music=music,
+                    music=music if config.narration_mode == "subtitles" else None,
                     config=config,
                     credits_layout=credits_layout,
                 )
@@ -2480,6 +2594,49 @@ def run_render(
                     report_progress(progress_message(stage, event, local_frames, plan.total_frames), completed)
 
                 _execute_ffmpeg(command, stage=stage, progress_callback=direct_progress)
+
+            if config.narration_mode == "voiceover" and (voiceover_track_path is not None or music is not None):
+                from .render_voiceover import build_duck_envelope, build_voiceover_mux_command
+                video_only_path = temp_output
+                descriptor, mux_name = tempfile.mkstemp(
+                    prefix=f".{output_file.stem}.voiceover-", suffix=".mp4", dir=output_file.parent,
+                )
+                os.close(descriptor)
+                mux_output = Path(mux_name)
+                mux_output.unlink(missing_ok=True)
+                audio_filter_script = temporary_dir / "voiceover-filter-complex.txt"
+                duck_expression = ""
+                if voice_windows and music is not None and tts_config is not None:
+                    duck_expression = build_duck_envelope(
+                        voice_windows,
+                        duck_level=tts_config.duck_level,
+                        fade_down_s=tts_config.duck_fade_down_s,
+                        fade_up_s=tts_config.duck_fade_up_s,
+                        merge_gap_s=tts_config.duck_merge_gap_s,
+                    )
+                mux_command, _audio_graph = build_voiceover_mux_command(
+                    ffmpeg,
+                    video_only_path,
+                    mux_output,
+                    audio_filter_script,
+                    voiceover_path=voiceover_track_path,
+                    music=music,
+                    config=config,
+                    duration_s=plan.duration_s,
+                    audio_bitrate=plan.profile.audio_bitrate,
+                    duck_expression=duck_expression,
+                )
+                mux_stage = "Miks lektora i muzyki" if voiceover_track_path is not None and music is not None else "Dodawanie ścieżki audio"
+                temp_output = mux_output
+                report_progress(f"{mux_stage} · 0%", max(0, int(plan.total_frames * 0.97)))
+                _execute_ffmpeg(
+                    mux_command,
+                    stage=mux_stage,
+                    progress_callback=lambda event: report_progress(
+                        progress_message(mux_stage, event, event_frames(event, plan.profile.fps, plan.total_frames), plan.total_frames),
+                        min(plan.total_frames, event_frames(event, plan.profile.fps, plan.total_frames)),
+                    ),
+                )
             if not temp_output.is_file() or temp_output.stat().st_size == 0:
                 raise RenderError("ffmpeg nie utworzył prawidłowego pliku tymczasowego MP4.")
             if output_file.exists() and not force:

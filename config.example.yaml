@@ -51,6 +51,33 @@ pace: naturalne # spokojne | naturalne | dynamiczne
 min_scenes: 25
 max_scenes: 35
 
+# Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
+tts:
+  model: gemini-2.5-flash-preview-tts
+  voices:
+    marek:
+      label: "Marek (głęboki, dokumentalny)"
+      gemini_voice: Charon
+    piotr:
+      label: "Piotr (ciepły, narracyjny)"
+      gemini_voice: Orus
+  speeds:
+    slow: {label: "Trochę wolniej", factor: 0.90}
+    normal: {label: "Normalna", factor: 1.00}
+    fast: {label: "Trochę szybciej", factor: 1.12}
+  lead_in_s: 0.35
+  tail_margin_s: 0.50
+  duck_level: 0.28
+  duck_fade_down_s: 0.35
+  duck_fade_up_s: 0.50
+  duck_merge_gap_s: 1.00
+  silence_trim_threshold: 120
+  silence_trim_margin_s: 0.05
+  target_rms_dbfs: -18.0
+  max_gain_db: 12.0
+  peak_ceiling_dbfs: -1.5
+  min_active_rms_dbfs: -50.0
+
 # Renderer FFmpeg: python -m photo_inventory render --project-id ID
 render:
   # Pionowe kadry: rozmyte tło z tego samego zdjęcia albo klasyczne czarne pasy.
@@ -78,6 +105,9 @@ render:
   music_fade_out_s: 2.8
   music_volume: 0.2
   music_crossfade_s: 0.5
+  narration_mode: subtitles # subtitles (domyślnie) albo voiceover
+  voice_id: marek # marek albo piotr
+  voice_speed: normal # slow, normal albo fast
   threads: 0 # 0 = automatyczny dobór liczby wątków; opcjonalnie ustaw konkretną wartość
   parallel_batches: 0 # 0 = automatycznie (do 3), albo wymuś 1–3 paczki jednocześnie
   profiles:

@@ -21,6 +21,8 @@ from photo_inventory.candidates import select_vision_candidates
 from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISION_NOTES_SCHEMA,
+    FilmFacts,
+    _story_prompt,
     api_metadata,
     run_concepts,
     run_describe,
@@ -512,6 +514,18 @@ class AiPipelineTests(unittest.TestCase):
                 stream=io.StringIO(),
             )
         self.assertEqual(requested_models, ["mock-model", "gemini-3.5-flash-lite"])
+
+    def test_storyboard_prompt_adds_voiceover_readability_only_when_selected(self):
+        facts = FilmFacts("", frozenset(), None, None)
+        subtitles = _story_prompt("podróż", "ciepło", facts, [], min_scenes=1, max_scenes=2)
+        voiceover = _story_prompt(
+            "podróż", "ciepło", facts, [], min_scenes=1, max_scenes=2,
+            narration_mode="voiceover",
+        )
+        hint = "podpisy mają brzmieć naturalnie czytane na głos"
+        self.assertNotIn(hint, subtitles)
+        self.assertIn(hint, voiceover)
+        self.assertIn("ukośników i nawiasów", voiceover)
 
     def test_stage_b_keeps_main_model_when_vision_model_is_configured(self):
         ids = self.write_project(1, with_vision_notes=True)
