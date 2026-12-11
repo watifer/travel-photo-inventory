@@ -941,7 +941,7 @@ class ZoompanIntegrationTests(unittest.TestCase):
                     [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "gray",
                      "-video_size", "320x180", "-framerate", "30", "-i", str(output), "-vf",
                      f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS", "-frames:v", str(end - start),
-                     "-f", "rawvideo", str(chunk)],
+                     "-fps_mode", "passthrough", "-f", "rawvideo", str(chunk)],
                     check=True,
                     capture_output=True,
                 )
