@@ -1,6 +1,7 @@
 """Loopback-only, lightweight browser workflow for creating a family travel film."""
 from __future__ import annotations
 
+import io
 import json
 import math
 import mimetypes
@@ -56,7 +57,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     text_fields = {
         "project_name": 120, "title": 120, "source_dir": 2048, "music_path": 2048, "notes": 4000, "answers": 4000,
         "subtitle": 100, "year": 100, "focus_person": 240,
-        "credit_people": 180, "credit_places": 180, "credit_other": 180,
+        "credit_people": 500, "credit_places": 500, "credit_other": 2000,
     }
     for key, limit in text_fields.items():
         if key not in state:
@@ -278,9 +279,9 @@ class CreatorApp:
         if state.get("include_credits", True):
             sections = []
             for heading, line in (
-                ("Kto był", state.get("credit_people", "")),
-                ("Miejsca / wyprawa", state.get("credit_places", "")),
-                ("Muzyka / inne", state.get("credit_other", "")),
+                ("Wystąpili", state.get("credit_people", "")),
+                ("Film realizowany był w", state.get("credit_places", "")),
+                ("Muzyka", state.get("credit_other", "")),
             ):
                 if line:
                     sections.append({"heading": heading, "lines": [line]})
@@ -491,7 +492,32 @@ class CreatorApp:
         else:
             subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def alternatives(self, project_id: str, photo_id: str, query: str | None = None) -> dict[str, Any]:
+    def _resolve_used_photo_ids(
+        self,
+        folder: Path,
+        by_id: dict[str, dict[str, Any]],
+        supplied: list[str] | None,
+    ) -> set[str]:
+        if supplied is None:
+            try:
+                storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+                scenes = storyboard.get("scenes", []) if isinstance(storyboard, dict) else []
+                supplied = [scene.get("photo_id") for scene in scenes if isinstance(scene, dict)]
+            except (OSError, ValueError, json.JSONDecodeError):
+                supplied = []
+        return {
+            photo_id for photo_id in supplied
+            if isinstance(photo_id, str) and PHOTO_ID_RE.fullmatch(photo_id) and photo_id in by_id
+        }
+
+    def alternatives(
+        self,
+        project_id: str,
+        photo_id: str,
+        query: str | None = None,
+        *,
+        exclude_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         """Return burst alternatives and locally ranked semantic matches or query results."""
         if query is not None and (not isinstance(query, str) or len(query) > 200):
             raise ValueError("Hasło wyszukiwania może mieć maksymalnie 200 znaków.")
@@ -524,9 +550,11 @@ class CreatorApp:
             embeddings = {}
             query_embedding = None
             index_available = False
+        excluded = self._resolve_used_photo_ids(folder, by_id, exclude_ids)
         result = rank_alternatives(
             project_id, photo_id, folder, by_id, moments, query,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
+            exclude_ids=excluded,
         )
         if query and query_embedding is not None and embeddings:
             result["matching_mode"] = "ONNX · tekst→obraz"
@@ -534,6 +562,54 @@ class CreatorApp:
             result["matching_mode"] = "ONNX · obraz↔obraz"
         else:
             result["matching_mode"] = "Lokalny fallback leksykalny"
+        result["index_available"] = index_available
+        return result
+
+    def search_photos(
+        self,
+        project_id: str,
+        query: str,
+        *,
+        exclude_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(query, str) or not query.strip() or len(query) > 200:
+            raise ValueError("Wpisz hasło wyszukiwania (maksymalnie 200 znaków).")
+        query = query.strip()
+        folder, manifest, moments = self._project_photos(project_id)
+        by_id = {photo["photo_id"]: photo for photo in manifest["photos"]}
+        excluded = self._resolve_used_photo_ids(folder, by_id, exclude_ids)
+        embeddings: dict[str, Any] = {}
+        query_embedding = None
+        vision_config: dict[str, Any] = {}
+        index_available = False
+        try:
+            from .vision_index import (
+                create_embedder, embedding_map, load_cached_embedding_index,
+                load_vision_config, model_status,
+            )
+            status = model_status(self.config_path, repository_root=self.repo_root)
+            if status["ready"]:
+                index = load_cached_embedding_index(project_id, folder / "embeddings.npz", model_id=status["model_id"])
+                embeddings = embedding_map(index)
+                index_available = bool(embeddings)
+                if embeddings:
+                    embedder = create_embedder(self.config_path, repository_root=self.repo_root)
+                    query_embedding = embedder.encode_text([query])[0]
+            vision_config = load_vision_config(self.config_path)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            embeddings = {}
+            query_embedding = None
+            index_available = False
+        from .creator_alternatives import rank_alternatives
+        result = rank_alternatives(
+            project_id, "gallery-search-base", folder, by_id, moments, query,
+            embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
+            exclude_ids=excluded, result_limit=24,
+        )
+        result["matching_mode"] = (
+            "ONNX · tekst→obraz" if query_embedding is not None and embeddings
+            else "Lokalny fallback leksykalny"
+        )
         result["index_available"] = index_available
         return result
 
@@ -583,19 +659,35 @@ class CreatorApp:
             episodes.append({"title": "Pozostałe zdjęcia", "photos": [self._photo_card(project_id, photo) for photo in leftovers]})
         return {"photos": [self._photo_card(project_id, photo) for photo in manifest["photos"]], "episodes": episodes}
 
-    def save_storyboard(self, project_id: str, storyboard: dict[str, Any]) -> dict[str, Any]:
+    def save_storyboard(
+        self,
+        project_id: str,
+        storyboard: dict[str, Any],
+        *,
+        allow_duplicates: bool = False,
+    ) -> dict[str, Any]:
         folder, manifest, _moments = self._project_photos(project_id)
         photos = manifest["photos"]
         by_id = {photo["photo_id"]: photo for photo in photos}
         scenes = storyboard.get("scenes")
         if not isinstance(scenes, list) or not 1 <= len(scenes) <= 65:
             raise ValueError("Scenariusz musi zawierać od 1 do 65 scen.")
+        old = None
+        try:
+            old = self._read_json(folder / "storyboard.json", "scenariusza")
+        except ValueError:
+            pass
+        old_scenes = old.get("scenes", []) if isinstance(old, dict) else []
+        old_ids = [scene.get("photo_id") for scene in old_scenes if isinstance(scene, dict)] if isinstance(old_scenes, list) else []
+        preexisting_duplicates = {photo_id for photo_id in old_ids if old_ids.count(photo_id) > 1}
         seen = set()
         cleaned = []
         for index, scene in enumerate(scenes, start=1):
-            if not isinstance(scene, dict) or scene.get("photo_id") not in by_id or scene["photo_id"] in seen:
-                raise ValueError("Każda scena musi wskazywać inne zdjęcie z tego projektu.")
+            if not isinstance(scene, dict) or scene.get("photo_id") not in by_id:
+                raise ValueError("Każda scena musi wskazywać zdjęcie z tego projektu.")
             photo_id = scene["photo_id"]
+            if photo_id in seen and not allow_duplicates and photo_id not in preexisting_duplicates:
+                raise ValueError("Każda scena musi wskazywać inne zdjęcie z tego projektu, chyba że powtórzenie zostało wybrane jawnie.")
             seen.add(photo_id)
             caption = scene.get("caption", "")
             duration = scene.get("duration_s", 5.0)
@@ -608,11 +700,6 @@ class CreatorApp:
         title = storyboard.get("title") or saved_state.get("title") or saved_state.get("project_name") or project_id
         if not isinstance(title, str) or len(title) > 140:
             raise ValueError("Tytuł scenariusza jest nieprawidłowy.")
-        old = None
-        try:
-            old = self._read_json(folder / "storyboard.json", "scenariusza")
-        except ValueError:
-            pass
         result = {"schema_version": "storyboard-v1", "title": title.strip(), "scenes": cleaned}
         for key in ("pace", "concept_id", "concept_title", "ordering_mode", "focus_person", "narrator_mode", "narrator_voice", "participants"):
             if key in storyboard:
@@ -664,7 +751,10 @@ class CreatorApp:
                     scenes[index]["duration_s"] = operation["duration_s"]
             else:
                 raise ValueError("Nieznana zmiana sceny.")
-        saved = self.save_storyboard(project_id, {**storyboard, "scenes": scenes})
+        saved = self.save_storyboard(
+            project_id, {**storyboard, "scenes": scenes},
+            allow_duplicates=operation.get("allow_duplicate") is True,
+        )
         return {"storyboard": saved, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
 
     def _mask_key(self) -> dict[str, Any]:
@@ -686,10 +776,13 @@ class CreatorApp:
                 raw = {}
         model = raw.get("model", "")
         vision_model = raw.get("vision_model", "") or ""
+        ai_options = raw.get("ai", {})
+        use_folder_tags = ai_options.get("use_folder_tags", False) if isinstance(ai_options, dict) else False
         return {
             "key": self._mask_key(),
             "model": normalize_model_name(model) if isinstance(model, str) else "",
             "vision_model": normalize_model_name(vision_model) if isinstance(vision_model, str) else "",
+            "use_folder_tags": use_folder_tags is True,
         }
 
     def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -716,7 +809,10 @@ class CreatorApp:
                 raise ValueError(f"Nieprawidłowa nazwa {label}.")
         model = normalize_model_name(model)
         vision_model = normalize_model_name(vision_model)
-        if model:
+        use_folder_tags = payload.get("use_folder_tags")
+        if use_folder_tags is not None and not isinstance(use_folder_tags, bool):
+            raise ValueError("use_folder_tags musi być wartością logiczną.")
+        if model or use_folder_tags is not None:
             import yaml
             raw = {}
             if self.config_path.is_file() and not self.config_path.is_symlink():
@@ -726,8 +822,15 @@ class CreatorApp:
                         raw = prior
                 except Exception:
                     raw = {}
-            raw["model"] = model.strip()
-            raw["vision_model"] = vision_model.strip()
+            if model:
+                raw["model"] = model.strip()
+                raw["vision_model"] = vision_model.strip()
+            if use_folder_tags is not None:
+                ai_options = raw.get("ai", {})
+                if not isinstance(ai_options, dict):
+                    ai_options = {}
+                ai_options["use_folder_tags"] = use_folder_tags
+                raw["ai"] = ai_options
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
             self._write_text_atomic(self.config_path, text)
@@ -914,7 +1017,7 @@ class CreatorApp:
         if action == "describe":
             def do_describe(update):
                 from .ai.pipeline import run_describe
-                output = __import__("io").StringIO()
+                output = io.StringIO()
                 result = run_describe(
                     project_id, project_dir=folder, config_path=self.config_path,
                     execute=True, stream=output,
@@ -931,12 +1034,52 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
-                    execute=True, force=bool(payload.get("force")), stream=__import__("io").StringIO(),
+                    execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
             return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id)
         if action == "storyboard":
-            def do_storyboard(_update):
+            def do_storyboard(update):
+                feedback = payload.get("feedback")
+                if isinstance(feedback, str) and feedback.strip():
+                    storyboard_path = folder / "storyboard.json"
+                    requested_ids = payload.get("photo_ids")
+                    if isinstance(requested_ids, list) and all(isinstance(photo_id, str) for photo_id in requested_ids):
+                        known_ids = {photo["photo_id"] for photo in self._manifest(folder)["photos"]}
+                        active_ids = list(dict.fromkeys(photo_id for photo_id in requested_ids if photo_id in known_ids))
+                    else:
+                        try:
+                            current_storyboard = self._read_json(storyboard_path, "scenariusza")
+                            current_scenes = current_storyboard.get("scenes", []) if isinstance(current_storyboard, dict) else []
+                            active_ids = list(dict.fromkeys(
+                                scene.get("photo_id") for scene in current_scenes
+                                if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)
+                            ))
+                        except (OSError, ValueError, json.JSONDecodeError):
+                            active_ids = []
+                    described_ids: set[str] = set()
+                    notes_path = folder / "vision_notes.json"
+                    if notes_path.is_file() and not notes_path.is_symlink():
+                        try:
+                            notes_doc = self._read_json(notes_path, "opisów zdjęć")
+                            notes_items = notes_doc.get("photos", []) if isinstance(notes_doc, dict) else []
+                            described_ids = {
+                                item.get("photo_id") for item in notes_items
+                                if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+                                and isinstance(item.get("vision_notes"), str) and item["vision_notes"].strip()
+                            } if isinstance(notes_items, list) else set()
+                        except (OSError, ValueError, json.JSONDecodeError):
+                            described_ids = set()
+                    missing_ids = [photo_id for photo_id in active_ids if photo_id not in described_ids]
+                    if missing_ids:
+                        from .ai.pipeline import run_describe
+                        update(0, len(missing_ids), f"Opisuję {len(missing_ids)} nowych zdjęć przed poprawą scenariusza…")
+                        run_describe(
+                            project_id, project_dir=folder, config_path=self.config_path,
+                            photo_ids=missing_ids, execute=True, stream=io.StringIO(),
+                            progress_callback=update,
+                        )
+                        update(len(missing_ids), len(missing_ids), "Nowe zdjęcia opisane; poprawiam scenariusz…")
                 from .ai.pipeline import run_storyboard
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
@@ -948,7 +1091,7 @@ class CreatorApp:
                     participants=payload.get("participants", state.get("credit_people", "")),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
-                    execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=__import__("io").StringIO(),
+                    execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
                 )
                 storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
                 storyboard_doc["title"] = payload.get("title") or storyboard_doc.get("title") or state.get("title") or project_id
@@ -1196,9 +1339,26 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     return
                 elif re.fullmatch(r"/api/project/[^/]+/alternatives/[0-9a-f]{12}", path):
                     _api, _project, project_id, _alt, photo_id = path.strip("/").split("/")
-                    query_values = parse_qs(parsed.query).get("query", [""])
-                    alternatives = app.alternatives(project_id, photo_id, query=query_values[0])
+                    query_params = parse_qs(parsed.query, keep_blank_values=True)
+                    query_values = query_params.get("query", [""])
+                    include_used = query_params.get("include_used") == ["1"]
+                    supplied_excludes = [] if include_used else query_params.get("exclude_ids")
+                    if supplied_excludes is not None and len(supplied_excludes) > 1000:
+                        raise ValueError("Za dużo identyfikatorów wykluczonych zdjęć.")
+                    alternatives = app.alternatives(
+                        project_id, photo_id, query=query_values[0], exclude_ids=supplied_excludes,
+                    )
                     result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"], "matching_mode": alternatives["matching_mode"], "index_available": alternatives["index_available"]}
+                elif re.fullmatch(r"/api/project/[^/]+/photos/search", path):
+                    project_id = path.split("/")[3]
+                    query_params = parse_qs(parsed.query, keep_blank_values=True)
+                    query_values = query_params.get("query", [""])
+                    include_used = query_params.get("include_used") == ["1"]
+                    supplied_excludes = [] if include_used else query_params.get("exclude_ids")
+                    if supplied_excludes is not None and len(supplied_excludes) > 1000:
+                        raise ValueError("Za dużo identyfikatorów wykluczonych zdjęć.")
+                    search = app.search_photos(project_id, query_values[0], exclude_ids=supplied_excludes)
+                    result = {"photos": search["similar"], "matching_mode": search["matching_mode"], "index_available": search["index_available"]}
                 elif re.fullmatch(r"/api/project/[^/]+/photos", path):
                     project_id = path.split("/")[3]
                     result = app.photo_groups(project_id)

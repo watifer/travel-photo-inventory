@@ -6,6 +6,10 @@ model: SET_MODEL_FROM_LIST_MODELS
 # Puste lub pominięte pole używa powyższego modelu.
 vision_model: ""
 
+# Etap A domyślnie nie używa nazw folderów jako tematycznych podpowiedzi.
+ai:
+  use_folder_tags: false
+
 # Etap A: dozwolone wartości 10–15 zdjęć na partię.
 batch_size: 12
 

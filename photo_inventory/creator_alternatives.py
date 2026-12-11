@@ -108,6 +108,8 @@ def rank_alternatives(
     embeddings: dict[str, Any] | None = None,
     query_embedding: Any | None = None,
     vision_config: dict[str, Any] | None = None,
+    exclude_ids: set[str] | None = None,
+    result_limit: int = 12,
 ) -> dict[str, Any]:
     """Return local burst alternatives, semantic matches, or query results."""
     config = vision_config or {}
@@ -167,7 +169,10 @@ def rank_alternatives(
 
     base_words, base_motifs, base_has_people, base_inside_car = image_features(notes_by_id.get(photo_id, ""))
     source_features = base_words | base_motifs
-    blocked = set(same_ids) | {photo_id}
+    moment_ids = set(same_ids)
+    same_ids = [photo_id for photo_id in same_ids if photo_id not in (exclude_ids or set())]
+    blocked = moment_ids | {photo_id} | (exclude_ids or set())
+    result_limit = max(1, min(24, int(result_limit)))
     burst_for_photo: dict[str, str] = {}
     for episode_index, episode in enumerate(moments.get("episodes", [])):
         if not isinstance(episode, dict):
@@ -206,7 +211,7 @@ def rank_alternatives(
             for score, candidate_id in sorted(
                 (item for item in onnx_results.values() if item[0] >= text_cutoff),
                 key=lambda pair: (-pair[0], pair[1]),
-            )[:12]:
+)[:result_limit]:
                 card = _photo_card(project_id, by_id[candidate_id])
                 card["similarity"] = round(score, 3)
                 cards.append(card)
@@ -282,7 +287,7 @@ def rank_alternatives(
                 if previous is None or combined > previous[0] or (combined == previous[0] and candidate_id < previous[1]):
                     query_results[burst_key] = (combined, candidate_id)
             query_cards = []
-            for score, candidate_id in sorted(query_results.values(), key=lambda pair: (-pair[0], pair[1]))[:12]:
+            for score, candidate_id in sorted(query_results.values(), key=lambda pair: (-pair[0], pair[1]))[:result_limit]:
                 card = _photo_card(project_id, by_id[candidate_id])
                 card["similarity"] = round(score, 3)
                 query_cards.append(card)
@@ -348,7 +353,7 @@ def rank_alternatives(
         image_cutoff = max(image_min, scored[0][0] - image_margin)
         scored = [item for item in scored if item[0] >= image_cutoff]
     similar = []
-    for score, candidate_id in scored[:12]:
+    for score, candidate_id in scored[:result_limit]:
         card = _photo_card(project_id, by_id[candidate_id])
         card["similarity"] = round(score, 3)
         similar.append(card)

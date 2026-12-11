@@ -41,6 +41,8 @@ from photo_inventory.render import (
     _credit_font_size,
     _credit_lead_gap,
     _credit_row_gap,
+    _credits_rows,
+    wrap_text,
     _combine_batch_plans,
     _forced_fade_indices,
     _pace_transition_seconds,
@@ -437,6 +439,36 @@ class RendererTests(unittest.TestCase):
         expected_1440 = (1440 + final_layout.image_height) / (speed_1080 * 1440 / 1080)
         self.assertAlmostEqual(final_time, max(config.credits_duration_s, final_layout.line_count * config.credit_seconds_per_line, expected_1440))
         self.assertAlmostEqual(_credit_font_size("body", 2560 / 1920) / _credit_font_size("body", 1.0), 4 / 3, delta=0.02)
+
+    def test_new_credit_columns_legacy_aliases_comma_items_music_blocks_and_scroll_scaling(self):
+        credits = CreditsData(None, None, (
+            CreditsSection("Kto był", ("Ania i Tomek, sympatyczne wielbłądy\nRotana i Fanar hotel",)),
+            CreditsSection("Miejsca / wyprawa", ("góry i bezdroża Omanu, Muscat",)),
+            CreditsSection("Muzyka / inne", ("Silent Partner - Spring In My Step, YouTube\nDrugi utwór - Wykonawca",)),
+        ))
+        rows = _credits_rows("Podróż", credits)
+        headings = [row.text for row in rows if row.kind == "heading"]
+        self.assertEqual(headings, ["Wystąpili", "Film realizowany był w", "Muzyka"])
+        body = [row.text for row in rows if row.kind == "body"]
+        self.assertEqual(body, [
+            "Ania i Tomek", "sympatyczne wielbłądy", "Rotana i Fanar hotel",
+            "góry i bezdroża Omanu", "Muscat",
+            "Silent Partner - Spring In My Step", "YouTube", "Drugi utwór - Wykonawca",
+        ])
+        self.assertEqual(sum(row.kind == "spacer" for row in rows), 1)
+        music_font = ImageFont.truetype(str(_font_path()), 30)
+        wrapped_music = wrap_text("Silent Partner - Spring In My Step, YouTube", music_font, 1498, max_lines=4)
+        self.assertEqual(wrapped_music, ["Silent Partner - Spring In My Step, YouTube"])
+        font_file = _font_path()
+        layout = layout_credits("Podróż", credits, width=1920, font_path=font_file)
+        short_layout = layout_credits(
+            "Podróż", CreditsData(None, None, (CreditsSection("Wystąpili", ("Ania i Tomek",)),)),
+            width=1920, font_path=font_file,
+        )
+        config, _profiles, _directory = load_render_config(self.root / "missing.yaml")
+        self.assertGreater(layout.image_height, short_layout.image_height)
+        self.assertGreater(_credit_duration(layout, config, width=1920, height=1080),
+                           _credit_duration(short_layout, config, width=1920, height=1080))
 
     def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
         output = io.StringIO()
