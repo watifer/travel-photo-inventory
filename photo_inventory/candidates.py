@@ -380,14 +380,14 @@ def _technical_photo_score(path: Path) -> float:
         return float("-inf")
 
 
-def select_vision_candidates(
+def _legacy_select_vision_candidates(
     photos: list[dict[str, Any]],
     moments: dict[str, Any] | None,
     *,
     max_photos: int,
     preview_root: Path,
 ) -> list[dict[str, Any]]:
-    """Select technically strong, burst-diverse photos evenly across moments."""
+    """Legacy lexical/technical selector, intentionally unchanged for fallback."""
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
         raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
     if max_photos == 0 or max_photos >= len(photos):
@@ -448,6 +448,119 @@ def select_vision_candidates(
                 selected.append(queue[depth])
         depth += 1
     return selected
+
+
+def _cosine(left: Any, right: Any) -> float:
+    try:
+        a = left.tolist() if hasattr(left, "tolist") else list(left)
+        b = right.tolist() if hasattr(right, "tolist") else list(right)
+        if len(a) != len(b) or not a:
+            return -1.0
+        dot = sum(float(x) * float(y) for x, y in zip(a, b))
+        norm_a = sum(float(x) ** 2 for x in a) ** 0.5
+        norm_b = sum(float(y) ** 2 for y in b) ** 0.5
+        return dot / (norm_a * norm_b) if norm_a and norm_b else -1.0
+    except (TypeError, ValueError, OverflowError):
+        return -1.0
+
+
+def select_vision_candidates(
+    photos: list[dict[str, Any]],
+    moments: dict[str, Any] | None,
+    *,
+    max_photos: int,
+    preview_root: Path,
+    embeddings: dict[str, Any] | None = None,
+    duplicate_threshold: float = 0.94,
+) -> list[dict[str, Any]]:
+    """Select strong and visually diverse frames; absent vectors preserve legacy output."""
+    if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
+        raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
+    if isinstance(duplicate_threshold, bool) or not isinstance(duplicate_threshold, (int, float)) or not 0.0 <= duplicate_threshold <= 1.0:
+        raise ValueError("duplicate_threshold musi być liczbą z zakresu 0–1.")
+    if not embeddings:
+        return _legacy_select_vision_candidates(
+            photos, moments, max_photos=max_photos, preview_root=preview_root
+        )
+    if max_photos == 0 or max_photos >= len(photos):
+        return list(photos)
+
+    by_id = {photo["photo_id"]: photo for photo in photos}
+    episode_for: dict[str, str] = {}
+    burst_for: dict[str, str] = {}
+    episodes = (moments or {}).get("episodes", [])
+    for episode_index, episode in enumerate(episodes if isinstance(episodes, list) else []):
+        if not isinstance(episode, dict):
+            continue
+        episode_id = str(episode.get("moment_id") or f"episode-{episode_index}")
+        for photo_id in episode.get("photo_ids", []):
+            if photo_id in by_id:
+                episode_for.setdefault(photo_id, episode_id)
+        for burst_index, burst in enumerate(episode.get("bursts", [])):
+            if not isinstance(burst, dict):
+                continue
+            burst_id = str(burst.get("burst_id") or burst_index)
+            for photo_id in burst.get("photo_ids", []):
+                if photo_id in by_id:
+                    burst_for.setdefault(photo_id, f"{episode_id}:{burst_id}")
+    for photo in photos:
+        photo_id = photo["photo_id"]
+        episode_for.setdefault(photo_id, f"unassigned:{photo_id}")
+        burst_for.setdefault(photo_id, f"single:{photo_id}")
+
+    technical = {
+        photo["photo_id"]: _technical_photo_score(preview_root / f"{photo['photo_id']}.jpg")
+        for photo in photos
+    }
+    finite_scores = [score for score in technical.values() if score != float("-inf")]
+    low, high = (min(finite_scores), max(finite_scores)) if finite_scores else (0.0, 0.0)
+    tech_norm = {
+        photo_id: (0.5 if score == float("-inf") or high == low else max(0.0, min(1.0, (score - low) / (high - low))))
+        for photo_id, score in technical.items()
+    }
+    pending = list(photos)
+    chosen: list[dict[str, Any]] = []
+    selected_vectors: list[tuple[str, str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    while pending and len(chosen) < max_photos:
+        unique_candidates: list[tuple[float, int, dict[str, Any], float]] = []
+        duplicates: list[dict[str, Any]] = []
+        for order, candidate in enumerate(pending):
+            photo_id = candidate["photo_id"]
+            vector = embeddings.get(photo_id)
+            similarity = max((
+                _cosine(vector, selected_vector)
+                for _selected_id, _selected_burst, selected_vector in selected_vectors
+                if vector is not None
+            ), default=-1.0)
+            if vector is not None and similarity >= duplicate_threshold:
+                duplicates.append(candidate)
+                continue
+            novelty = max(0.0, min(1.0, 1.0 - similarity)) if similarity >= 0 else 0.5
+            episode_count = sum(1 for item in chosen if episode_for[item["photo_id"]] == episode_for[photo_id])
+            # MMR blends normalized sharpness/exposure with visual novelty,
+            # while gently balancing representation across temporal episodes.
+            score = 0.38 * tech_norm[photo_id] + 0.62 * novelty + 0.12 / (episode_count + 1)
+            unique_candidates.append((score, -order, candidate, similarity))
+        if unique_candidates:
+            _score, _order, best, _similarity = max(unique_candidates, key=lambda item: (item[0], item[1]))
+            pending.remove(best)
+            chosen.append(best)
+            vector = embeddings.get(best["photo_id"])
+            if vector is not None:
+                selected_vectors.append((best["photo_id"], burst_for[best["photo_id"]], vector))
+            continue
+        if not duplicates:
+            break
+        # Only relax duplicate suppression after every remaining candidate is
+        # a visual duplicate, to fill the requested budget when needed.
+        candidate = duplicates[0]
+        pending.remove(candidate)
+        chosen.append(candidate)
+        vector = embeddings.get(candidate["photo_id"])
+        if vector is not None:
+            selected_vectors.append((candidate["photo_id"], burst_for[candidate["photo_id"]], vector))
+    return chosen
 
 
 def run_candidates(source_dir: str | os.PathLike[str], output_dir: str | os.PathLike[str], report_name: str = "photo_candidates") -> tuple[Path, Path]:

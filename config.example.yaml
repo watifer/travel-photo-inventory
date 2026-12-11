@@ -22,6 +22,23 @@ storyboard_max_output_tokens: 16384
 # 0 analizuje wszystkie zdjęcia. CLI --max-vision-photos nadpisuje tę wartość.
 max_vision_photos: 150
 
+# Opcjonalne lokalne wektory obraz+tekst (bez API; pobieranie wyłącznie przez `vision download`).
+vision_index:
+  repository: onnx-community/siglip2-base-patch16-224-ONNX
+  revision: main
+  quantization: q8
+  image_size: 224
+  max_length: 64
+  batch_size: 16
+  duplicate_threshold: 0.94
+  image_min_similarity: 0.77
+  image_top_margin: 0.065
+  text_min_similarity: 0.088
+  text_top_margin: 0.020
+  text_query_template: "zdjęcie przedstawiające {query}"
+  lexical_bonus: 0.06
+  category_mismatch_penalty: 0.12
+
 # Tempo bazowe storyboardu; CLI ai storyboard --pace może je nadpisać.
 pace: naturalne # spokojne | naturalne | dynamiczne
 

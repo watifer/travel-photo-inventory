@@ -259,6 +259,38 @@ def main(argv: list[str] | None = None) -> int:
         return _scan_main(arguments[1:])
     if arguments and arguments[0] == "ai":
         return _ai_main(arguments[1:])
+    if arguments and arguments[0] == "vision":
+        parser = argparse.ArgumentParser(prog="photo-inventory vision", description="Opcjonalny indeks zdjęć ONNX działający lokalnie.")
+        parser.add_argument("action", choices=("status", "download", "index"))
+        parser.add_argument("--project-dir", help="Bezpośrednia ścieżka do katalogu prywatnego projektu.")
+        parser.add_argument("--project-id", help="ID projektu w data/story_projects/<project_id>.")
+        parser.add_argument("--config", help="Ścieżka do config.yaml.")
+        args = parser.parse_args(arguments[1:])
+        try:
+            from .vision_index import build_project_index, download_vision_model, model_status
+            if args.action == "status":
+                import json
+                print(json.dumps(model_status(args.config), ensure_ascii=False, indent=2))
+            elif args.action == "download":
+                path = download_vision_model(args.config, progress_callback=lambda done, total, message: print(message))
+                print(f"Model ONNX gotowy: {path}")
+            else:
+                if args.project_id and args.project_dir:
+                    parser.error("vision index przyjmuje --project-id albo --project-dir, nie oba naraz")
+                if not args.project_id and not args.project_dir:
+                    parser.error("vision index wymaga --project-id albo --project-dir")
+                if args.project_id:
+                    from .project_scan import project_dir_for, safe_project_id
+                    project_dir = project_dir_for(safe_project_id(args.project_id))
+                else:
+                    project_dir = Path(args.project_dir)
+                import json
+                result = build_project_index(project_dir, config_path=args.config, progress_callback=lambda done, total, message: print(message))
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Błąd indeksu wizualnego: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if arguments and arguments[0] == "candidates":
         parser = argparse.ArgumentParser(
             prog="photo-inventory candidates",

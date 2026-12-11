@@ -49,6 +49,10 @@ python -m unittest discover -s tests -v
 
 Aby zacząć bez wpisywania poleceń, uruchom `Uruchom_Kreator.bat` w katalogu projektu. Wymaga środowiska `.venv` z dodatkami AI i renderowania; jeśli go brakuje, skrypt pokaże gotowe polecenia instalacji. Możesz też uruchomić `python -m photo_inventory creator` — domyślnie Kreator nasłuchuje wyłącznie na `127.0.0.1:8765` i otwiera przeglądarkę. `--port 0` wybiera wolny port, a `--no-browser` wyłącza automatyczne otwarcie.
 
+### Opcjonalne lokalne podobieństwo zdjęć (ONNX)
+
+Lokalny indeks obraz+tekst jest opcjonalny i nie korzysta z PyTorch, Transformers ani zewnętrznych API. Zainstaluj go osobno przez `python -m pip install -e ".[vision]"` (albo `python -m pip install -r requirements-vision.txt`). Samo uruchomienie programu nie pobiera modelu. Pobieranie jest jawne: sprawdź `python -m photo_inventory vision status`, a następnie uruchom `python -m photo_inventory vision download` lub użyj przycisku w Ustawieniach Kreatora. Indeks projektu utworzysz poleceniem `python -m photo_inventory vision index --project-dir data/story_projects/ID` albo w panelu alternatyw zdjęć. Wektory pozostają w prywatnym `embeddings.npz`; bez dodatków lub modelu Kreator zachowuje dotychczasowe wyszukiwanie leksykalne.
+
 W interfejsie wybierz folder zdjęć, długość i styl historii, popraw scenariusz, a następnie wygeneruj MP4. Zdjęcia źródłowe i muzyka są tylko do odczytu. Dane projektu, miniatury, scenariusz, ustawienia napisów oraz MP4 pozostają w `data/story_projects/<project_id>/`; lokalny klucz Gemini zapisuje się w ignorowanym `data/creator_secrets.json` (lub może pochodzić z `GEMINI_API_KEY` / `.env`). Klucz nie jest wyświetlany ponownie ani zapisywany w logach. Modele można ustawić w panelu Ustawienia. Błąd 429 oznacza limit zapytań na minutę albo dzienny limit konta; odczekaj lub wybierz model o dostępniejszym limicie, w tym osobny model do opisu zdjęć.
 
 ## Lokalna galeria GEO i czasu

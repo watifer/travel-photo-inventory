@@ -83,6 +83,7 @@ def _ensure_private_project_dir(project_dir: Path) -> None:
         project_dir / "vision_notes.json",
         project_dir / "storyboard.json",
         project_dir / "moments.json",
+        project_dir / "embeddings.npz",
         project_dir / "story_concepts.json",
         project_dir / "previews" / ("a" * 12 + ".jpg"),
     )

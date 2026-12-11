@@ -491,7 +491,7 @@ class CreatorApp:
         else:
             subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def alternatives(self, project_id: str, photo_id: str, query: str | None = None) -> dict[str, list[dict[str, Any]]]:
+    def alternatives(self, project_id: str, photo_id: str, query: str | None = None) -> dict[str, Any]:
         """Return burst alternatives and locally ranked semantic matches or query results."""
         if query is not None and (not isinstance(query, str) or len(query) > 200):
             raise ValueError("Hasło wyszukiwania może mieć maksymalnie 200 znaków.")
@@ -502,7 +502,66 @@ class CreatorApp:
         by_id = {photo["photo_id"]: photo for photo in manifest["photos"]}
         if photo_id not in by_id:
             raise ValueError("Nie znaleziono zdjęcia.")
-        return rank_alternatives(project_id, photo_id, folder, by_id, moments, query)
+        embeddings: dict[str, Any] = {}
+        query_embedding = None
+        vision_config: dict[str, Any] = {}
+        index_available = False
+        try:
+            from .vision_index import (
+                create_embedder, embedding_map, load_cached_embedding_index,
+                load_vision_config, model_status,
+            )
+            status = model_status(self.config_path, repository_root=self.repo_root)
+            if status["ready"]:
+                index = load_cached_embedding_index(project_id, folder / "embeddings.npz", model_id=status["model_id"])
+                embeddings = embedding_map(index)
+                index_available = bool(embeddings)
+                if query:
+                    embedder = create_embedder(self.config_path, repository_root=self.repo_root)
+                    query_embedding = embedder.encode_text([query])[0]
+            vision_config = load_vision_config(self.config_path)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            embeddings = {}
+            query_embedding = None
+            index_available = False
+        result = rank_alternatives(
+            project_id, photo_id, folder, by_id, moments, query,
+            embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
+        )
+        if query and query_embedding is not None and embeddings:
+            result["matching_mode"] = "ONNX · tekst→obraz"
+        elif not query and photo_id in embeddings:
+            result["matching_mode"] = "ONNX · obraz↔obraz"
+        else:
+            result["matching_mode"] = "Lokalny fallback leksykalny"
+        result["index_available"] = index_available
+        return result
+
+    def vision_status(self) -> dict[str, Any]:
+        from .vision_index import model_status
+        return model_status(self.config_path, repository_root=self.repo_root)
+
+    def start_vision_download(self) -> str:
+        from .vision_index import download_vision_model
+        return self._start_job(
+            "Pobieranie lokalnego modelu wizualnego",
+            lambda update: {"model_dir": str(download_vision_model(
+                self.config_path, repository_root=self.repo_root,
+                progress_callback=lambda done, total, message: update(done, total, message),
+            ))},
+        )
+
+    def start_vision_index(self, project_id: str) -> str:
+        from .vision_index import build_project_index
+        folder, _manifest, _moments = self._project_photos(project_id)
+        return self._start_job(
+            "Indeksowanie zdjęć lokalnym modelem ONNX",
+            lambda update: build_project_index(
+                folder, config_path=self.config_path, repository_root=self.repo_root,
+                progress_callback=lambda done, total, message: update(done, total, message),
+            ),
+            project_id=project_id,
+        )
 
 
     def _photo_card(self, project_id: str, photo: dict[str, Any]) -> dict[str, Any]:
@@ -1113,6 +1172,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = app.job(path.rsplit("/", 1)[1])
                 elif path == "/api/settings":
                     result = app.settings()
+                elif path == "/api/vision/status":
+                    result = app.vision_status()
                 elif re.fullmatch(r"/api/project/[^/]+", path):
                     project_id = path.split("/")[3]
                     result = app.project(project_id)
@@ -1137,7 +1198,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     _api, _project, project_id, _alt, photo_id = path.strip("/").split("/")
                     query_values = parse_qs(parsed.query).get("query", [""])
                     alternatives = app.alternatives(project_id, photo_id, query=query_values[0])
-                    result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"]}
+                    result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"], "matching_mode": alternatives["matching_mode"], "index_available": alternatives["index_available"]}
                 elif re.fullmatch(r"/api/project/[^/]+/photos", path):
                     project_id = path.split("/")[3]
                     result = app.photo_groups(project_id)
@@ -1165,6 +1226,11 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = app.save_settings(data)
                 elif path == "/api/settings/models":
                     result = {"job_id": app.start_models_job()}
+                elif path == "/api/vision/download":
+                    result = {"job_id": app.start_vision_download()}
+                elif re.fullmatch(r"/api/project/[^/]+/vision/index", path):
+                    project_id = path.split("/")[3]
+                    result = {"job_id": app.start_vision_index(project_id)}
                 elif path == "/api/dialog":
                     result = {"job_id": app.start_dialog(data.get("mode", ""))}
                 elif re.fullmatch(r"/api/project/[^/]+/state", path):

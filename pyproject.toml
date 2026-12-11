@@ -12,6 +12,7 @@ dependencies = ["Pillow>=12.0,<14.0"]
 
 [project.optional-dependencies]
 heif = ["pillow-heif>=1.8.1,<2.0"]
+vision = ["numpy>=1.26", "onnxruntime>=1.18", "tokenizers>=0.19", "huggingface-hub>=0.24"]
 render = ["PyYAML>=6.0,<7.0"]
 ai = [
     "google-genai>=3.0,<4.0",
