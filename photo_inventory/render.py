@@ -925,6 +925,23 @@ def load_credits(path: str | os.PathLike[str] | None, config: RenderConfig) -> C
     raise RenderError("Plik --credits musi mieć rozszerzenie .yaml, .yml, .md albo .markdown.")
 
 
+def _canonical_credit_heading(heading: str) -> str:
+    folded = " ".join(heading.casefold().split())
+    aliases = {
+        "kto był": "Wystąpili",
+        "wystąpili": "Wystąpili",
+        "miejsca / wyprawa": "Film realizowany był w",
+        "film realizowany był w": "Film realizowany był w",
+        "muzyka / inne": "Muzyka",
+        "muzyka": "Muzyka",
+    }
+    return aliases.get(folded, heading.strip())
+
+
+def _split_credit_items(text: str) -> list[str]:
+    return [part.strip() for part in re.split(r",|\n", text) if part.strip()]
+
+
 def _credits_rows(title: str, credits: CreditsData) -> tuple[CreditRow, ...]:
     rows = [CreditRow("title", title)]
     if credits.subtitle:
@@ -932,13 +949,28 @@ def _credits_rows(title: str, credits: CreditsData) -> tuple[CreditRow, ...]:
     if credits.year:
         rows.append(CreditRow("year", credits.year))
     for section in credits.sections:
-        if section.heading:
-            rows.append(CreditRow("heading", section.heading))
-        rows.extend(CreditRow("body", line) for line in section.lines)
+        heading = _canonical_credit_heading(section.heading)
+        normalized = heading.casefold()
+        if heading:
+            rows.append(CreditRow("heading", heading))
+        if normalized in {"wystąpili", "film realizowany był w"}:
+            for line in section.lines:
+                rows.extend(CreditRow("body", item) for item in _split_credit_items(line))
+        elif normalized == "muzyka":
+            track_count = 0
+            for line in section.lines:
+                tracks = [part.strip() for part in line.splitlines() if part.strip()]
+                for track in tracks:
+                    if track_count:
+                        rows.append(CreditRow("spacer", ""))
+                    rows.extend(CreditRow("body", item) for item in _split_credit_items(track))
+                    track_count += 1
+        else:
+            rows.extend(CreditRow("body", line) for line in section.lines)
     return tuple(rows)
 
 
-_CREDIT_FONT_SIZES = {"title": 48, "subtitle": 30, "year": 27, "heading": 44, "body": 30}
+_CREDIT_FONT_SIZES = {"title": 48, "subtitle": 30, "year": 27, "heading": 44, "body": 30, "spacer": 16}
 
 
 def _credit_font_size(kind: str, scale: float) -> int:
@@ -947,7 +979,7 @@ def _credit_font_size(kind: str, scale: float) -> int:
 
 def _credit_row_gap(kind: str, size: int) -> int:
     # More air after headings separates each credit section at a glance.
-    factor = {"title": 0.9, "heading": 1.0, "body": 0.65}.get(kind, 0.45)
+    factor = {"title": 0.9, "heading": 1.0, "body": 0.65, "spacer": 2.5}.get(kind, 0.45)
     return round(size * factor)
 
 

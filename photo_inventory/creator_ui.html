@@ -746,20 +746,25 @@
             >
             <div id="creditsFields" class="grid">
               <div class="field">
-                <label>Kto był</label
+                <label>Wystąpili</label
                 ><input
                   id="creditPeople"
-                  maxlength="180"
+                  maxlength="500"
                   placeholder="np. Ania i Tomek, albo Ania"
                 />
               </div>
               <div class="field">
-                <label>Miejsca / wyprawa</label
-                ><input id="creditPlaces" maxlength="180" />
+                <label>Film realizowany był w</label
+                ><input id="creditPlaces" maxlength="500" />
               </div>
               <div class="field">
-                <label>Muzyka / inne</label
-                ><input id="creditOther" maxlength="180" />
+                <label>Muzyka</label
+                ><textarea
+                  id="creditOther"
+                  rows="3"
+                  maxlength="2000"
+                  placeholder="Jeden utwór w linii, np.: Silent Partner - Spring In My Step, YouTube"
+                ></textarea>
               </div>
             </div>
           </div>
@@ -1009,6 +1014,8 @@
             użyć ich tylko do opisu zdjęć.
           </div>
         </div>
+        <label class="row"><input id="useFolderTags" type="checkbox" /> Użyj nazw folderów jako dodatkowego kontekstu w opisach AI</label>
+        <div class="help">Domyślnie opisy Etapu A powstają bez nazw folderów i plików.</div>
         <section class="field" aria-labelledby="localVisionHeading">
           <h3 id="localVisionHeading">Lokalne podobieństwo zdjęć (ONNX)</h3>
           <div class="muted" id="localVisionStatus">Sprawdzam dostępność lokalnego modelu…</div>
@@ -2113,9 +2120,9 @@
       function insertBelowLabel(index) {
         return `Wstaw poniżej (po scenie ${index + 1})`;
       }
-      async function replaceAlternative(photo, index, fromLightbox = false) {
+      async function replaceAlternative(photo, index, fromLightbox = false, allowUsed = false) {
         const used = sceneNumberForPhoto(photo.photo_id, index);
-        if (used) {
+        if (used && !allowUsed) {
           toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
           return;
         }
@@ -2129,6 +2136,7 @@
           action: "replace",
           index,
           photo_id: photo.photo_id,
+          allow_duplicate: allowUsed,
         });
         if (!result) return;
         if (keepPanel) await showAlternatives(index, photo.photo_id);
@@ -2140,10 +2148,24 @@
           if (delta) window.scrollBy({ top: delta, behavior: "auto" });
         }
       }
-      function makeAlternativeCard(photo, index, kind) {
+      function activeScenarioPhotoIds(exceptIndex = -1) {
+        return [...new Set((project?.storyboard?.scenes || [])
+          .filter((scene, i) => i !== exceptIndex)
+          .map((scene) => scene.photo_id)
+          .filter(Boolean))];
+      }
+      function withExcludedPhotos(url, photoIds, includeUsed = false) {
+        const params = new URLSearchParams();
+        (photoIds || []).forEach((photoId) => params.append("exclude_ids", photoId));
+        if (includeUsed) params.set("include_used", "1");
+        const suffix = params.toString();
+        return suffix ? `${url}${url.includes("?") ? "&" : "?"}${suffix}` : url;
+      }
+      function makeAlternativeCard(photo, index, kind, allowUsed = false) {
         const item = document.createElement("div");
         item.className = `alt ${kind}`;
         const used = sceneNumberForPhoto(photo.photo_id, index);
+        const blockedByUse = !!used && !allowUsed;
         const img = document.createElement("img");
         setImage(img, photo.thumb_url);
         img.alt = photo.relative_path;
@@ -2151,16 +2173,16 @@
         img.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          const actions = used
+          const actions = blockedByUse
             ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
             : {
                 primary: {
                   label: "Podmień to zdjęcie",
-                  run: () => replaceAlternative(photo, index, true),
+                  run: () => replaceAlternative(photo, index, true, !!used),
                 },
                 secondary: {
                   label: insertBelowLabel(index),
-                  run: () => addPhotoToStoryboard(photo, index),
+                  run: () => addPhotoToStoryboard(photo, index, !!used),
                 },
               };
           openLightbox(photo.photo_id, photo.relative_path, actions);
@@ -2177,24 +2199,24 @@
         const replace = document.createElement("button");
         replace.className = "btn secondary";
         replace.textContent = "Podmień to zdjęcie";
-        replace.disabled = !!used;
-        replace.dataset.conflictDisabled = used ? "true" : "false";
-        replace.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        replace.disabled = blockedByUse;
+        replace.dataset.conflictDisabled = blockedByUse ? "true" : "false";
+        replace.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         replace.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          replaceAlternative(photo, index);
+          replaceAlternative(photo, index, false, !!used);
         };
         const add = document.createElement("button");
         add.className = "btn secondary";
         add.textContent = insertBelowLabel(index);
-        add.disabled = !!used;
-        add.dataset.conflictDisabled = used ? "true" : "false";
-        add.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        add.disabled = blockedByUse;
+        add.dataset.conflictDisabled = blockedByUse ? "true" : "false";
+        add.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         add.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          addPhotoToStoryboard(photo, index);
+          addPhotoToStoryboard(photo, index, !!used);
         };
         item.append(replace, add);
         return item;
@@ -2206,6 +2228,8 @@
         kind,
         index,
         basePhotoId = null,
+        getExcludeIds = () => activeScenarioPhotoIds(),
+        allowUsed = false,
       ) {
         const group = document.createElement("section");
         group.className = `alt-group ${kind}`;
@@ -2225,7 +2249,7 @@
             const grid = document.createElement("div");
             grid.className = "alt-grid";
             items.forEach((photo) =>
-              grid.append(makeAlternativeCard(photo, index, kind)),
+              grid.append(makeAlternativeCard(photo, index, kind, allowUsed)),
             );
             group.append(grid);
           }
@@ -2278,7 +2302,7 @@
           const grid = document.createElement("div");
           grid.className = "alt-grid";
           photos.forEach((photo) =>
-            grid.append(makeAlternativeCard(photo, index, kind)),
+            grid.append(makeAlternativeCard(photo, index, kind, allowUsed)),
           );
           results.append(grid);
         };
@@ -2294,10 +2318,14 @@
             const suffix = value.trim()
               ? "?query=" + encodeURIComponent(value.trim())
               : "";
-            const response = await api(endpoint + suffix, null, "GET");
+            const response = await api(
+              withExcludedPhotos(endpoint + suffix, getExcludeIds(), allowUsed), null, "GET",
+            );
             hint.textContent = response.matching_mode === "ONNX · tekst→obraz"
               ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
-              : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
+              : response.matching_mode === "ONNX · obraz↔obraz"
+                ? "ONNX · podobieństwo obraz→obraz"
+                : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
             renderResults(response.similar_photos || []);
           } catch (error) {
             humanError(error);
@@ -2323,7 +2351,7 @@
         renderResults(items);
         panel.append(group);
       }
-      async function showAlternatives(index, photoId) {
+      async function showAlternatives(index, photoId, includeUsed = false) {
         const card = $("scenes").querySelector(`[data-scene-index="${index}"]`);
         const existing = card?.querySelector(".alt-panel");
         if (existing) {
@@ -2331,11 +2359,13 @@
           return;
         }
         try {
-          const r = await api(
+          const alternativesUrl =
             "/api/project/" +
-              encodeURIComponent(project.project_id) +
-              "/alternatives/" +
-              encodeURIComponent(photoId),
+            encodeURIComponent(project.project_id) +
+            "/alternatives/" +
+            encodeURIComponent(photoId);
+          const r = await api(
+            withExcludedPhotos(alternativesUrl, includeUsed ? [] : activeScenarioPhotoIds(index), includeUsed),
             null,
             "GET",
           );
@@ -2366,6 +2396,17 @@
           };
           head.append(copy, close);
           panel.append(head);
+          const showUsedLabel = document.createElement("label");
+          showUsedLabel.className = "muted";
+          const showUsed = document.createElement("input");
+          showUsed.type = "checkbox";
+          showUsed.checked = includeUsed;
+          showUsed.onchange = () => {
+            panel.remove();
+            showAlternatives(index, photoId, showUsed.checked);
+          };
+          showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
+          panel.append(showUsedLabel);
           const hasOnnxIndex = Boolean(r.index_available);
           const indexButton = document.createElement("button");
           indexButton.type = "button";
@@ -2384,7 +2425,7 @@
                 if (job.status === "done") {
                   toast("Indeks zdjęć zapisany lokalnie.");
                   panel.remove();
-                  showAlternatives(index, photoId);
+                  showAlternatives(index, photoId, showUsed.checked);
                 }
                 if (job.status === "error") {
                   indexButton.disabled = false;
@@ -2405,6 +2446,9 @@
             r.photos || [],
             "same",
             index,
+            null,
+            () => includeUsed ? [] : activeScenarioPhotoIds(index),
+            includeUsed,
           );
           appendAlternativeGroup(
             panel,
@@ -2413,6 +2457,8 @@
             "similar",
             index,
             photoId,
+            () => includeUsed ? [] : activeScenarioPhotoIds(index),
+            includeUsed,
           );
           card?.append(panel);
         } catch (error) {
@@ -2422,9 +2468,9 @@
           );
         }
       }
-      async function addPhotoToStoryboard(photo, afterIndex = null) {
+      async function addPhotoToStoryboard(photo, afterIndex = null, allowUsed = false) {
         const used = sceneNumberForPhoto(photo.photo_id);
-        if (used) {
+        if (used && !allowUsed) {
           toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
           return null;
         }
@@ -2437,6 +2483,7 @@
           photo_id: photo.photo_id,
           index: afterIndex,
           caption: "",
+          allow_duplicate: allowUsed,
         });
         if (!result) return;
         $("photoPicker").classList.add("hidden");
@@ -2458,10 +2505,11 @@
           setTimeout(() => target.classList.remove("just-added"), 2700);
         });
       }
-      function makePickerCard(photo) {
+      function makePickerCard(photo, allowUsed = false) {
         const item = document.createElement("div");
         item.className = "alt";
         const used = sceneNumberForPhoto(photo.photo_id);
+        const blockedByUse = !!used && !allowUsed;
         const img = document.createElement("img");
         setImage(img, photo.thumb_url);
         img.alt = photo.relative_path;
@@ -2472,12 +2520,12 @@
           openLightbox(
             photo.photo_id,
             photo.relative_path,
-            used
+            blockedByUse
               ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
               : {
                   primary: {
                     label: "Dodaj do filmu",
-                    run: () => addPhotoToStoryboard(photo),
+                    run: () => addPhotoToStoryboard(photo, null, !!used),
                   },
                 },
           );
@@ -2494,13 +2542,13 @@
         const add = document.createElement("button");
         add.className = "btn secondary";
         add.textContent = "Dodaj to zdjęcie";
-        add.disabled = !!used;
-        add.dataset.conflictDisabled = used ? "true" : "false";
-        add.title = used ? `Zdjęcie jest już w Scenie ${used}` : "";
+        add.disabled = blockedByUse;
+        add.dataset.conflictDisabled = blockedByUse ? "true" : "false";
+        add.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         add.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          addPhotoToStoryboard(photo);
+          addPhotoToStoryboard(photo, null, !!used);
         };
         item.append(add);
         return item;
@@ -2511,25 +2559,113 @@
           return;
         }
         try {
-          const r = await api(
-            "/api/project/" +
-              encodeURIComponent(project.project_id) +
-              "/photos",
-            null,
-            "GET",
-          );
-          allPhotos = r.photos;
-          $("photoPicker").replaceChildren();
-          $("photoPicker").classList.remove("hidden");
-          r.episodes.forEach((e) => {
-            const h = document.createElement("h3");
-            h.textContent = e.title;
-            $("photoPicker").append(h);
+          const endpoint = "/api/project/" + encodeURIComponent(project.project_id) + "/photos";
+          const r = await api(endpoint, null, "GET");
+          allPhotos = r.photos || [];
+          let includeUsed = false;
+          let activeQuery = "";
+          const picker = $("photoPicker");
+          picker.replaceChildren();
+          picker.classList.remove("hidden");
+          const toolbar = document.createElement("div");
+          toolbar.className = "alt-search";
+          const input = document.createElement("input");
+          input.type = "search";
+          input.maxLength = 200;
+          input.placeholder = "Szukaj po treści zdjęcia, np. wielbłąd, plaża, kawa, różowe auto";
+          input.setAttribute("aria-label", "Szukaj zdjęć w całym projekcie po treści obrazu");
+          const buttons = document.createElement("div");
+          buttons.className = "alt-search-buttons";
+          const searchButton = document.createElement("button");
+          searchButton.type = "button";
+          searchButton.className = "btn secondary";
+          searchButton.textContent = "Szukaj";
+          const clearButton = document.createElement("button");
+          clearButton.type = "button";
+          clearButton.className = "btn ghost";
+          clearButton.textContent = "Wyczyść";
+          const showUsedLabel = document.createElement("label");
+          showUsedLabel.className = "muted";
+          const showUsed = document.createElement("input");
+          showUsed.type = "checkbox";
+          showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
+          const hint = document.createElement("div");
+          hint.className = "muted alt-search-hint";
+          hint.textContent = "Wpisz hasło, aby przeszukać treść wszystkich zdjęć, albo wybierz kadr chronologicznie.";
+          buttons.append(searchButton, clearButton);
+          toolbar.append(input, buttons, showUsedLabel, hint);
+          const results = document.createElement("div");
+          results.className = "photo-picker-results";
+          picker.append(toolbar, results);
+          const hiddenIds = () => includeUsed ? [] : activeScenarioPhotoIds();
+          const renderGrid = (photos) => {
             const grid = document.createElement("div");
             grid.className = "alt-grid";
-            e.photos.forEach((photo) => grid.append(makePickerCard(photo)));
-            $("photoPicker").append(grid);
-          });
+            photos.forEach((photo) => grid.append(makePickerCard(photo, includeUsed)));
+            results.append(grid);
+          };
+          const renderChronology = () => {
+            results.replaceChildren();
+            (r.episodes || []).forEach((episode) => {
+              const photos = (episode.photos || []).filter((photo) => includeUsed || !activeScenarioPhotoIds().includes(photo.photo_id));
+              if (!photos.length) return;
+              const heading = document.createElement("h3");
+              heading.textContent = episode.title;
+              results.append(heading);
+              renderGrid(photos);
+            });
+          };
+          const search = async () => {
+            const value = input.value.trim();
+            if (!value) {
+              activeQuery = "";
+              hint.textContent = "Widok chronologiczny · użyj Szukaj, aby znaleźć kadry po treści obrazu.";
+              renderChronology();
+              return;
+            }
+            activeQuery = value;
+            searchButton.disabled = true;
+            clearButton.disabled = true;
+            try {
+              const url = withExcludedPhotos(endpoint + "/search?query=" + encodeURIComponent(value), hiddenIds(), includeUsed);
+              const response = await api(url, null, "GET");
+              hint.textContent = String(response.matching_mode || "").startsWith("ONNX ·")
+                ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
+                : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
+              results.replaceChildren();
+              if (!response.photos?.length) {
+                const empty = document.createElement("div");
+                empty.className = "muted";
+                empty.textContent = "Nie znaleziono zdjęć pasujących do hasła.";
+                results.append(empty);
+              } else renderGrid(response.photos);
+            } catch (error) {
+              humanError(error);
+              toast(`Nie udało się wyszukać zdjęć: ${error.message || "błąd serwera"}`);
+            } finally {
+              searchButton.disabled = false;
+              clearButton.disabled = false;
+            }
+          };
+          searchButton.onclick = search;
+          input.onkeydown = (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              search();
+            }
+          };
+          clearButton.onclick = () => {
+            input.value = "";
+            activeQuery = "";
+            hint.textContent = "Widok chronologiczny · użyj Szukaj, aby znaleźć kadry po treści obrazu.";
+            renderChronology();
+          };
+          showUsed.onchange = () => {
+            includeUsed = showUsed.checked;
+            if (activeQuery) search();
+            else renderChronology();
+          };
+          renderChronology();
         } catch (error) {
           humanError(error);
           toast(
@@ -2645,6 +2781,7 @@
         if (!text) return;
         startTask("/storyboard", $("sendFeedback"), "Poprawiam scenariusz…", {
           feedback: text,
+          photo_ids: [...new Set((project.storyboard.scenes || []).map((scene) => scene.photo_id).filter(Boolean))],
           pace: project.storyboard.pace,
           concept: project.storyboard.concept_id,
           ordering_mode:
@@ -2742,6 +2879,7 @@
             ? "Klucz ustawiony: " + s.key.masked
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
+          $("useFolderTags").checked = !!s.use_folder_tags;
           $("settingsModal").classList.remove("hidden");
           refreshLocalVisionStatus();
         } catch (e) {
@@ -2789,6 +2927,7 @@
             api_key: $("apiKey").value,
             model: $("mainModel").value,
             vision_model: $("visionModel").value,
+            use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";
           $("keyStatus").textContent = r.key.masked

@@ -51,7 +51,7 @@ ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów spoza tego, co widać. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie "" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; przykład: scena A „Ruszyliśmy za światłami, nie wiedząc jeszcze, że…”; scena B „…prowadzą prosto do najlepszego widoku dnia.” Nie nadużywaj mostów. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Każdy podpis MUSI być zgodny z vision_notes konkretnego photo_id oraz jego porą dnia i nie może przeczyć obrazowi: nie dodawaj ludzi do pustego krajobrazu, zachodu słońca w południe, morza w górach ani żadnych obiektów, osób czy zdarzeń niewidocznych w kadrze. Gdy brakuje faktu, pomiń go zamiast zgadywać. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Zachowaj kreatywność: szczególnie w trybie „Zaskocz mnie” unikaj sztywnego, dosłownego inwentaryzowania kadru („Na zdjęciu widać biały samochód na piasku”). Buduj klimat, humor, rytm opowieści i emocje podróży, ale bez sprzeczności z pikselami i porą dnia. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie \"\" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; nie nadużywaj mostów i nie pozwól, by most sugerował nieobecne zdarzenie. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
 
 CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
 
@@ -154,15 +154,16 @@ def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]]) -> list[d
     return [by_id[photo_id] for photo_id in selected_ids]
 
 
-def api_metadata(photo: dict[str, Any]) -> dict[str, Any]:
-    """Construct an explicit allowlist; GPS and all path fields are excluded."""
+def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dict[str, Any]:
+    """Construct a strict metadata allowlist; folder names are opt-in."""
     tags: list[str] = []
-    for tag in photo.get("folder_tags", []):
-        safe_tag = _safe_place_label(tag)
-        # A folder tag is one directory name, never a path. A name that looks
-        # like a coordinate or filesystem path is deliberately omitted.
-        if safe_tag and "/" not in safe_tag and "\\" not in safe_tag:
-            tags.append(safe_tag)
+    if use_folder_tags:
+        for tag in photo.get("folder_tags", []):
+            safe_tag = _safe_place_label(tag)
+            # A folder tag is one directory name, never a path. A name that looks
+            # like a coordinate or filesystem path is deliberately omitted.
+            if safe_tag and "/" not in safe_tag and "\\" not in safe_tag:
+                tags.append(safe_tag)
 
     taken_at = photo.get("taken_at")
     if isinstance(taken_at, str) and _contains_private_location_data(taken_at):
@@ -236,13 +237,18 @@ def _load_existing_vision_notes(path: Path, known_ids: set[str]) -> dict[str, st
     return results
 
 
-def _vision_document(photos: list[dict[str, Any]], notes: dict[str, str]) -> dict[str, Any]:
+def _vision_document(
+    photos: list[dict[str, Any]],
+    notes: dict[str, str],
+    *,
+    use_folder_tags: bool = False,
+) -> dict[str, Any]:
     # Rebuild from the current manifest so changed folder tags/date/place are
     # reflected after a rescan. Never copy unknown keys or local paths forward.
     return {
         "schema_version": VISION_NOTES_SCHEMA,
         "photos": [
-            {**api_metadata(photo), "vision_notes": notes[photo["photo_id"]]}
+            {**api_metadata(photo, use_folder_tags=use_folder_tags), "vision_notes": notes[photo["photo_id"]]}
             for photo in photos if photo["photo_id"] in notes
         ],
     }
@@ -266,11 +272,12 @@ def _print_describe_plan(
     print(f"Projekt: {project_id} | model Vision z config.yaml: {config.vision_model or config.model}", file=stream)
     print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
     print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
-    print("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, folder_tags, place_label.", file=stream)
+    fields = "photo_id, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
+    print(f"Pola metadanych wysyłane dla każdego zdjęcia: {fields}.", file=stream)
     print("Obraz: inline JPEG do 1024 px, bez EXIF; bajty obrazu nie są wypisywane w planie.", file=stream)
     for index, photo in enumerate(pending, start=1):
         local_path = photo.get("relative_path", "(brak ścieżki względnej)")
-        fields = api_metadata(photo)
+        fields = api_metadata(photo, use_folder_tags=config.use_folder_tags)
         print(f"  [{index}/{len(pending)}] lokalnie {local_path} -> {json.dumps(fields, ensure_ascii=False)}", file=stream)
     for index, batch in enumerate(batches, start=1):
         ids = ", ".join(photo["photo_id"] for photo in batch)
@@ -386,6 +393,7 @@ def run_describe(
     config_path: str | Path | None = None,
     project_dir: str | Path | None = None,
     max_vision_photos: int | None = None,
+    photo_ids: list[str] | None = None,
     execute: bool = False,
     client: Any | None = None,
     sleep=time.sleep,
@@ -421,19 +429,46 @@ def run_describe(
                 embeddings = embedding_map(index)
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = None
-    selected = select_vision_candidates(
-        photos, moments, max_photos=max_photos, preview_root=folder / "previews",
-        embeddings=embeddings, duplicate_threshold=duplicate_threshold,
-    )
-    if not selected:
-        raise AiError("Brak zdjęć do analizy Vision AI.")
+    by_id = {photo["photo_id"]: photo for photo in photos}
+    explicit_photo_ids = photo_ids is not None
+    if explicit_photo_ids:
+        if not isinstance(photo_ids, list) or len(photo_ids) > 5000 or any(
+            not isinstance(photo_id, str) or photo_id not in by_id for photo_id in photo_ids
+        ):
+            raise AiError("Lista photo_id do uzupełniającego opisu jest nieprawidłowa.")
+        requested_ids = list(dict.fromkeys(photo_ids))
+        selected = [by_id[photo_id] for photo_id in requested_ids]
+        prior_selection = moments.get("vision_photo_ids", [])
+        if isinstance(prior_selection, list) and prior_selection:
+            prior_ids = [photo_id for photo_id in prior_selection if isinstance(photo_id, str) and photo_id in by_id]
+        else:
+            # Older projects without a recorded Vision pool use the full manifest.
+            prior_ids = list(by_id)
+        expanded_ids = list(dict.fromkeys([*prior_ids, *requested_ids]))
+        selection_photos = [by_id[photo_id] for photo_id in expanded_ids]
+    else:
+        selected = select_vision_candidates(
+            photos, moments, max_photos=max_photos, preview_root=folder / "previews",
+            embeddings=embeddings, duplicate_threshold=duplicate_threshold,
+        )
+        if not selected:
+            raise AiError("Brak zdjęć do analizy Vision AI.")
+        selection_photos = list(selected)
     # Candidate selection balances moments; restore chronological context before
     # forming batches so each API request contains nearby dates together.
     selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
-    _set_vision_selection(moments, selected, folder)
+    selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
+    _set_vision_selection(moments, selection_photos, folder)
     _ready_photos(folder, selected)
     notes_path = folder / "vision_notes.json"
-    completed = _load_existing_vision_notes(notes_path, {photo["photo_id"] for photo in selected})
+    all_known_ids = set(by_id)
+    existing_notes = _load_existing_vision_notes(notes_path, all_known_ids)
+    completed = {
+        photo["photo_id"]: existing_notes[photo["photo_id"]]
+        for photo in selected if photo["photo_id"] in existing_notes
+    }
+    notes_for_save = dict(existing_notes) if explicit_photo_ids else dict(completed)
+    photos_for_save = photos if explicit_photo_ids else selected
     pending = [photo for photo in selected if photo["photo_id"] not in completed]
     _print_describe_plan(
         project_id=slug,
@@ -470,7 +505,7 @@ def run_describe(
             "Zwróć dokładnie jeden element photos dla każdego photo_id."
         ))]
         for photo in batch:
-            metadata = api_metadata(photo)
+            metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
             contents.append(types.Part.from_bytes(data=_read_preview_bytes(folder, photo), mime_type="image/jpeg"))
         return call_with_retry(
@@ -483,7 +518,11 @@ def run_describe(
         )
 
     def save_completed() -> None:
-        _atomic_write_json(notes_path, _vision_document(selected, completed))
+        notes_for_save.update(completed)
+        _atomic_write_json(
+            notes_path,
+            _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags),
+        )
 
     for batch_number, batch in enumerate(batches, start=1):
         response = request_batch(batch)

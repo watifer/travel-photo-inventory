@@ -363,6 +363,7 @@ class AiPipelineTests(unittest.TestCase):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
         self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
+        self.assertFalse(config.use_folder_tags)
         self.assertIsNone(config.vision_model, "legacy config without vision_model falls back to model")
         vision_config = self.root / "vision-model-config.yaml"
         vision_config.write_text(
@@ -370,6 +371,9 @@ class AiPipelineTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(load_ai_config(vision_config).vision_model, "gemini-3.5-flash-lite")
+        folder_context = self.root / "folder-context.yaml"
+        folder_context.write_text("model: models/mock-model\nai:\n  use_folder_tags: true\n", encoding="utf-8")
+        self.assertTrue(load_ai_config(folder_context).use_folder_tags)
         invalid = self.root / "invalid-scene-config.yaml"
         invalid.write_text("model: models/mock-model\nmin_scenes: 9\nmax_scenes: 8\n", encoding="utf-8")
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
@@ -447,7 +451,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("TRYB DRY-RUN", output.getvalue())
         self.assertIn("model Vision z config.yaml: mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
-        self.assertIn("photo_id, taken_at, folder_tags, place_label", output.getvalue())
+        self.assertIn("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, place_label.", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
         self.assertIn(ids[0], output.getvalue())
 
@@ -1082,7 +1086,9 @@ class AiPipelineTests(unittest.TestCase):
         item["folder_tags"] = ["Oman", r"C:\Photos", "23.1, 56.2"]
         item["place_label"] = r"C:\Photos\Oman"
         filtered = api_metadata(item)
-        self.assertEqual(filtered["folder_tags"], ["Oman"])
+        self.assertEqual(filtered["folder_tags"], [])
+        with_tags = api_metadata(item, use_folder_tags=True)
+        self.assertEqual(with_tags["folder_tags"], ["Oman"])
         self.assertIsNone(filtered["place_label"])
         self.assertNotIn("gps", filtered)
         self.assertNotIn("relative_path", filtered)

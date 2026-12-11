@@ -12,6 +12,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from PIL import Image
@@ -186,6 +187,84 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn(status, {400, 404})
         with self.assertRaises(ValueError):
             self.app._project_dir("../outside")
+
+    def test_alternatives_default_to_saved_storyboard_exclusions_and_allow_explicit_opt_in(self):
+        path = f"/api/project/{self.project_id}/alternatives/{self.ids[1]}"
+        status, _content_type, hidden_body = self.request(path)
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.ids[0], [photo["photo_id"] for photo in json.loads(hidden_body)["photos"]])
+        status, _content_type, shown_body = self.request(path + "?include_used=1")
+        self.assertEqual(status, 200)
+        self.assertIn(self.ids[0], [photo["photo_id"] for photo in json.loads(shown_body)["photos"]])
+
+    def test_gallery_onnx_search_endpoint_excludes_saved_photos_before_burst_dedupe_top1_and_limit(self):
+        extra_ids = [f"{number:012d}" for number in range(3, 30)]
+        manifest = self.app._manifest(self.project)
+        for number, photo_id in enumerate(extra_ids, start=3):
+            Image.new("RGB", (32, 24), (number * 7 % 255, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
+            manifest["photos"].append({
+                "photo_id": photo_id, "relative_path": f"day/{number}.jpg",
+                "preview_path": f"previews/{photo_id}.jpg", "taken_at": None,
+            })
+        self.write_json("manifest.json", manifest)
+        all_ids = [*self.ids, *extra_ids]
+        bursts = [{"burst_id": "excluded-pair", "photo_ids": [self.ids[1], extra_ids[0]]}]
+        bursts.extend({"burst_id": f"single-{photo_id}", "photo_ids": [photo_id]} for photo_id in [self.ids[0], *extra_ids[1:]])
+        self.write_json("moments.json", {"episodes": [{"moment_id": "all", "photo_ids": all_ids, "bursts": bursts}]})
+        self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [
+            {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
+            {"photo_id": self.ids[1], "caption": "Dalej", "duration_s": 5},
+        ]})
+
+        def vector(score):
+            return [score, (1 - score**2) ** 0.5]
+        scores = {self.ids[0]: 0.999, self.ids[1]: 0.98, extra_ids[0]: 0.96}
+        scores.update({photo_id: 0.959 - (index * 0.0007) for index, photo_id in enumerate(extra_ids[1:])})
+        fake_index = {"photo_ids": list(scores), "vectors": [vector(score) for score in scores.values()]}
+        fake_embedder = Mock()
+        fake_embedder.encode_text.return_value = [[1.0, 0.0]]
+        with (
+            patch("photo_inventory.vision_index.model_status", return_value={"ready": True, "model_id": "siglip-test"}),
+            patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=fake_index),
+            patch("photo_inventory.vision_index.create_embedder", return_value=fake_embedder),
+        ):
+            status, _content_type, body = self.request(
+                f"/api/project/{self.project_id}/photos/search?{urlencode({'query': 'wielbłąd'})}"
+            )
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        result_ids = [photo["photo_id"] for photo in response["photos"]]
+        self.assertEqual(response["matching_mode"], "ONNX · tekst→obraz")
+        self.assertEqual(len(result_ids), 24)
+        self.assertNotIn(self.ids[0], result_ids, "Stored active-storyboard photos are excluded before ranking")
+        self.assertNotIn(self.ids[1], result_ids)
+        self.assertIn(extra_ids[0], result_ids, "The best unused frame from a burst survives after its used representative is removed")
+        similarities = [photo["similarity"] for photo in response["photos"]]
+        self.assertEqual(similarities, sorted(similarities, reverse=True))
+        with (
+            patch("photo_inventory.vision_index.model_status", return_value={"ready": True, "model_id": "siglip-test"}),
+            patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=fake_index),
+            patch("photo_inventory.vision_index.create_embedder", return_value=fake_embedder),
+        ):
+            status, _content_type, body = self.request(
+                f"/api/project/{self.project_id}/photos/search?{urlencode({'query': 'wielbłąd', 'include_used': '1'})}"
+            )
+        self.assertEqual(status, 200)
+        opted_in_ids = [photo["photo_id"] for photo in json.loads(body)["photos"]]
+        self.assertIn(self.ids[0], opted_in_ids, "Explicit opt-in bypasses the saved-storyboard fallback")
+
+    def test_gallery_search_falls_back_to_lexical_without_an_index(self):
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[1], "vision_notes": "Wielbłąd stoi na piaszczystej drodze."},
+        ]})
+        with patch("photo_inventory.vision_index.model_status", return_value={"ready": False}):
+            status, _content_type, body = self.request(
+                f"/api/project/{self.project_id}/photos/search?{urlencode({'query': 'wielbłąd'})}"
+            )
+        self.assertEqual(status, 200)
+        response = json.loads(body)
+        self.assertEqual(response["matching_mode"], "Lokalny fallback leksykalny")
+        self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
 
     def test_alternative_query_searches_notes_folder_tags_and_filenames_without_changing_burst_group(self):
         extra_ids = [f"{number:012d}" for number in range(3, 7)]
@@ -407,6 +486,35 @@ class CreatorWebTests(unittest.TestCase):
         response = self.app.alternatives(self.project_id, self.ids[0])
         self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
 
+    def test_use_folder_tags_setting_is_opt_in_and_persisted_without_overwriting_other_config(self):
+        status, _content_type, body = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["use_folder_tags"])
+        saved = self.app.save_settings({"use_folder_tags": True})
+        self.assertTrue(saved["use_folder_tags"])
+        config = self.root / "config.yaml"
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("use_folder_tags: true", text)
+        self.app.save_settings({"use_folder_tags": False})
+        self.assertFalse(self.app.settings()["use_folder_tags"])
+        with self.assertRaises(ValueError):
+            self.app.save_settings({"use_folder_tags": "yes"})
+
+    def test_storyboard_feedback_describes_missing_active_scene_photos_first(self):
+        with (
+            patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}) as describe,
+            patch("photo_inventory.ai.pipeline.run_storyboard", return_value={"scene_count": 1}) as storyboard,
+        ):
+            job_id = self.app.start_ai_job(self.project_id, "storyboard", {
+                "feedback": "Popraw podpisy zgodnie ze zdjęciami.",
+                "photo_ids": [self.ids[0]],
+            })
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(describe.call_args.kwargs["photo_ids"], [self.ids[0]])
+        self.assertTrue(describe.call_args.kwargs["execute"])
+        self.assertTrue(storyboard.called)
+
     def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
@@ -420,6 +528,15 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Wyczyść", html)
         self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
         self.assertIn("Odśwież indeks ONNX", html)
+        self.assertIn("/search?query=", html)
+        self.assertIn("Pokaż też już użyte", html)
+        self.assertIn("Szukaj po treści zdjęcia", html)
+        self.assertIn("ONNX · podobieństwo obraz→obraz", html)
+        self.assertIn("Wystąpili", html)
+        self.assertIn("Film realizowany był w", html)
+        self.assertIn("Muzyka", html)
+        self.assertIn("id=\"creditOther\"", html)
+        self.assertIn("Jeden utwór w linii", html)
         self.assertIn("query=", html)
         self.assertIn("max-height:92vh", compact_style(html))
         self.assertIn("max-height: 62vh", html)
@@ -434,6 +551,12 @@ class CreatorWebTests(unittest.TestCase):
         })
         self.assertEqual(status, 400)
         self.assertIn("Każda scena musi wskazywać inne zdjęcie".encode(), body)
+        repeated_status, _content_type, repeated_body = self.request(
+            f"/api/project/{self.project_id}/scene",
+            data={"action": "add", "photo_id": self.ids[0], "index": 0, "caption": "", "allow_duplicate": True},
+        )
+        self.assertEqual(repeated_status, 200)
+        self.assertEqual([scene["photo_id"] for scene in json.loads(repeated_body)["storyboard"]["scenes"]], [self.ids[0], self.ids[0]])
 
     def test_narrator_mode_is_saved_and_validated_in_creator_state(self):
         status, _content_type, body = self.request(f"/api/project/{self.project_id}/state", data={"narrator_mode": "we"})

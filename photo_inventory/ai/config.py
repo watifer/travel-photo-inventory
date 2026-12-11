@@ -46,6 +46,7 @@ class AiConfig:
     max_vision_photos: int = DEFAULT_MAX_VISION_PHOTOS
     pace: str = DEFAULT_PACE
     vision_model: str | None = None
+    use_folder_tags: bool = False
 
 
 def repository_root() -> Path:
@@ -113,6 +114,12 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
     pace = raw.get("pace", DEFAULT_PACE)
     if not isinstance(pace, str) or pace not in PACE_VALUES:
         raise AiError(f"Pole `pace` w {config_path.name} musi mieć wartość: {', '.join(PACE_VALUES)}.")
+    ai_options = raw.get("ai", {})
+    if not isinstance(ai_options, dict):
+        ai_options = {}
+    use_folder_tags = ai_options.get("use_folder_tags", False)
+    if not isinstance(use_folder_tags, bool):
+        use_folder_tags = False
 
     return AiConfig(
         model=model.strip(),
@@ -127,6 +134,7 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         max_scenes=max_scenes,
         max_vision_photos=integer("max_vision_photos", DEFAULT_MAX_VISION_PHOTOS, 0, 5000),
         pace=pace,
+        use_folder_tags=use_folder_tags,
     )
 
 
