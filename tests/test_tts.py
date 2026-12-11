@@ -116,7 +116,7 @@ class TtsTests(unittest.TestCase):
                     raise AiError("Gemini odrzucił żądanie (HTTP 400).") from original
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaises(TTSError) as raised:
-                prepare_tts_clip("Cześć", cache_dir=temporary, backend=FailingBackend())
+                prepare_tts_clip("Cześć", cache_dir=temporary, backend=FailingBackend(), config=TTSConfig())
         self.assertIn('Unknown name "speechConfig"', str(raised.exception))
         self.assertIn("Szczegóły odpowiedzi API", str(raised.exception))
         self.assertNotIn("secret-test", str(raised.exception))
@@ -252,7 +252,7 @@ class TtsTests(unittest.TestCase):
             _write_wav_atomic(base, [500] * 240, 24000)
             with patch("photo_inventory.tts.shutil.which", return_value=None):
                 check = preflight_tts_clip(
-                    "Cześć.", cache_dir=folder,
+                    "Cześć.", cache_dir=folder, config=TTSConfig(),
                     api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("should not request key")),
                 )
             self.assertTrue(check.final_cached)
@@ -267,6 +267,7 @@ class TtsTests(unittest.TestCase):
             _write_wav_atomic(base, [500] * 240, 24000)
             check = preflight_tts_clip(
                 "Cześć.", cache_dir=folder, speed="slow", ffmpeg_path="/mock/ffmpeg",
+                config=TTSConfig(),
                 api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("API key must not be checked")),
             )
             self.assertTrue(check.base_cached)
@@ -280,7 +281,7 @@ class TtsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             with self.assertRaisesRegex(TTSError, "Brak klucza Gemini"):
                 preflight_tts_clip(
-                    "Nowy klip", cache_dir=temporary,
+                    "Nowy klip", cache_dir=temporary, config=TTSConfig(),
                     api_key_loader=lambda: (_ for _ in ()).throw(TTSError("dodaj klucz w Ustawieniach")),
                 )
 
@@ -288,17 +289,17 @@ class TtsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             backend = FakeBackend()
-            first = prepare_tts_clip("Cześć.  Podróż!", cache_dir=folder, backend=backend)
+            first = prepare_tts_clip("Cześć.  Podróż!", cache_dir=folder, backend=backend, config=TTSConfig())
             self.assertTrue(first.generated)
             self.assertFalse(first.cached)
             self.assertTrue(_valid_wav(first.path))
             self.assertEqual(len(backend.calls), 1)
             self.assertFalse(list(folder.glob("*.tmp")))
-            cached = prepare_tts_clip(" Cześć.\nPodróż! ", cache_dir=folder, backend=backend)
+            cached = prepare_tts_clip(" Cześć.\nPodróż! ", cache_dir=folder, backend=backend, config=TTSConfig())
             self.assertTrue(cached.cached)
             self.assertEqual(len(backend.calls), 1)
             first.path.write_bytes(b"damaged")
-            recovered = prepare_tts_clip("Cześć. Podróż!", cache_dir=folder, backend=backend)
+            recovered = prepare_tts_clip("Cześć. Podróż!", cache_dir=folder, backend=backend, config=TTSConfig())
             self.assertTrue(recovered.generated)
             self.assertEqual(len(backend.calls), 2)
 
@@ -310,6 +311,7 @@ class TtsTests(unittest.TestCase):
             with patch("photo_inventory.tts.subprocess.run", side_effect=mock_ffmpeg) as runner:
                 slowed = prepare_tts_clip(
                     "Cześć. Podróż!", cache_dir=folder, speed="slow", backend=backend, ffmpeg_path="/mock/ffmpeg",
+                    config=TTSConfig(),
                 )
             self.assertFalse(slowed.generated)
             self.assertEqual(len(backend.calls), 2)
