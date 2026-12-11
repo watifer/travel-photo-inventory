@@ -16,9 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Iterable, Iterator, TextIO
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 
@@ -82,6 +85,8 @@ class RenderConfig:
     music_crossfade_s: float = 0.5
     include_credits: bool = True
     threads: int = 0
+    parallel_batches: int = 0
+    video_encoder: str = "libx264"
     profiles: dict[str, RenderProfile] | None = None
 
 
@@ -155,6 +160,9 @@ class TimelineSegment:
     input_frames: int
     scene: RenderScene | None = None
     motion_index: int | None = None
+    source_duration_frames: int | None = None
+    source_input_frames: int | None = None
+    trim_start_frames: int = 0
 
 
 @dataclass(frozen=True)
@@ -196,6 +204,7 @@ class RenderBatch:
     start_index: int
     stop_index: int
     plan: RenderPlan
+    asset_indexes: tuple[int, ...] = ()
 
 
 def _repo_root() -> Path:
@@ -337,6 +346,10 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
     threads = _config_int(section, "threads", 0, 0, 256)
+    parallel_batches = _config_int(section, "parallel_batches", 0, 0, 3)
+    video_encoder = _config_text(section, "video_encoder", "libx264") or "libx264"
+    if video_encoder not in {"libx264", "h264_qsv", "auto"}:
+        raise RenderError("render.video_encoder musi mieć wartość `libx264`, `h264_qsv` albo `auto`.")
     include_credits = _config_bool(section, "include_credits", True)
     config = RenderConfig(
         portrait_background=portrait_background,
@@ -363,6 +376,8 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         music_crossfade_s=music_crossfade_s,
         include_credits=include_credits,
         threads=threads,
+        parallel_batches=parallel_batches,
+        video_encoder=video_encoder,
         profiles=profiles,
     )
     return config, profiles, config_path.resolve(strict=False).parent
@@ -1060,56 +1075,99 @@ def build_timeline_plan(
     )
 
 
-def _slice_render_plan(plan: RenderPlan, start: int, stop: int) -> RenderPlan:
+def _split_render_plan(plan: RenderPlan, batch_size: int) -> list[RenderBatch]:
+    if batch_size < 1:
+        raise RenderError("Rozmiar paczki renderowania musi być dodatni.")
+    segment_count = len(plan.segments)
+    transition_frames = plan.transition_frames
+    batches: list[RenderBatch] = []
+    start = 0
+    while start < segment_count:
+        stop = min(start + batch_size, segment_count)
+        # A segment at a package start loses its first transition window. Keep
+        # short black slates inside the preceding package so no clip is trimmed
+        # to zero and no xfade starts at offset zero.
+        while (
+            stop < segment_count
+            and plan.segments[stop].kind in {"opening_black", "pre_credits_black"}
+            and plan.segments[stop].duration_frames <= transition_frames
+        ):
+            stop += 1
+        batches.append(_build_render_batch(plan, start, stop))
+        start = stop
+    return batches
+
+
+def _build_render_batch(plan: RenderPlan, start: int, stop: int) -> RenderBatch:
     if not 0 <= start < stop <= len(plan.segments):
         raise RenderError("Nieprawidłowy zakres paczki renderowania.")
-    source_segments = plan.segments[start:stop]
-    segments: list[TimelineSegment] = []
+    tf = plan.transition_frames
+    has_prefix = stop < len(plan.segments)
+    original_segments = list(plan.segments[start:stop])
+    batch_segments: list[TimelineSegment] = []
     transitions: list[TimelineTransition] = []
-    start_frame = 0
-    for local_index, source in enumerate(source_segments):
-        segments.append(
+    source_indexes = list(range(start, stop))
+    if has_prefix:
+        source_indexes.append(stop)
+
+    cursor = 0
+    for local_index, source in enumerate(original_segments):
+        incoming_trim = tf if start > 0 and local_index == 0 else 0
+        visible_duration = source.duration_frames - incoming_trim
+        available_frames = source.input_frames - incoming_trim
+        if visible_duration <= 0 or available_frames <= 0:
+            raise RenderError("Paczka renderowania zaczynałaby się od segmentu krótszego niż przejście.")
+        batch_segments.append(
             TimelineSegment(
                 source.label,
                 source.kind,
-                start_frame,
-                source.duration_frames,
-                source.input_frames,
+                cursor,
+                visible_duration,
+                available_frames,
                 source.scene,
                 source.motion_index,
+                source.duration_frames,
+                source.input_frames,
+                incoming_trim,
             )
         )
-        start_frame += source.duration_frames
-        if local_index < len(source_segments) - 1:
-            next_segment = source_segments[local_index + 1]
-            transitions.append(
-                TimelineTransition(
-                    source.label,
-                    next_segment.label,
-                    start_frame,
-                    plan.transition_frames,
-                )
+        cursor += visible_duration
+        if local_index < len(original_segments) - 1:
+            following = original_segments[local_index + 1]
+            transitions.append(TimelineTransition(source.label, following.label, cursor, tf))
+    if has_prefix:
+        following = plan.segments[stop]
+        batch_segments.append(
+            TimelineSegment(
+                f"{following.label} · prefiks przejścia",
+                following.kind,
+                cursor,
+                tf,
+                tf,
+                following.scene,
+                following.motion_index,
+                following.duration_frames,
+                following.input_frames,
+                0,
             )
-    total_frames = sum(segment.input_frames for segment in segments) - plan.transition_frames * len(transitions)
-    credits_line_count = plan.credits_line_count if any(segment.kind == "credits" for segment in segments) else 0
-    return RenderPlan(
+        )
+        transitions.append(TimelineTransition(original_segments[-1].label, following.label, cursor, tf))
+        cursor += tf
+
+    total_frames = sum(segment.duration_frames for segment in batch_segments)
+    if sum(segment.input_frames for segment in batch_segments) - tf * len(transitions) != total_frames:
+        raise RenderError("Błąd wewnętrzny kompensacji klatek w paczce renderowania.")
+    credits_line_count = plan.credits_line_count if any(segment.kind == "credits" for segment in batch_segments) else 0
+    batch_plan = RenderPlan(
         profile=plan.profile,
-        segments=tuple(segments),
+        segments=tuple(batch_segments),
         transitions=tuple(transitions),
-        transition_frames=plan.transition_frames,
+        transition_frames=tf,
         total_frames=total_frames,
         credits_line_count=credits_line_count,
         total_scene_count=plan.total_scene_count or plan.scene_count,
     )
-
-
-def _split_render_plan(plan: RenderPlan, batch_size: int) -> list[RenderBatch]:
-    if batch_size < 1:
-        raise RenderError("Rozmiar paczki renderowania musi być dodatni.")
-    return [
-        RenderBatch(start, min(start + batch_size, len(plan.segments)), _slice_render_plan(plan, start, min(start + batch_size, len(plan.segments))))
-        for start in range(0, len(plan.segments), batch_size)
-    ]
+    return RenderBatch(start, stop, batch_plan, tuple(source_indexes))
 
 
 def _combine_batch_plans(
@@ -1121,24 +1179,19 @@ def _combine_batch_plans(
     transition_indices: list[int] = []
     start_frame = 0
     for batch_index, batch in enumerate(batches):
-        source_segments = source_plan.segments[batch.start_index:batch.stop_index]
-        duration_frames = sum(segment.duration_frames for segment in source_segments)
         label = f"PAKIET {batch_index + 1}"
+        duration_frames = batch.plan.total_frames
         segments.append(
             TimelineSegment(
                 label,
                 "chunk",
                 start_frame,
                 duration_frames,
-                batch.plan.total_frames,
+                duration_frames,
             )
         )
         start_frame += duration_frames
         if batch_index < len(batches) - 1:
-            next_label = f"PAKIET {batch_index + 2}"
-            transitions.append(
-                TimelineTransition(label, next_label, start_frame, source_plan.transition_frames)
-            )
             transition_indices.append(batch.stop_index - 1)
     combined = RenderPlan(
         profile=source_plan.profile,
@@ -1318,11 +1371,13 @@ def _print_plan(
     title: str,
     dry_run: bool,
     stream: TextIO,
+    video_encoder: str = "libx264",
 ) -> None:
     profile = plan.profile
     print("PLAN RENDERU (dry-run)" if dry_run else "PLAN RENDERU", file=stream)
     print(f"Projekt: {project_id} | profil: {profile.name} | {profile.width}×{profile.height} @ {profile.fps} fps", file=stream)
     print(f"Tytuł: {title}", file=stream)
+    print(f"Kodowanie wideo: {video_encoder}", file=stream)
     print(f"Sceny: {plan.scene_count} | zdjęcia pionowe: {sum(scene.orientation == 'portrait' for scene in scenes)} | poziome: {sum(scene.orientation == 'landscape' for scene in scenes)}", file=stream)
     print(f"Napisy końcowe: {plan.credits_line_count} linii.", file=stream)
     print(f"Wyjście: {output_path}", file=stream)
@@ -1354,6 +1409,64 @@ def _print_plan(
     print(f"Całkowity czas: {_format_time(plan.duration_s)} ({plan.total_frames} klatek).", file=stream)
 
 
+def _build_music_filter_graph(
+    music: MusicPlan,
+    audio_indexes: tuple[int, ...] | list[int],
+    config: RenderConfig,
+    duration_s: float,
+) -> list[str]:
+    graph: list[str] = []
+    if music is not None:
+        if not audio_indexes:
+            raise RenderError("Błąd wewnętrzny: brak wejść audio.")
+        if len(audio_indexes) == 1:
+            music_label = "music0"
+            graph.append(
+                f"[{audio_indexes[0]}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[{music_label}]"
+            )
+        else:
+            normalized: list[str] = []
+            for track_index, input_index in enumerate(audio_indexes):
+                label = f"music{track_index}"
+                graph.append(
+                    f"[{input_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[{label}]"
+                )
+                normalized.append(label)
+            if music.crossfade_s > 0:
+                current_audio = normalized[0]
+                for index, next_audio in enumerate(normalized[1:], start=1):
+                    joined = f"musicjoin{index}"
+                    graph.append(
+                        f"[{current_audio}][{next_audio}]acrossfade=d={music.crossfade_s:.6f}:c1=tri:c2=tri[{joined}]"
+                    )
+                    current_audio = joined
+                music_label = current_audio
+            else:
+                concat_inputs = "".join(f"[{label}]" for label in normalized)
+                graph.append(f"{concat_inputs}concat=n={len(normalized)}:v=0:a=1[musicconcat]")
+                music_label = "musicconcat"
+        if music.loops_for(duration_s):
+            if len(audio_indexes) == 1:
+                # The single-file input is looped by -stream_loop, so no aloop filter is needed.
+                looped_label = music_label
+            else:
+                sample_count = max(1, int(round(music.duration_s * 48000)))
+                graph.append(f"[{music_label}]aloop=loop=-1:size={sample_count}[musicloop]")
+                looped_label = "musicloop"
+        else:
+            looped_label = music_label
+        total_s = duration_s
+        fade_in = min(config.music_fade_in_s, total_s)
+        fade_out = min(config.music_fade_out_s, total_s)
+        fade_out_start = max(0.0, total_s - fade_out)
+        graph.append(
+            f"[{looped_label}]atrim=duration={total_s:.9f},asetpts=PTS-STARTPTS,"
+            f"volume={config.music_volume:.6f},afade=t=in:st=0:d={fade_in:.6f},"
+            f"afade=t=out:st={fade_out_start:.9f}:d={fade_out:.6f}[aout]"
+        )
+    return graph
+
+
 def _build_filter_graph(
     plan: RenderPlan,
     assets: list[SegmentAsset],
@@ -1375,19 +1488,21 @@ def _build_filter_graph(
         primary = indexes[0]
         clip = f"v{index}"
         clip_labels.append(clip)
-        clip_seconds = segment.input_frames / fps
         frame_count = segment.input_frames
+        render_frames = segment.source_input_frames or frame_count
+        visual_duration_frames = segment.source_duration_frames or segment.duration_frames
+        clip_seconds = render_frames / fps
         if segment.kind == "chunk":
             graph.append(
                 f"[{primary}:v]setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},setsar=1,"
-                f"format=yuv420p,trim=end_frame={frame_count},{color_metadata}[{clip}]"
+                f"format=yuv420p,trim=end_frame={render_frames},{color_metadata}[{clip}]"
             )
         elif segment.kind in {"intro", "end"}:
-            filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps=fps={fps},trim=end_frame={frame_count}"]
+            filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps=fps={fps},trim=end_frame={render_frames}"]
             fade_duration = min(0.8, clip_seconds / 4)
             if segment.kind == "intro":
                 filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
-                intro_end_s = segment.duration_frames / fps
+                intro_end_s = visual_duration_frames / fps
                 intro_fade_out = min(0.8, intro_end_s / 3)
                 filters.append(
                     f"fade=t=out:st={max(0.0, intro_end_s - intro_fade_out):.6f}:"
@@ -1396,8 +1511,8 @@ def _build_filter_graph(
             else:
                 filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
                 if index == len(plan.segments) - 1:
-                    fade_duration = min(0.8, segment.duration_frames / fps / 4)
-                    filters.append(f"fade=t=out:st={max(0.0, segment.duration_frames / fps - fade_duration):.6f}:d={fade_duration:.6f}")
+                    fade_duration = min(0.8, visual_duration_frames / fps / 4)
+                    filters.append(f"fade=t=out:st={max(0.0, visual_duration_frames / fps - fade_duration):.6f}:d={fade_duration:.6f}")
             filters.extend([
                 "setsar=1",
                 "format=yuv420p",
@@ -1405,7 +1520,7 @@ def _build_filter_graph(
                 # Keep the exact planned duration when FPS conversion rounds the terminal frame.
                 f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f}",
                 f"fps=fps={fps}",
-                f"trim=end_frame={frame_count}",
+                f"trim=end_frame={render_frames}",
                 f"settb=1/{fps}",
             ])
             graph.append(",".join(filters) + f"[{clip}]")
@@ -1413,7 +1528,7 @@ def _build_filter_graph(
             scene = segment.scene
             assert scene is not None
             motion = segment.motion_index if segment.motion_index is not None else index - 1
-            frames = max(1, frame_count - 1)
+            frames = max(1, render_frames - 1)
             zoom = config.ken_burns_zoom
             if motion % 2 == 0:
                 zoom_expr = f"1+{zoom:.6f}*on/{frames}"
@@ -1423,10 +1538,8 @@ def _build_filter_graph(
             # Supersample the moving crop by the configured factor (capped at
             # 7680 px width), then downsample with Lanczos for stable subpixels.
             supersample = max(1, min(config.ken_burns_supersample, 7680 // width))
-            output_width = width * supersample
-            output_height = height * supersample
-            source_width = output_width
-            source_height = output_height
+            source_width = width * supersample
+            source_height = height * supersample
             progress = f"on/{frames}"
             pan = config.ken_burns_pan
             direction = motion % 4
@@ -1443,11 +1556,11 @@ def _build_filter_graph(
             zoompan = (
                 f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
                 f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
-                f"d=1:s={output_width}x{output_height}:fps={fps},"
-                f"scale={width}:{height}:flags=lanczos,fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p"
+                f"d={render_frames}:s={width}x{height}:fps={fps},"
+                f"settb=1/{fps},setsar=1,format=yuv420p"
             )
             scene_filters = [zoompan]
-            scene_duration_s = segment.duration_frames / fps
+            scene_duration_s = visual_duration_frames / fps
             is_first_scene = motion == 0
             is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
             fade_out_end_s = scene_duration_s
@@ -1465,13 +1578,13 @@ def _build_filter_graph(
                     f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
                 )
             graph.append(
-                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={frame_count},"
+                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={render_frames},"
                 f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
             )
             if len(indexes) > 1:
                 caption_index = indexes[1]
                 transition_s = plan.transition_frames / fps
-                scene_duration_s = segment.duration_frames / fps
+                scene_duration_s = visual_duration_frames / fps
                 caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
                 caption_start_s = transition_s + caption_margin_s
                 caption_end_s = scene_duration_s - caption_margin_s
@@ -1487,39 +1600,54 @@ def _build_filter_graph(
                     )
                 graph.append(
                     f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
-                    f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
+                    f"trim=end_frame={render_frames},setsar=1,format=yuv420p,{color_metadata},"
                     f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
-                    f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
+                    f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps}[{clip}]"
                 )
             else:
                 # A silent visual-breath scene has no caption PNG or overlay input.
                 graph.append(
                     f"[base{index}]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
-                    f"trim=end_frame={frame_count}[{clip}]"
+                    f"trim=end_frame={render_frames}[{clip}]"
                 )
         elif segment.kind in {"opening_black", "pre_credits_black"}:
             graph.append(
-                f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={frame_count},"
+                f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={render_frames},"
                 f"setsar=1,format=yuv420p,{color_metadata},"
                 f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f},fps=fps={fps},"
-                f"trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
+                f"trim=end_frame={render_frames},settb=1/{fps}[{clip}]"
             )
         elif segment.kind == "credits":
             credits_index = indexes[1]
-            graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={frame_count}[creditbg{index}]")
+            graph.append(f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={render_frames}[creditbg{index}]")
             # Begin exactly below the frame, and finish with the full transparent
             # credits canvas above it at the scheduled end of this segment.
-            scroll_duration_s = segment.duration_frames / fps
+            scroll_duration_s = visual_duration_frames / fps
             y = f"{height}-({height}+overlay_h)*t/{scroll_duration_s:.9f}"
             graph.append(
                 f"[{credits_index}:v]format=rgba[credittext{index}];"
                 f"[creditbg{index}][credittext{index}]overlay=x=(W-w)/2:y='{y}':eval=frame:shortest=1,"
-                f"trim=end_frame={frame_count},setsar=1,format=yuv420p,{color_metadata},"
+                f"trim=end_frame={render_frames},setsar=1,format=yuv420p,{color_metadata},"
                 f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
-                f"fps=fps={fps},trim=end_frame={frame_count},settb=1/{fps}[{clip}]"
+                f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps}[{clip}]"
             )
         else:
             raise RenderError(f"Nieznany typ segmentu renderowania: {segment.kind}.")
+
+        if segment.trim_start_frames or render_frames != frame_count:
+            trimmed_clip = f"trim{index}"
+            graph.append(
+                f"[{clip}]trim=start_frame={segment.trim_start_frames}:"
+                f"end_frame={segment.trim_start_frames + frame_count},setpts=PTS-STARTPTS[{trimmed_clip}]"
+            )
+            clip_labels[-1] = trimmed_clip
+        if segment.source_input_frames is not None:
+            normalized_clip = f"norm{index}"
+            graph.append(
+                f"[{clip_labels[-1]}]setpts=PTS-STARTPTS,fps=fps={fps},"
+                f"settb=1/{fps}[{normalized_clip}]"
+            )
+            clip_labels[-1] = normalized_clip
 
     if transition_indices is not None and len(transition_indices) != len(plan.transitions):
         raise RenderError("Liczba indeksów przejść nie pasuje do osi czasu.")
@@ -1554,54 +1682,70 @@ def _build_filter_graph(
     )
 
     if music is not None:
-        if not audio_indexes:
-            raise RenderError("Błąd wewnętrzny: brak wejść audio.")
-        if len(audio_indexes) == 1:
-            music_label = "music0"
-            graph.append(
-                f"[{audio_indexes[0]}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[{music_label}]"
-            )
-        else:
-            normalized: list[str] = []
-            for track_index, input_index in enumerate(audio_indexes):
-                label = f"music{track_index}"
-                graph.append(
-                    f"[{input_index}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[{label}]"
-                )
-                normalized.append(label)
-            if music.crossfade_s > 0:
-                current_audio = normalized[0]
-                for index, next_audio in enumerate(normalized[1:], start=1):
-                    joined = f"musicjoin{index}"
-                    graph.append(
-                        f"[{current_audio}][{next_audio}]acrossfade=d={music.crossfade_s:.6f}:c1=tri:c2=tri[{joined}]"
-                    )
-                    current_audio = joined
-                music_label = current_audio
-            else:
-                concat_inputs = "".join(f"[{label}]" for label in normalized)
-                graph.append(f"{concat_inputs}concat=n={len(normalized)}:v=0:a=1[musicconcat]")
-                music_label = "musicconcat"
-        if music.loops_for(plan.duration_s):
-            if len(audio_indexes) == 1:
-                # The single-file input is looped by -stream_loop, so no aloop filter is needed.
-                looped_label = music_label
-            else:
-                sample_count = max(1, int(round(music.duration_s * 48000)))
-                graph.append(f"[{music_label}]aloop=loop=-1:size={sample_count}[musicloop]")
-                looped_label = "musicloop"
-        else:
-            looped_label = music_label
-        total_s = plan.duration_s
-        fade_in = min(config.music_fade_in_s, total_s)
-        fade_out = min(config.music_fade_out_s, total_s)
-        fade_out_start = max(0.0, total_s - fade_out)
-        graph.append(
-            f"[{looped_label}]atrim=duration={total_s:.9f},asetpts=PTS-STARTPTS,"
-            f"volume={config.music_volume:.6f},afade=t=in:st=0:d={fade_in:.6f},"
-            f"afade=t=out:st={fade_out_start:.9f}:d={fade_out:.6f}[aout]"
-        )
+        graph.extend(_build_music_filter_graph(music, audio_indexes, config, plan.duration_s))
     return ";\n".join(graph)
+
+
+def _qsv_preset(profile_preset: str) -> str:
+    if profile_preset in {"ultrafast", "superfast", "veryfast"}:
+        return "veryfast"
+    if profile_preset in {"faster", "fast"}:
+        return "faster"
+    return "medium"
+
+
+def _append_h264_options(
+    command: list[str],
+    profile: RenderProfile,
+    config: RenderConfig,
+    *,
+    intermediate: bool,
+) -> None:
+    fps = profile.fps
+    gop = max(1, round(fps / 2))
+    encoder = config.video_encoder if config.video_encoder != "auto" else "libx264"
+    if encoder == "h264_qsv":
+        command.extend([
+            "-c:v", "h264_qsv",
+            "-profile:v", "high",
+            "-global_quality", str(min(51, profile.crf + 4)),
+            "-preset", _qsv_preset(profile.preset),
+            "-pix_fmt", "nv12",
+            "-g", str(gop),
+            "-keyint_min", str(gop),
+        ])
+    else:
+        command.extend([
+            "-c:v", "libx264",
+            "-profile:v", "high",
+            "-preset", profile.preset,
+            "-crf", str(profile.crf),
+            "-pix_fmt", "yuv420p",
+            "-g", str(gop),
+            "-keyint_min", str(gop),
+            "-sc_threshold", "0",
+        ])
+    command.extend(["-flags:v", "+cgop"])
+    if intermediate:
+        # No reordered frames makes package boundaries particularly robust for
+        # concat demuxing, while closed GOPs keep references within each file.
+        command.extend(["-bf", "0"])
+    command.extend([
+        "-r", str(fps),
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
+        "-video_track_timescale", str(fps * 1000),
+        "-fflags", "+bitexact",
+        "-map_metadata", "-1",
+    ])
+    if not intermediate:
+        command.extend([
+            "-metadata", "creation_time=1970-01-01T00:00:00Z",
+            "-movflags", "+faststart",
+        ])
+    if config.threads:
+        command.extend(["-threads:v", str(config.threads)])
 
 
 def build_ffmpeg_command(
@@ -1623,9 +1767,11 @@ def build_ffmpeg_command(
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error"]
     input_indexes: list[tuple[int, ...]] = []
     input_index = 0
-    for asset in assets:
+    for segment, asset in zip(plan.segments, assets):
         indexes = [input_index]
-        if asset.is_video:
+        if asset.is_video or segment.kind == "scene":
+            # A still photo is a single source frame; zoompan creates the full
+            # scene duration, so looping the image wastes decode/scale work.
             command.extend(["-i", str(asset.primary)])
         else:
             command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.primary)])
@@ -1664,47 +1810,8 @@ def build_ffmpeg_command(
     else:
         command.append("-an")
     profile = plan.profile
-    if intermediate:
-        command.extend(
-            [
-                "-frames:v", str(plan.total_frames),
-                "-c:v", "ffv1",
-                "-level", "3",
-                "-pix_fmt", "yuv420p",
-                "-r", str(profile.fps),
-                "-color_primaries", "bt709",
-                "-color_trc", "bt709",
-                "-colorspace", "bt709",
-                "-fflags", "+bitexact",
-                "-map_metadata", "-1",
-            ]
-        )
-    else:
-        gop = max(1, round(profile.fps / 2))
-        command.extend(
-            [
-                "-frames:v", str(plan.total_frames),
-                "-c:v", "libx264",
-                "-profile:v", "high",
-                "-preset", profile.preset,
-                "-crf", str(profile.crf),
-                "-pix_fmt", "yuv420p",
-                "-r", str(profile.fps),
-                "-g", str(gop),
-                "-keyint_min", str(gop),
-                "-sc_threshold", "0",
-                "-flags:v", "+cgop",
-                "-color_primaries", "bt709",
-                "-color_trc", "bt709",
-                "-colorspace", "bt709",
-                "-fflags", "+bitexact",
-                "-map_metadata", "-1",
-                "-metadata", "creation_time=1970-01-01T00:00:00Z",
-                "-movflags", "+faststart",
-            ]
-        )
-    if config.threads:
-        command.extend(["-threads:v", str(config.threads)])
+    command.extend(["-frames:v", str(plan.total_frames)])
+    _append_h264_options(command, profile, config, intermediate=intermediate)
     if music is not None and not intermediate:
         command.extend(
             [
@@ -1717,6 +1824,62 @@ def build_ffmpeg_command(
         )
     command.extend(["-t", f"{plan.duration_s:.9f}", "-y", str(output_path)])
     return command, graph
+
+
+
+def _concat_file_entry(path: Path) -> str:
+    normalized = path.resolve().as_posix().replace("'", "'\\''")
+    return f"file '{normalized}'\n"
+
+
+def build_ffmpeg_concat_command(
+    ffmpeg: str,
+    concat_list_path: Path,
+    output_path: Path,
+    audio_filter_script: Path,
+    plan: RenderPlan,
+    *,
+    music: MusicPlan | None,
+    config: RenderConfig,
+) -> list[str]:
+    """Mux compatible H.264 packages by stream copy, optionally encoding music."""
+    command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list_path)]
+    audio_indexes: list[int] = []
+    if music is not None:
+        input_index = 1
+        for track in music.tracks:
+            if len(music.tracks) == 1 and music.loops_for(plan.duration_s):
+                command.extend(["-stream_loop", "-1"])
+            command.extend(["-i", str(track.path)])
+            audio_indexes.append(input_index)
+            input_index += 1
+        audio_graph = _build_music_filter_graph(music, audio_indexes, config, plan.duration_s)
+        audio_filter_script.parent.mkdir(parents=True, exist_ok=True)
+        audio_filter_script.write_text(";\n".join(audio_graph), encoding="utf-8", newline="\n")
+        command.extend(["-/filter_complex", str(audio_filter_script), "-map", "0:v:0", "-map", "[aout]"])
+    else:
+        command.extend(["-map", "0:v:0", "-an"])
+    command.extend([
+        "-c:v", "copy",
+        "-frames:v", str(plan.total_frames),
+        "-video_track_timescale", str(plan.profile.fps * 1000),
+        "-fflags", "+bitexact",
+        "-map_metadata", "-1",
+    ])
+    if music is not None:
+        command.extend([
+            "-c:a", "aac",
+            "-profile:a", "aac_low",
+            "-b:a", plan.profile.audio_bitrate,
+            "-ac", "2",
+            "-ar", "48000",
+        ])
+    command.extend([
+        "-metadata", "creation_time=1970-01-01T00:00:00Z",
+        "-movflags", "+faststart",
+        "-y", str(output_path),
+    ])
+    return command
 
 
 def _prepare_assets(
@@ -1785,25 +1948,152 @@ def _prepare_assets(
 
 
 _DIRECT_RENDER_SEGMENT_LIMIT = 12
-_RENDER_BATCH_SIZE = 4
+_RENDER_BATCH_SIZE = 6
 
 
-def _execute_ffmpeg(command: list[str], *, stage: str) -> None:
+def _parse_ffmpeg_progress(lines: Iterable[str]) -> Iterator[dict[str, str]]:
+    """Yield one key/value progress record at each FFmpeg progress marker."""
+    values: dict[str, str] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key] = value
+        if key == "progress":
+            yield values
+            values = {}
+
+
+def _ffmpeg_command_with_progress(command: list[str]) -> list[str]:
+    result = list(command)
+    output_option_index = len(result) - 2 if len(result) >= 2 and result[-2] == "-y" else len(result) - 1
+    result[output_option_index:output_option_index] = ["-progress", "pipe:1", "-nostats"]
+    return result
+
+
+class _FfmpegProcessGroup:
+    """Track sibling FFmpeg encoders so a failed batch can stop all workers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._processes: set[Any] = set()
+        self._cancelled = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def register(self, process: Any) -> None:
+        with self._lock:
+            cancelled = self._cancelled.is_set()
+            if not cancelled:
+                self._processes.add(process)
+        if cancelled:
+            self._terminate(process)
+
+    def unregister(self, process: Any) -> None:
+        with self._lock:
+            self._processes.discard(process)
+
+    @staticmethod
+    def _terminate(process: Any) -> None:
+        try:
+            if process.poll() is None:
+                process.terminate()
+        except (OSError, ProcessLookupError):
+            pass
+
+    def terminate_all(self) -> None:
+        self._cancelled.set()
+        with self._lock:
+            processes = tuple(self._processes)
+        for process in processes:
+            self._terminate(process)
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except (OSError, ProcessLookupError):
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            except (OSError, ProcessLookupError):
+                pass
+
+
+def _execute_ffmpeg(
+    command: list[str],
+    *,
+    stage: str,
+    progress_callback: Callable[[dict[str, str]], None] | None = None,
+    process_group: _FfmpegProcessGroup | None = None,
+) -> None:
+    def run_once(current_command: list[str]) -> tuple[int, str]:
+        with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+            try:
+                process = subprocess.Popen(
+                    _ffmpeg_command_with_progress(current_command),
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
+            except OSError as exc:
+                raise RenderError(f"Nie udało się uruchomić ffmpeg ({stage}).") from exc
+            if process_group is not None:
+                process_group.register(process)
+            try:
+                if process.stdout is not None:
+                    for event in _parse_ffmpeg_progress(process.stdout):
+                        if progress_callback is not None:
+                            progress_callback(event)
+            except BaseException:
+                if process.stdout is not None:
+                    close_stdout = getattr(process.stdout, "close", None)
+                    if close_stdout is not None:
+                        close_stdout()
+                _FfmpegProcessGroup._terminate(process)
+                process.wait()
+                raise
+            finally:
+                if process.stdout is not None:
+                    close_stdout = getattr(process.stdout, "close", None)
+                    if close_stdout is not None:
+                        close_stdout()
+                if process_group is not None:
+                    process_group.unregister(process)
+            return_code = process.wait()
+            stderr_file.flush()
+            stderr_file.seek(0, os.SEEK_END)
+            end = stderr_file.tell()
+            stderr_file.seek(max(0, end - 65536))
+            stderr_text = stderr_file.read().decode("utf-8", errors="replace")
+            if end > 65536 and "\n" in stderr_text:
+                stderr_text = stderr_text.split("\n", 1)[1]
+        return return_code, stderr_text
+
     try:
-        result = subprocess.run(command, check=False, capture_output=True, text=True)
+        return_code, stderr = run_once(command)
         if (
-            result.returncode != 0
-            and "filter_complex" in (result.stderr or "")
-            and "Unrecognized option" in (result.stderr or "")
+            return_code != 0
+            and "filter_complex" in stderr
+            and "Unrecognized option" in stderr
             and "-/filter_complex" in command
         ):
             compatible_command = list(command)
             compatible_command[compatible_command.index("-/filter_complex")] = "-filter_complex_script"
-            result = subprocess.run(compatible_command, check=False, capture_output=True, text=True)
+            return_code, stderr = run_once(compatible_command)
     except OSError as exc:
         raise RenderError(f"Nie udało się uruchomić ffmpeg ({stage}).") from exc
-    if result.returncode != 0:
-        detail = [line.rstrip() for line in (result.stderr or "").splitlines() if line.strip()]
+    if return_code != 0:
+        detail = [line.rstrip() for line in stderr.splitlines() if line.strip()]
         message = "\n".join(detail[-20:]) if detail else "brak szczegółów"
         raise RenderError(f"ffmpeg zakończył pracę błędem podczas etapu `{stage}`:\n{message}")
 
@@ -1829,6 +2119,38 @@ def _pace_transition_seconds(storyboard_path: Path, config_path: str | os.PathLi
     return transitions[pace]
 
 
+
+@lru_cache(maxsize=8)
+def _probe_qsv_encoder(ffmpeg: str) -> bool:
+    """Cache a real short QSV encode probe for each FFmpeg executable."""
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-f", "lavfi", "-i", "color=black:s=320x180:d=0.1",
+        "-frames:v", "3", "-pix_fmt", "nv12", "-c:v", "h264_qsv",
+        "-profile:v", "high", "-global_quality", "25", "-preset", "veryfast",
+        "-bf", "0", "-flags:v", "+cgop", "-f", "null", "-",
+    ]
+    try:
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def _resolve_video_encoder(requested: str, ffmpeg: str, stream: TextIO) -> str:
+    if requested == "libx264":
+        return "libx264"
+    if _probe_qsv_encoder(ffmpeg):
+        return "h264_qsv"
+    if requested == "h264_qsv":
+        raise RenderError(
+            "Nie udało się uruchomić Intel Quick Sync (h264_qsv). "
+            "Sprawdź sterowniki i kompilację FFmpeg albo ustaw render.video_encoder na `libx264` lub `auto`."
+        )
+    print("Intel QSV niedostępne; używam libx264.", file=stream, flush=True)
+    return "libx264"
+
+
 def run_render(
     project_id: str,
     *,
@@ -1845,7 +2167,7 @@ def run_render(
     stream: TextIO | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Render a project; progress_callback receives (completed_scenes, total_scenes, message)."""
+    """Render a project; progress_callback receives (completed_frames, total_frames, message)."""
     output_stream = stream or sys.stdout
     slug = _safe_project_id(project_id)
     ffmpeg, ffprobe = _require_binaries()
@@ -1857,6 +2179,8 @@ def run_render(
     if profile not in profiles:
         raise RenderError("--profile musi mieć wartość `draft` albo `final`.")
     render_profile = profiles[profile]
+    selected_video_encoder = _resolve_video_encoder(config.video_encoder, ffmpeg, output_stream)
+    config = replace(config, video_encoder=selected_video_encoder)
     folder = (
         Path(project_dir).expanduser().resolve(strict=True)
         if project_dir is not None
@@ -1909,6 +2233,7 @@ def run_render(
         title=title,
         dry_run=dry_run,
         stream=output_stream,
+        video_encoder=selected_video_encoder,
     )
     if dry_run:
         print("DRY-RUN: dostępność ffmpeg/ffprobe i wejścia sprawdzone; plik MP4 nie został utworzony.", file=output_stream)
@@ -1923,10 +2248,33 @@ def run_render(
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
 
-    def report_progress(message: str, completed_scenes: int) -> None:
-        print(message, file=output_stream, flush=True)
-        if progress_callback is not None:
-            progress_callback(completed_scenes, len(scenes), message)
+    progress_lock = threading.RLock()
+
+    def report_progress(message: str, completed_frames: int) -> None:
+        with progress_lock:
+            print(message, file=output_stream, flush=True)
+            if progress_callback is not None:
+                progress_callback(max(0, min(plan.total_frames, completed_frames)), plan.total_frames, message)
+
+    def event_frames(event: dict[str, str], fps: int, maximum: int) -> int:
+        raw_frame = event.get("frame")
+        if raw_frame and raw_frame.isdigit():
+            return max(0, min(maximum, int(raw_frame)))
+        raw_time = event.get("out_time_us")
+        if raw_time and raw_time.lstrip("-").isdigit():
+            return max(0, min(maximum, round(int(raw_time) * fps / 1_000_000)))
+        return 0
+
+    def speed_label(event: dict[str, str]) -> str:
+        speed = event.get("speed", "").strip()
+        if not speed or speed.upper() == "N/A":
+            return ""
+        return speed.replace("x", "×")
+
+    def progress_message(label: str, event: dict[str, str], current: int, total: int) -> str:
+        percent = 100 if total <= 0 else max(0, min(100, int(current * 100 / total)))
+        speed = speed_label(event)
+        return f"{label} · {percent}%" + (f" · {speed}" if speed else "")
 
     try:
         with tempfile.TemporaryDirectory(prefix="photo-inventory-render-") as temporary:
@@ -1945,21 +2293,39 @@ def run_render(
             temp_output: Path
             if len(plan.segments) > _DIRECT_RENDER_SEGMENT_LIMIT:
                 batches = _split_render_plan(plan, _RENDER_BATCH_SIZE)
-                chunk_paths: list[Path] = []
-                completed_scenes = 0
-                for batch_number, batch in enumerate(batches, start=1):
-                    batch_segments = plan.segments[batch.start_index:batch.stop_index]
-                    batch_scene_count = sum(segment.kind == "scene" for segment in batch_segments)
-                    if batch_scene_count:
-                        first_scene = completed_scenes + 1
-                        last_scene = completed_scenes + batch_scene_count
-                        stage = f"Renderowanie scen {first_scene}–{last_scene}/{len(scenes)} (pakiet {batch_number}/{len(batches)})..."
-                    else:
-                        stage = f"Renderowanie plansz końcowych (pakiet {batch_number}/{len(batches)})..."
-                    report_progress(stage, completed_scenes)
-                    chunk_path = temporary_dir / f"render-batch-{batch_number:03d}.mkv"
-                    batch_filter = temporary_dir / f"filter-batch-{batch_number:03d}.txt"
-                    batch_assets = assets[batch.start_index:batch.stop_index]
+                chunk_paths: list[Path | None] = [None] * len(batches)
+                batch_frames = [0] * len(batches)
+                batch_finished = [False] * len(batches)
+                mux_progress_start = max(0, int(plan.total_frames * 0.97))
+                forced_fades = _forced_fade_indices(plan)
+                process_group = _FfmpegProcessGroup()
+
+                def aggregated_batch_progress(batch_index: int, event: dict[str, str]) -> None:
+                    batch = batches[batch_index]
+                    local_frames = event_frames(event, plan.profile.fps, batch.plan.total_frames)
+                    with progress_lock:
+                        batch_frames[batch_index] = max(batch_frames[batch_index], local_frames)
+                        total_rendered = min(plan.total_frames, sum(batch_frames))
+                        completed = round(total_rendered / plan.total_frames * mux_progress_start)
+                        finished_count = sum(batch_finished)
+                        percent = int(completed * 100 / plan.total_frames) if plan.total_frames else 0
+                        message = f"Renderowanie paczek ({finished_count}/{len(batches)} gotowe) · {percent}%"
+                        speed = speed_label(event)
+                        if speed:
+                            message += f" · {speed}"
+                        report_progress(message, completed)
+
+                def render_package(batch_index: int, batch: RenderBatch) -> Path:
+                    if process_group.cancelled:
+                        raise RenderError("Renderowanie paczki anulowano po błędzie innej paczki.")
+                    chunk_path = temporary_dir / f"render-batch-{batch_index + 1:03d}.mp4"
+                    batch_filter = temporary_dir / f"filter-batch-{batch_index + 1:03d}.txt"
+                    batch_assets = [assets[index] for index in batch.asset_indexes]
+                    transition_indices = list(range(batch.start_index, batch.stop_index - 1))
+                    if batch.stop_index < len(plan.segments):
+                        transition_indices.append(batch.stop_index - 1)
+                    if len(transition_indices) != len(batch.plan.transitions):
+                        raise RenderError("Błąd wewnętrzny mapowania przejść w paczce.")
                     batch_command, _batch_graph = build_ffmpeg_command(
                         ffmpeg,
                         chunk_path,
@@ -1969,42 +2335,95 @@ def run_render(
                         music=None,
                         config=config,
                         credits_layout=credits_layout,
-                        transition_indices=list(range(batch.start_index, batch.stop_index - 1)),
+                        transition_indices=transition_indices,
+                        forced_fade_indices=forced_fades,
                         intermediate=True,
                     )
-                    _execute_ffmpeg(batch_command, stage=stage)
+                    _execute_ffmpeg(
+                        batch_command,
+                        stage=f"Renderowanie paczki {batch_index + 1}/{len(batches)}",
+                        progress_callback=lambda event: aggregated_batch_progress(batch_index, event),
+                        process_group=process_group,
+                    )
                     if not chunk_path.is_file() or chunk_path.stat().st_size == 0:
-                        raise RenderError(f"ffmpeg nie utworzył prawidłowego pliku pośredniego dla {stage}.")
-                    chunk_paths.append(chunk_path)
-                    completed_scenes += batch_scene_count
-                    report_progress(f"Pakiet {batch_number}/{len(batches)} gotowy — {completed_scenes}/{len(scenes)} scen.", completed_scenes)
+                        raise RenderError(
+                            f"ffmpeg nie utworzył prawidłowego pliku pośredniego dla paczki {batch_index + 1}/{len(batches)}."
+                        )
+                    return chunk_path
 
-                combine_stage = "Łączenie segmentów i kodowanie końcowe..."
-                report_progress(combine_stage, completed_scenes)
-                combined_plan, transition_indices = _combine_batch_plans(plan, batches)
-                combined_assets = [SegmentAsset(path, is_video=True) for path in chunk_paths]
-                filter_script = temporary_dir / "filter-final.txt"
+                workers = config.parallel_batches or min(
+                    len(batches), max(1, min(3, (os.cpu_count() or 2) // 4))
+                )
+                with progress_lock:
+                    report_progress(f"Renderowanie paczek (0/{len(batches)} gotowe) · 0%", 0)
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="render-batch") as executor:
+                    futures = {
+                        executor.submit(render_package, index, batch): index
+                        for index, batch in enumerate(batches)
+                    }
+                    try:
+                        for future in as_completed(futures):
+                            batch_index = futures[future]
+                            chunk_paths[batch_index] = future.result()
+                            with progress_lock:
+                                batch_frames[batch_index] = batches[batch_index].plan.total_frames
+                                batch_finished[batch_index] = True
+                                total_rendered = min(plan.total_frames, sum(batch_frames))
+                                completed = round(total_rendered / plan.total_frames * mux_progress_start)
+                                finished_count = sum(batch_finished)
+                                percent = int(completed * 100 / plan.total_frames) if plan.total_frames else 0
+                                message = f"Renderowanie paczek ({finished_count}/{len(batches)} gotowe) · {percent}%"
+                                report_progress(message, completed)
+                    except BaseException:
+                        process_group.terminate_all()
+                        for future in futures:
+                            future.cancel()
+                        raise
+
+                if sum(batch.plan.total_frames for batch in batches) != plan.total_frames:
+                    raise RenderError(
+                        f"Błąd wewnętrzny sumy klatek paczek: "
+                        f"{sum(batch.plan.total_frames for batch in batches)} zamiast {plan.total_frames}."
+                    )
+                if any(path is None for path in chunk_paths):
+                    raise RenderError("Nie wszystkie paczki renderowania zostały ukończone.")
+                ordered_chunk_paths = [path for path in chunk_paths if path is not None]
+                concat_list = temporary_dir / "concat_list.txt"
+                concat_list.write_text(
+                    "".join(_concat_file_entry(path) for path in ordered_chunk_paths),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                filter_script = temporary_dir / "filter-audio.txt"
                 descriptor, temp_name = tempfile.mkstemp(
                     prefix=f".{output_file.stem}.render-", suffix=".mp4", dir=output_file.parent
                 )
                 os.close(descriptor)
                 temp_output = Path(temp_name)
                 temp_output.unlink()
-                command, _graph = build_ffmpeg_command(
+                combine_stage = "Łączenie gotowych paczek i dodawanie muzyki"
+                command = build_ffmpeg_concat_command(
                     ffmpeg,
+                    concat_list,
                     temp_output,
                     filter_script,
-                    combined_plan,
-                    combined_assets,
+                    plan,
                     music=music,
                     config=config,
-                    credits_layout=credits_layout,
-                    transition_indices=transition_indices,
-                    forced_fade_indices=_forced_fade_indices(plan),
                 )
-                _execute_ffmpeg(command, stage=combine_stage)
+                report_progress(f"{combine_stage} · 0%", mux_progress_start)
+
+                def concat_progress(event: dict[str, str]) -> None:
+                    local_frames = event_frames(event, plan.profile.fps, plan.total_frames)
+                    fraction = min(1.0, local_frames / plan.total_frames) if plan.total_frames else 1.0
+                    mux_span = max(1, plan.total_frames - mux_progress_start - 1)
+                    completed = mux_progress_start + round(fraction * mux_span)
+                    report_progress(progress_message(combine_stage, event, local_frames, plan.total_frames), completed)
+
+                _execute_ffmpeg(command, stage=combine_stage, progress_callback=concat_progress)
             else:
-                report_progress(f"Renderowanie {len(scenes)} scen i kodowanie końcowe...", 0)
+                stage = f"Renderowanie {len(scenes)} scen i kodowanie końcowe"
+                report_progress(f"{stage} · 0%", 0)
                 filter_script = temporary_dir / "filter_complex.txt"
                 descriptor, temp_name = tempfile.mkstemp(
                     prefix=f".{output_file.stem}.render-", suffix=".mp4", dir=output_file.parent
@@ -2022,8 +2441,13 @@ def run_render(
                     config=config,
                     credits_layout=credits_layout,
                 )
-                _execute_ffmpeg(command, stage="render i kodowanie końcowe")
 
+                def direct_progress(event: dict[str, str]) -> None:
+                    local_frames = event_frames(event, plan.profile.fps, plan.total_frames)
+                    completed = min(plan.total_frames - 1, local_frames)
+                    report_progress(progress_message(stage, event, local_frames, plan.total_frames), completed)
+
+                _execute_ffmpeg(command, stage=stage, progress_callback=direct_progress)
             if not temp_output.is_file() or temp_output.stat().st_size == 0:
                 raise RenderError("ffmpeg nie utworzył prawidłowego pliku tymczasowego MP4.")
             if output_file.exists() and not force:
@@ -2034,7 +2458,7 @@ def run_render(
                 raise RenderError(
                     f"Nie można zastąpić pliku MP4 {output_file.name}; zamknij go w odtwarzaczu lub innym programie i spróbuj ponownie."
                 ) from exc
-            report_progress(f"Render zakończony — {len(scenes)}/{len(scenes)} scen.", len(scenes))
+            report_progress(f"Render zakończony — {len(scenes)}/{len(scenes)} scen.", plan.total_frames)
     finally:
         # If FFmpeg failed, do not leave a partial output beside the project.
         try:
