@@ -244,6 +244,14 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(base.name, f"{first}.wav")
         self.assertEqual(slow.name, f"{first}_atempo_0.9.wav")
 
+    def test_cache_wav_validation_uses_payload_bounds_and_rejects_truncation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sample.wav"
+            _write_wav_atomic(path, [500] * 240, 24000)
+            self.assertTrue(_valid_wav(path))
+            path.write_bytes(path.read_bytes()[:-20])
+            self.assertFalse(_valid_wav(path))
+
     def test_split_preflight_final_cache_requires_no_key_or_ffmpeg(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

@@ -215,6 +215,7 @@ def _cache_paths(cache_dir: Path, key: str, factor: float) -> tuple[Path, Path]:
 
 def _valid_wav(path: Path) -> bool:
     try:
+        file_size = path.stat().st_size
         with wave.open(str(path), "rb") as handle:
             channels, frames = handle.getnchannels(), handle.getnframes()
             if (
@@ -225,8 +226,19 @@ def _valid_wav(path: Path) -> bool:
                 or handle.getframerate() < 1
             ):
                 return False
-            return len(handle.readframes(frames)) == frames * channels * 2
-    except (OSError, EOFError, wave.Error, ValueError):
+            # Check the RIFF chunk's declared and on-disk bounds without loading
+            # the audio payload; readframes() can report a short read on Windows
+            # immediately after an atomic cache replace.
+            data_chunk = getattr(handle, "_data_chunk", None)
+            if data_chunk is None:
+                return False
+            expected_bytes = frames * channels * 2
+            data_offset = data_chunk.offset + 8  # chunk header precedes its payload
+            return (
+                data_chunk.chunksize >= expected_bytes
+                and file_size >= data_offset + expected_bytes
+            )
+    except (OSError, EOFError, wave.Error, ValueError, AttributeError):
         return False
 
 
