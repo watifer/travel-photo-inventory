@@ -8,6 +8,8 @@ import tempfile
 import threading
 import time
 import unittest
+import wave
+import yaml
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -93,7 +95,10 @@ class CreatorWebTests(unittest.TestCase):
                 content = response.read()
                 return response.status, content_type, content
         except HTTPError as exc:
-            return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+            try:
+                return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+            finally:
+                exc.close()
 
     def wait_job(self, job_id):
         deadline = time.monotonic() + 4
@@ -486,6 +491,37 @@ class CreatorWebTests(unittest.TestCase):
         response = self.app.alternatives(self.project_id, self.ids[0])
         self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
 
+    def test_narration_options_default_save_restore_and_write_into_project_render_config(self):
+        state = self.app._state(self.project)
+        self.assertEqual((state["narration_mode"], state["voice_id"], state["voice_speed"]), ("subtitles", "marek", "normal"))
+        saved = self.app.save_project_state(self.project_id, {
+            "narration_mode": "voiceover", "voice_id": "piotr", "voice_speed": "fast",
+        })
+        self.assertEqual((saved["narration_mode"], saved["voice_id"], saved["voice_speed"]), ("voiceover", "piotr", "fast"))
+        self.app._write_project_render_files(self.project, saved)
+        rendered = yaml.safe_load((self.project / "creator_render_config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(rendered["render"]["narration_mode"], "voiceover")
+        self.assertEqual(rendered["render"]["voice_id"], "piotr")
+        self.assertEqual(rendered["render"]["voice_speed"], "fast")
+        with self.assertRaises(ValueError):
+            self.app.save_project_state(self.project_id, {"narration_mode": "voice-magic"})
+
+    def test_tts_preview_endpoint_returns_cached_synthetic_wav_offline(self):
+        samples = (400).to_bytes(2, "little", signed=True) * 2400
+        backend = Mock()
+        backend.generate_audio.return_value = (samples, "audio/L16;rate=24000")
+        self.app.tts_backend = backend
+        status, content_type, body = self.request("/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"})
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "audio/wav")
+        with wave.open(io.BytesIO(body), "rb") as audio:
+            self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (1, 2, 24000))
+            self.assertGreater(audio.getnframes(), 0)
+        self.assertEqual(backend.generate_audio.call_args.kwargs["gemini_voice"], "Orus")
+        status_again, _content_type, _body = self.request("/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"})
+        self.assertEqual(status_again, 200)
+        backend.generate_audio.assert_called_once()
+
     def test_use_folder_tags_setting_is_opt_in_and_persisted_without_overwriting_other_config(self):
         status, _content_type, body = self.request("/api/settings")
         self.assertEqual(status, 200)
@@ -537,6 +573,14 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Muzyka", html)
         self.assertIn("id=\"creditOther\"", html)
         self.assertIn("Jeden utwór w linii", html)
+        self.assertIn("Narracja na zdjęciach", html)
+        self.assertIn("Głos lektora (zamiast napisów)", html)
+        self.assertIn("Marek (głęboki, dokumentalny)", html)
+        self.assertIn("Piotr (ciepły, narracyjny)", html)
+        self.assertIn("Trochę wolniej", html)
+        self.assertIn("Trochę szybciej", html)
+        self.assertIn("Odsłuchaj próbkę", html)
+        self.assertIn("/api/tts/preview", html)
         self.assertIn("query=", html)
         self.assertIn("max-height:92vh", compact_style(html))
         self.assertIn("max-height: 62vh", html)
@@ -782,6 +826,50 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("model: gemini-3.8-flash", contents)
         self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
+    def test_tts_model_and_rpm_settings_are_loaded_saved_and_keep_other_config(self):
+        self.app.config_path.write_text(
+            "model: gemini-main\n"
+            "vision_model: gemini-vision\n"
+            "tts:\n  model: gemini-2.5-flash-preview-tts\n  max_requests_per_minute: 9\n"
+            "  max_gain_db: 14\n  voices:\n    marek:\n      gemini_voice: Charon\n",
+            encoding="utf-8",
+        )
+        status, _content_type, body = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        settings = json.loads(body)
+        self.assertEqual(settings["tts_model"], "gemini-2.5-flash-preview-tts")
+        self.assertEqual(settings["tts_max_requests_per_minute"], 9.0)
+        status, _content_type, body = self.request("/api/settings", data={
+            "tts_model": "gemini-3.8-flash-lite-tts",
+            "tts_max_requests_per_minute": 8.5,
+        })
+        self.assertEqual(status, 200)
+        saved = json.loads(body)
+        self.assertEqual(saved["tts_model"], "gemini-3.8-flash-lite-tts")
+        self.assertEqual(saved["tts_max_requests_per_minute"], 8.5)
+        raw = yaml.safe_load(self.app.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["model"], "gemini-main")
+        self.assertEqual(raw["tts"]["max_gain_db"], 14)
+        self.assertEqual(raw["tts"]["voices"]["marek"]["gemini_voice"], "Charon")
+
+    def test_tts_settings_controls_are_present_in_creator_ui(self):
+        _status, _content_type, page = self.request("/")
+        html = page.decode("utf-8")
+        self.assertIn('id="ttsModel"', html)
+        self.assertIn('id="ttsModelChoices"', html)
+        self.assertIn("populateTtsModelChoices(keepTts, options)", html)
+        self.assertIn("Model lektora (TTS)", html)
+        self.assertIn("gemini-3.8-flash-lite-tts", html)
+        self.assertIn('id="ttsRequestsPerMinute"', html)
+        self.assertIn("Limit zapytań lektora / min (RPM)", html)
+        self.assertIn("Tier 1 Google AI ma limit 10/min", html)
+
+    def test_response_csp_allows_audio_preview_data_urls(self):
+        request = Request(self.base + "/", headers={"X-Creator-Token": self.token})
+        with urlopen(request, timeout=4) as response:
+            policy = response.headers.get("Content-Security-Policy", "")
+        self.assertIn("media-src 'self' data:", policy)
+
     def test_direct_preview_csp_and_no_blob_thumbnail_loader(self):
         status, content_type, page = self.request("/")
         self.assertEqual(status, 200)
@@ -921,7 +1009,10 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as invalid:
             request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=../../etc/passwd", headers={"X-Creator-Token": self.token})
             urlopen(request, timeout=4)
-        self.assertEqual(invalid.exception.code, 400)
+        try:
+            self.assertEqual(invalid.exception.code, 400)
+        finally:
+            invalid.exception.close()
 
     def test_alternative_thumbnails_open_lightbox_without_action_click_bubbling(self):
         status, _content_type, page = self.request("/")

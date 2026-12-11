@@ -699,6 +699,7 @@ def _story_prompt(
     narrator_mode: str = "auto",
     narrator_voice: str | None = None,
     participants: str | None = None,
+    narration_mode: str = "subtitles",
 ) -> str:
     narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
     pace_guidance = {
@@ -727,8 +728,12 @@ def _story_prompt(
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
         if feedback else "Ułóż spójny storyboard całej historii po polsku. "
     )
+    voiceover_guidance = (
+        "W aktywnym trybie lektora podpisy mają brzmieć naturalnie czytane na głos; unikaj skrótów, ukośników i nawiasów. "
+        if narration_mode == "voiceover" else ""
+    )
     return (
-        action + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; użyj każdego photo_id najwyżej raz. "
+        action + voiceover_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; użyj każdego photo_id najwyżej raz. "
         "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
@@ -1101,6 +1106,7 @@ def run_storyboard(
     focus_person: str | None = None,
     narrator_mode: str | None = None,
     participants: str | None = None,
+    narration_mode: str = "subtitles",
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -1262,6 +1268,7 @@ def run_storyboard(
         narrator_mode=narrator_mode,
         narrator_voice=narrator_voice,
         participants=participants,
+        narration_mode=narration_mode,
     )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),

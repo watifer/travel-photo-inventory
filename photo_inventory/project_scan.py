@@ -86,6 +86,7 @@ def _ensure_private_project_dir(project_dir: Path) -> None:
         project_dir / "embeddings.npz",
         project_dir / "story_concepts.json",
         project_dir / "previews" / ("a" * 12 + ".jpg"),
+        project_dir / "tts_cache" / (("a" * 64) + ".wav"),
     )
     for candidate in sentinel_paths:
         try:

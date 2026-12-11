@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+      content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"
     />
     <title>Kreator filmów z podróży</title>
     <style>
@@ -961,6 +961,41 @@
                 >
               </button>
             </div>
+            <section class="card" style="box-shadow: none" aria-labelledby="narrationHeading">
+              <h3 id="narrationHeading">Narracja na zdjęciach</h3>
+              <div class="field">
+                <label for="narrationMode">Sposób narracji</label>
+                <select id="narrationMode">
+                  <option value="subtitles" selected>Napisy na zdjęciach</option>
+                  <option value="voiceover">Głos lektora (zamiast napisów)</option>
+                </select>
+              </div>
+              <div id="voiceoverOptions" class="hidden">
+                <div class="grid">
+                  <div class="field">
+                    <label for="voiceId">Głos</label>
+                    <select id="voiceId">
+                      <option value="marek">Marek (głęboki, dokumentalny)</option>
+                      <option value="piotr">Piotr (ciepły, narracyjny)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="voiceSpeed">Tempo</label>
+                    <select id="voiceSpeed">
+                      <option value="slow">Trochę wolniej</option>
+                      <option value="normal" selected>Normalna</option>
+                      <option value="fast">Trochę szybciej</option>
+                    </select>
+                  </div>
+                </div>
+                <p class="help">Napisy na zdjęciach zostaną ukryte. Kadry automatycznie wydłużą się tak, aby lektor zdążył skończyć z zapasem co najmniej 0,5 s przed kolejnym przejściem.</p>
+                <div class="row">
+                  <button type="button" class="btn secondary" id="previewVoice">Odsłuchaj próbkę</button>
+                  <audio id="voicePreviewAudio" controls class="hidden"></audio>
+                </div>
+                <div class="status" id="voicePreviewStatus" aria-live="polite"></div>
+              </div>
+            </section>
             <p id="renderSummary"></p>
             <button class="btn large" id="renderBtn">Generuj film MP4</button>
             <div class="progress-track">
@@ -1013,6 +1048,28 @@
             Modele Flash Lite mają zwykle wyższy dzienny limit zapytań. Możesz
             użyć ich tylko do opisu zdjęć.
           </div>
+        </div>
+        <div class="field">
+          <label for="ttsModelChoices">Wybierz dostępny model TTS</label>
+          <select id="ttsModelChoices">
+            <option value="">Wybierz model lektora…</option>
+          </select>
+          <div class="help">Lista obejmuje znane modele TTS i modele TTS zwrócone przez „Pobierz dostępne modele”.</div>
+        </div>
+        <div class="field">
+          <label for="ttsModel">Model lektora (TTS) — można też wpisać ręcznie</label>
+          <input id="ttsModel" type="text" list="ttsModelSuggestions" maxlength="160" autocomplete="off" />
+          <datalist id="ttsModelSuggestions">
+            <option value="gemini-2.5-flash-preview-tts"></option>
+            <option value="gemini-3.8-flash-tts"></option>
+            <option value="gemini-3.8-flash-lite-tts"></option>
+          </datalist>
+          <div class="help">Możesz wybrać podpowiedź lub wpisać dowolny model TTS Gemini.</div>
+        </div>
+        <div class="field">
+          <label for="ttsRequestsPerMinute">Limit zapytań lektora / min (RPM)</label>
+          <input id="ttsRequestsPerMinute" type="number" min="0" step="any" value="9" />
+          <div class="help">Tier 1 Google AI ma limit 10/min — wartość 9 zapobiega blokadom 429. Wpisz 0, aby wyłączyć ograniczanie.</div>
         </div>
         <label class="row"><input id="useFolderTags" type="checkbox" /> Użyj nazw folderów jako dodatkowego kontekstu w opisach AI</label>
         <div class="help">Domyślnie opisy Etapu A powstają bez nazw folderów i plików.</div>
@@ -1081,7 +1138,8 @@
         sceneEditInFlight = false,
         step2Mode = "concepts",
         conceptAnswerMap = {},
-        previousConceptId = null;
+        previousConceptId = null,
+        voicePreviewDataUrl = null;
       const $ = (id) => document.getElementById(id);
       let toastTimer;
       async function api(path, body = null, method = null) {
@@ -1106,6 +1164,25 @@
           throw error;
         }
         return result;
+      }
+      async function apiAudio(path, body) {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: {
+            "X-Creator-Token": TOKEN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          let detail = "Nie udało się przygotować próbki głosu.";
+          try {
+            detail = (await response.json()).error || detail;
+          } catch {}
+          throw new Error(detail);
+        }
+        return response.blob();
       }
       function toast(text) {
         $("toast").textContent = text;
@@ -1229,6 +1306,45 @@
         prepare("mainModel", canonicalMain, models, false);
         prepare("visionModel", canonicalVision, models, true);
       }
+      const TTS_MODEL_SUGGESTIONS = [
+        "gemini-2.5-flash-preview-tts",
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
+      ];
+      function populateTtsModelChoices(currentModel, models = []) {
+        const select = $("ttsModelChoices");
+        const choices = new Map(TTS_MODEL_SUGGESTIONS.map((name) => [name, name]));
+        for (const model of models || []) {
+          const name = normalizeModelName(model.name);
+          if (name && /tts/i.test(name))
+            choices.set(name, model.display_name ? `${name} · ${model.display_name}` : name);
+        }
+        const current = String(currentModel || "").trim();
+        if (current && !choices.has(current))
+          choices.set(current, `${current} (aktualnie w config.yaml)`);
+        select.replaceChildren();
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Wybierz model lektora…";
+        select.append(placeholder);
+        for (const [name, label] of choices) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = label;
+          select.append(option);
+        }
+        select.value = current;
+      }
+      $("ttsModelChoices").onchange = () => {
+        if ($("ttsModelChoices").value)
+          $("ttsModel").value = $("ttsModelChoices").value;
+      };
+      $("ttsModel").oninput = () => {
+        const matching = Array.from($("ttsModelChoices").options).find(
+          (option) => option.value === $("ttsModel").value.trim(),
+        );
+        $("ttsModelChoices").value = matching?.value || "";
+      };
       function syncActions() {
         if (!project) return;
         const hasConcepts = !!(
@@ -1391,6 +1507,9 @@
           caption_style: $("captionStyle").value,
           video_encoder: $("videoEncoder").value,
           music_volume: normalizeMusicVolume($("musicVolume").value),
+          narration_mode: $("narrationMode").value,
+          voice_id: $("voiceId").value,
+          voice_speed: $("voiceSpeed").value,
         };
       }
       function applyState(s) {
@@ -1427,6 +1546,13 @@
         $("videoEncoder").value = s.video_encoder || "auto";
         $("musicVolume").value = String(
           normalizeMusicVolume(s.music_volume ?? 0.4),
+        );
+        $("narrationMode").value = s.narration_mode || "subtitles";
+        $("voiceId").value = s.voice_id || "marek";
+        $("voiceSpeed").value = s.voice_speed || "normal";
+        $("voiceoverOptions").classList.toggle(
+          "hidden",
+          $("narrationMode").value !== "voiceover",
         );
         document
           .querySelectorAll("[data-length]")
@@ -1622,6 +1748,38 @@
           throw e;
         }
       }
+      function refreshNarrationControls() {
+        const voiceMode = $("narrationMode").value === "voiceover";
+        $("voiceoverOptions").classList.toggle("hidden", !voiceMode);
+      }
+      $("narrationMode").onchange = refreshNarrationControls;
+      $("previewVoice").onclick = async () => {
+        const button = $("previewVoice");
+        const status = $("voicePreviewStatus");
+        button.disabled = true;
+        status.textContent = "Przygotowuję próbkę lektora…";
+        try {
+          const blob = await apiAudio("/api/tts/preview", {
+            voice_id: $("voiceId").value,
+            voice_speed: $("voiceSpeed").value,
+          });
+          voicePreviewDataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error("Nie udało się odczytać próbki audio."));
+            reader.readAsDataURL(blob);
+          });
+          const audio = $("voicePreviewAudio");
+          audio.src = voicePreviewDataUrl;
+          audio.classList.remove("hidden");
+          await audio.play();
+          status.textContent = "Odtwarzam próbkę po polsku.";
+        } catch (error) {
+          status.textContent = error.message || "Nie udało się przygotować próbki.";
+        } finally {
+          button.disabled = false;
+        }
+      };
       async function persistProjectSettings() {
         try {
           const changes = formState();
@@ -1652,6 +1810,12 @@
               !$("newForm").classList.contains("hidden")
             ) {
               if (!(await persistProjectSettings())) return;
+            } else if (project) {
+              try {
+                await saveState();
+              } catch {
+                return;
+              }
             }
             setStep(next);
           }),
@@ -2810,11 +2974,17 @@
         const saved = await editScene({
           action: "title",
           title: $("storyboardTitle").value.trim(),
-        });
-        if (saved)
-          startTask("/render", $("renderBtn"), "Przygotowuję render…", {
-            profile: selectedProfile,
           });
+        if (saved) {
+          try {
+            await saveState();
+            startTask("/render", $("renderBtn"), "Przygotowuję render…", {
+              profile: selectedProfile,
+            });
+          } catch (error) {
+            humanError(error);
+          }
+        }
       };
       $("openVideo").onclick = () =>
         api(
@@ -2879,6 +3049,9 @@
             ? "Klucz ustawiony: " + s.key.masked
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
+          $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
+          populateTtsModelChoices($("ttsModel").value);
+          $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
           $("useFolderTags").checked = !!s.use_folder_tags;
           $("settingsModal").classList.remove("hidden");
           refreshLocalVisionStatus();
@@ -2902,13 +3075,15 @@
       $("fetchModels").onclick = async () => {
         try {
           const keepMain = $("mainModel").value,
-            keepVision = $("visionModel").value;
+            keepVision = $("visionModel").value,
+            keepTts = $("ttsModel").value;
           const r = await api("/api/settings/models", {});
           $("settingsStatus").textContent = "Pobieram listę modeli…";
           pollJob(r.job_id, (j) => {
             if (j.status === "done") {
               const options = j.result.models || [];
               populateModelSelects(keepMain, keepVision, options);
+              populateTtsModelChoices(keepTts, options);
               $("settingsStatus").textContent =
                 `Znaleziono ${options.length} modeli. Zachowałem dotychczasowe wybory.`;
             }
@@ -2923,10 +3098,15 @@
       };
       $("saveSettings").onclick = async () => {
         try {
+          const ttsRpm = Number($("ttsRequestsPerMinute").value);
+          if (!Number.isFinite(ttsRpm) || ttsRpm < 0)
+            throw new Error("Limit zapytań lektora musi być liczbą większą lub równą 0.");
           const r = await api("/api/settings", {
             api_key: $("apiKey").value,
             model: $("mainModel").value,
             vision_model: $("visionModel").value,
+            tts_model: $("ttsModel").value.trim(),
+            tts_max_requests_per_minute: ttsRpm,
             use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";

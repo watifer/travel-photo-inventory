@@ -70,6 +70,9 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         # Compatibility for direct app callers using the pre-project_name shape.
         previous["project_name"] = previous.get("title", "")
     choices = {
+        "narration_mode": {"subtitles", "voiceover"},
+        "voice_id": {"marek", "piotr"},
+        "voice_speed": {"slow", "normal", "fast"},
         "pace": {"spokojne", "naturalne", "dynamiczne"},
         "ordering_mode": {"auto", "chronological", "thematic", "person"},
         "duration_preset": {"short", "standard", "long", "custom"},
@@ -139,6 +142,9 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
     previous.setdefault("caption_style", "cinema")
+    previous.setdefault("narration_mode", "subtitles")
+    previous.setdefault("voice_id", "marek")
+    previous.setdefault("voice_speed", "normal")
     previous.setdefault("video_encoder", "auto")
     previous.setdefault("narrator_mode", "auto")
     return previous
@@ -305,6 +311,9 @@ class CreatorApp:
             "ken_burns_zoom": {"soft": 0.1, "standard": 0.18, "off": 0.0}[motion],
             "ken_burns_pan": {"soft": 0.5, "standard": 0.72, "off": 0.0}[motion],
             "music_volume": normalize_music_volume(state.get("music_volume", 0.4)),
+            "narration_mode": state.get("narration_mode", "subtitles"),
+            "voice_id": state.get("voice_id", "marek"),
+            "voice_speed": state.get("voice_speed", "normal"),
         }
         self._write_text_atomic(folder / "creator_render_config.yaml", dumper({"render": render_values}))
 
@@ -613,6 +622,22 @@ class CreatorApp:
         result["index_available"] = index_available
         return result
 
+    def tts_preview(self, payload: dict[str, Any]) -> bytes:
+        from .tts import prepare_tts_clip, preview_cache_dir
+        voice_id = payload.get("voice_id", "marek")
+        speed = payload.get("voice_speed", payload.get("speed", "normal"))
+        if voice_id not in {"marek", "piotr"} or speed not in {"slow", "normal", "fast"}:
+            raise ValueError("Wybierz prawidłowy głos i tempo lektora.")
+        clip = prepare_tts_clip(
+            "Cześć, tak brzmi mój głos, gdy opowiadam historię z Twojej wyprawy.",
+            cache_dir=preview_cache_dir(self.repo_root),
+            voice_id=voice_id,
+            speed=speed,
+            config_path=self.config_path,
+            backend=getattr(self, "tts_backend", None),
+        )
+        return clip.path.read_bytes()
+
     def vision_status(self) -> dict[str, Any]:
         from .vision_index import model_status
         return model_status(self.config_path, repository_root=self.repo_root)
@@ -778,10 +803,21 @@ class CreatorApp:
         vision_model = raw.get("vision_model", "") or ""
         ai_options = raw.get("ai", {})
         use_folder_tags = ai_options.get("use_folder_tags", False) if isinstance(ai_options, dict) else False
+        tts_options = raw.get("tts", {})
+        if not isinstance(tts_options, dict):
+            tts_options = {}
+        tts_model = tts_options.get("model", "gemini-2.5-flash-preview-tts")
+        rpm = tts_options.get("max_requests_per_minute", 9.0)
+        if not isinstance(tts_model, str) or not tts_model.strip():
+            tts_model = "gemini-2.5-flash-preview-tts"
+        if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(float(rpm)) or rpm < 0:
+            rpm = 9.0
         return {
             "key": self._mask_key(),
             "model": normalize_model_name(model) if isinstance(model, str) else "",
             "vision_model": normalize_model_name(vision_model) if isinstance(vision_model, str) else "",
+            "tts_model": tts_model.strip(),
+            "tts_max_requests_per_minute": float(rpm),
             "use_folder_tags": use_folder_tags is True,
         }
 
@@ -809,10 +845,23 @@ class CreatorApp:
                 raise ValueError(f"Nieprawidłowa nazwa {label}.")
         model = normalize_model_name(model)
         vision_model = normalize_model_name(vision_model)
+        tts_model = payload.get("tts_model")
+        if tts_model is not None and (
+            not isinstance(tts_model, str) or not tts_model.strip() or len(tts_model) > 160
+        ):
+            raise ValueError("Nieprawidłowa nazwa modelu TTS.")
+        tts_rpm = payload.get("tts_max_requests_per_minute")
+        if tts_rpm is not None and (
+            isinstance(tts_rpm, bool)
+            or not isinstance(tts_rpm, (int, float))
+            or not math.isfinite(float(tts_rpm))
+            or float(tts_rpm) < 0
+        ):
+            raise ValueError("Limit zapytań TTS musi być liczbą większą lub równą 0.")
         use_folder_tags = payload.get("use_folder_tags")
         if use_folder_tags is not None and not isinstance(use_folder_tags, bool):
             raise ValueError("use_folder_tags musi być wartością logiczną.")
-        if model or use_folder_tags is not None:
+        if model or use_folder_tags is not None or tts_model is not None or tts_rpm is not None:
             import yaml
             raw = {}
             if self.config_path.is_file() and not self.config_path.is_symlink():
@@ -831,6 +880,15 @@ class CreatorApp:
                     ai_options = {}
                 ai_options["use_folder_tags"] = use_folder_tags
                 raw["ai"] = ai_options
+            if tts_model is not None or tts_rpm is not None:
+                tts_options = raw.get("tts", {})
+                if not isinstance(tts_options, dict):
+                    tts_options = {}
+                if tts_model is not None:
+                    tts_options["model"] = tts_model.strip()
+                if tts_rpm is not None:
+                    tts_options["max_requests_per_minute"] = float(tts_rpm)
+                raw["tts"] = tts_options
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
             self._write_text_atomic(self.config_path, text)
@@ -1089,6 +1147,7 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
+                    narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
@@ -1118,6 +1177,7 @@ class CreatorApp:
                 result = run_render(
                     project_id, project_dir=folder,
                     config_path=folder / "creator_render_config.yaml",
+                    tts_config_path=self.config_path,
                     profile=profile, music_path=state.get("music_path") or None,
                     credits_path=folder / "credits.yaml" if state.get("include_credits", True) else None,
                     include_credits=state.get("include_credits", True),
@@ -1245,7 +1305,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
             if set_creator_cookie:
                 self.send_header("Set-Cookie", f"CreatorToken={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
             self.send_header("Content-Length", str(len(data)))
@@ -1379,6 +1439,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             path = unquote(urlsplit(self.path).path)
             try:
                 data = self.body()
+                if path == "/api/tts/preview":
+                    self.send_bytes(200, app.tts_preview(data), "audio/wav")
+                    return
                 if path == "/api/projects":
                     project_id, job_id = app.create_project(data)
                     result = {"project_id": project_id, "job_id": job_id}
