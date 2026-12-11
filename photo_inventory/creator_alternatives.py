@@ -111,7 +111,7 @@ def rank_alternatives(
 ) -> dict[str, Any]:
     """Return local burst alternatives, semantic matches, or query results."""
     config = vision_config or {}
-    image_min = float(config.get("image_min_similarity", 0.75))
+    image_min = float(config.get("image_min_similarity", 0.77))
     text_min = float(config.get("text_min_similarity", 0.10))
     lexical_bonus = float(config.get("lexical_bonus", 0.06))
     category_penalty = float(config.get("category_mismatch_penalty", 0.12))
@@ -180,6 +180,35 @@ def rank_alternatives(
                     burst_for_photo.setdefault(pid, burst_key)
 
     if query:
+        if query_embedding is not None and embeddings:
+            # ONNX text→image is intentionally content-only: filenames, folder
+            # tags, notes, and lexical bonuses cannot admit or reorder vectors.
+            onnx_results: dict[str, tuple[float, str]] = {}
+            for candidate_id, vector in embeddings.items():
+                if candidate_id in blocked or candidate_id not in by_id:
+                    continue
+                try:
+                    if len(query_embedding) != len(vector):
+                        continue
+                    vector_score = float(sum(float(a) * float(b) for a, b in zip(query_embedding, vector)))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if vector_score < text_min:
+                    continue
+                burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
+                previous = onnx_results.get(burst_key)
+                if previous is None or vector_score > previous[0] or (vector_score == previous[0] and candidate_id < previous[1]):
+                    onnx_results[burst_key] = (vector_score, candidate_id)
+            cards = []
+            for score, candidate_id in sorted(onnx_results.values(), key=lambda pair: (-pair[0], pair[1]))[:12]:
+                card = _photo_card(project_id, by_id[candidate_id])
+                card["similarity"] = round(score, 3)
+                cards.append(card)
+            return {
+                "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
+                "similar": cards,
+            }
+
         requested_terms = query_terms(query)
         if requested_terms or query_embedding is not None:
             motif_stems = {
@@ -297,16 +326,9 @@ def rank_alternatives(
                 continue
             if similarity < image_min:
                 continue
-            candidate = by_id[candidate_id]
-            candidate_tags = candidate.get("folder_tags", [])
-            if not isinstance(candidate_tags, list):
-                candidate_tags = []
-            candidate_context = " ".join([
-                explicit_notes.get(candidate_id, ""),
-                str(candidate.get("relative_path") or ""),
-                " ".join(tag for tag in candidate_tags if isinstance(tag, str)),
-            ])
-            candidate_categories = image_features(candidate_context)[1]
+            # Category hints are derived only from visual descriptions, never
+            # from arbitrary folder tags or source filenames.
+            candidate_categories = image_features(notes_by_id.get(candidate_id, ""))[1]
             mismatch = bool(base_categories and candidate_categories and base_categories.isdisjoint(candidate_categories))
             visual_score = similarity - (category_penalty if mismatch else 0.0)
             burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")

@@ -31,7 +31,7 @@ vision_index:
   max_length: 64
   batch_size: 16
   duplicate_threshold: 0.94
-  image_min_similarity: 0.75
+  image_min_similarity: 0.77
   text_min_similarity: 0.10
   lexical_bonus: 0.06
   category_mismatch_penalty: 0.12

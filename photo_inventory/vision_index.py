@@ -26,7 +26,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_length": 64,
     "batch_size": 16,
     "duplicate_threshold": 0.94,
-    "image_min_similarity": 0.75,
+    "image_min_similarity": 0.77,
     "text_min_similarity": 0.10,
     "lexical_bonus": 0.06,
     "category_mismatch_penalty": 0.12,
@@ -86,7 +86,7 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
             values[key] = default
     for key, default in (
         ("duplicate_threshold", 0.94),
-        ("image_min_similarity", 0.75),
+        ("image_min_similarity", 0.77),
         ("text_min_similarity", 0.10),
         ("lexical_bonus", 0.06),
         ("category_mismatch_penalty", 0.12),

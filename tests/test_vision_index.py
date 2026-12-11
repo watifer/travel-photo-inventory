@@ -78,7 +78,7 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["repository"], vision_index.DEFAULT_REPOSITORY)
             self.assertEqual(result["batch_size"], 16)
             self.assertEqual(result["image_size"], 224)
-            self.assertEqual(result["image_min_similarity"], 0.75)
+            self.assertEqual(result["image_min_similarity"], 0.77)
             self.assertEqual(result["text_min_similarity"], 0.10)
             self.assertEqual(result["lexical_bonus"], 0.06)
 
@@ -235,8 +235,7 @@ class VisionIndexOfflineTests(unittest.TestCase):
             ids = [card["photo_id"] for card in result["similar"]]
             self.assertNotIn("bbbbbbbbbbbb", ids)  # SigLIP cosine 0.04 is below threshold.
             self.assertIn("cccccccccccc", ids)  # Raw cosine 0.15 passes threshold.
-            self.assertIn("dddddddddddd", ids)  # Explicit Polish folder tag is OR-ed with vision threshold.
-            self.assertAlmostEqual(result["similar"][ids.index("dddddddddddd")]["similarity"], 0.08, places=2)
+            self.assertNotIn("dddddddddddd", ids)  # ONNX ignores matching folder tags below visual threshold.
 
     def test_optional_imports_are_lazy_for_module_and_creator(self) -> None:
         optional = {name: None for name in ("numpy", "onnxruntime", "tokenizers", "huggingface_hub")}

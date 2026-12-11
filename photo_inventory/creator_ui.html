@@ -2295,7 +2295,9 @@
               ? "?query=" + encodeURIComponent(value.trim())
               : "";
             const response = await api(endpoint + suffix, null, "GET");
-            hint.textContent = `${response.matching_mode || "Lokalny fallback leksykalny"} · tekst→obraz po polsku; nazwy plików i tagi są dodatkowymi wskazówkami.`;
+            hint.textContent = response.matching_mode === "ONNX · tekst→obraz"
+              ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
+              : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
             renderResults(response.similar_photos || []);
           } catch (error) {
             humanError(error);
@@ -2364,10 +2366,11 @@
           };
           head.append(copy, close);
           panel.append(head);
+          const hasOnnxIndex = Boolean(r.index_available);
           const indexButton = document.createElement("button");
           indexButton.type = "button";
-          indexButton.className = "btn secondary";
-          indexButton.textContent = "Indeksuj zdjęcia lokalnie (ONNX)";
+          indexButton.className = hasOnnxIndex ? "btn ghost" : "btn secondary";
+          indexButton.textContent = hasOnnxIndex ? "Odśwież indeks ONNX" : "Indeksuj zdjęcia lokalnie (ONNX)";
           indexButton.onclick = async () => {
             indexButton.disabled = true;
             try {

@@ -225,49 +225,58 @@ class CreatorWebTests(unittest.TestCase):
         self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
         self.assertFalse(set(self.ids) & result_ids)
 
-    def test_visual_alternatives_keep_cosine_order_above_point_nine(self):
-        ids = ["111111111111", "222222222222", "333333333333"]
-        by_id = {photo_id: {"photo_id": photo_id, "relative_path": f"{photo_id}.jpg"} for photo_id in ids}
+    def test_visual_alternatives_ignore_filename_tags_and_use_default_point_seventy_seven_threshold(self):
+        ids = ["111111111111", "222222222222", "333333333333", "444444444444"]
+        by_id = {
+            ids[0]: {"photo_id": ids[0], "relative_path": "base.jpg"},
+            ids[1]: {"photo_id": ids[1], "relative_path": "jeep.jpg", "folder_tags": ["auto"]},
+            ids[2]: {"photo_id": ids[2], "relative_path": "plaża.jpg", "folder_tags": ["plaża"]},
+            ids[3]: {"photo_id": ids[3], "relative_path": "below-threshold.jpg"},
+        }
         self.write_json("vision_notes.json", {"photos": [
-            {"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids
+            {"photo_id": ids[0], "vision_notes": "Samochód i kierownica, auto na drodze."},
+            *[{"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids[1:]],
         ]})
-        cos_a, cos_b = 0.96, 0.94
+        cos_a, cos_b, cos_low = 0.94, 0.96, 0.76
         result = rank_alternatives(
             self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
             embeddings={
                 ids[0]: [1.0, 0.0],
                 ids[1]: [cos_a, (1 - cos_a**2) ** 0.5],
                 ids[2]: [cos_b, (1 - cos_b**2) ** 0.5],
+                ids[3]: [cos_low, (1 - cos_low**2) ** 0.5],
             },
-            vision_config={"image_min_similarity": 0.75, "lexical_bonus": 0.06},
         )
         cards = result["similar"]
-        self.assertEqual([card["photo_id"] for card in cards], ids[1:])
-        self.assertAlmostEqual(cards[0]["similarity"], cos_a, places=3)
-        self.assertAlmostEqual(cards[1]["similarity"], cos_b, places=3)
+        self.assertEqual([card["photo_id"] for card in cards], [ids[2], ids[1]])
+        self.assertAlmostEqual(cards[0]["similarity"], cos_b, places=3)
+        self.assertAlmostEqual(cards[1]["similarity"], cos_a, places=3)
         self.assertNotEqual([card["similarity"] for card in cards], [1.0, 1.0])
 
-    def test_two_word_query_uses_proportional_lexical_bonus_and_strict_low_visual_gate(self):
-        ids = ["111111111111", "222222222222", "333333333333", "444444444444"]
+    def test_onnx_text_query_uses_only_vector_threshold_order_and_burst_deduplication(self):
+        ids = ["111111111111", "222222222222", "333333333333", "444444444444", "555555555555"]
         by_id = {
             ids[0]: {"photo_id": ids[0], "relative_path": "base.jpg"},
-            ids[1]: {"photo_id": ids[1], "relative_path": "full-match.jpg", "folder_tags": ["różowe auto"]},
-            ids[2]: {"photo_id": ids[2], "relative_path": "one-word.jpg", "folder_tags": ["auto"]},
-            ids[3]: {"photo_id": ids[3], "relative_path": "low-visual.jpg", "folder_tags": ["auto"]},
+            ids[1]: {"photo_id": ids[1], "relative_path": "jeep.jpg", "folder_tags": ["różowe auto"]},
+            ids[2]: {"photo_id": ids[2], "relative_path": "plaża.jpg", "folder_tags": ["różowe auto"]},
+            ids[3]: {"photo_id": ids[3], "relative_path": "same-burst.jpg"},
+            ids[4]: {"photo_id": ids[4], "relative_path": "visually-poor-różowe-auto.jpg", "folder_tags": ["różowe auto"]},
         }
         def vector(similarity):
             return [similarity, (1 - similarity**2) ** 0.5]
+        moments = {"episodes": [{"moment_id": "trip", "bursts": [
+            {"burst_id": "pair", "photo_ids": [ids[2], ids[3]]},
+        ]}]}
         result = rank_alternatives(
-            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "różowe auto",
-            embeddings={ids[0]: [1.0, 0.0], ids[1]: vector(0.12), ids[2]: vector(0.10), ids[3]: vector(0.02)},
-            query_embedding=[1.0, 0.0],
-            vision_config={"text_min_similarity": 0.10, "lexical_bonus": 0.06},
+            self.project_id, ids[0], self.project, by_id, moments, "różowe auto",
+            embeddings={ids[0]: vector(1.0), ids[1]: vector(0.40), ids[2]: vector(0.34), ids[3]: vector(0.31), ids[4]: vector(0.02)},
+            query_embedding=vector(1.0),
+            vision_config={"text_min_similarity": 0.10, "lexical_bonus": 0.50, "category_mismatch_penalty": 0.50},
         )
         cards = result["similar"]
-        self.assertEqual([card["photo_id"] for card in cards], ids[1:3])
-        self.assertAlmostEqual(cards[0]["similarity"], 0.18, places=3)
-        self.assertAlmostEqual(cards[1]["similarity"], 0.13, places=3)
-        self.assertGreater(cards[0]["similarity"], cards[1]["similarity"])
+        self.assertEqual([card["photo_id"] for card in cards], [ids[1], ids[2]])
+        self.assertEqual([card["similarity"] for card in cards], [0.4, 0.34])
+        self.assertNotIn(ids[4], [card["photo_id"] for card in cards], "Matching filename and tags cannot admit a visually poor image")
 
     def test_vision_index_cli_accepts_project_id_and_matching_modes_are_precise(self):
         output = io.StringIO()
@@ -289,6 +298,8 @@ class CreatorWebTests(unittest.TestCase):
             text_mode = self.app.alternatives(self.project_id, self.ids[0], query="szukanie")
         self.assertEqual(image_mode["matching_mode"], "ONNX · obraz↔obraz")
         self.assertEqual(text_mode["matching_mode"], "ONNX · tekst→obraz")
+        self.assertTrue(image_mode["index_available"])
+        self.assertTrue(text_mode["index_available"])
 
     def test_ascii_query_stemming_uses_transliterated_suffixes(self):
         self.assertEqual(query_terms("zamków"), ["zamk"])
@@ -369,6 +380,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("alt-search", html)
         self.assertIn("Opcjonalnie wpisz słowo lub hasło", html)
         self.assertIn("Wyczyść", html)
+        self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
+        self.assertIn("Odśwież indeks ONNX", html)
         self.assertIn("query=", html)
         self.assertIn("max-height:92vh", compact_style(html))
         self.assertIn("max-height: 62vh", html)

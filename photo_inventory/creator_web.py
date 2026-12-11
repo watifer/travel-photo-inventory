@@ -505,6 +505,7 @@ class CreatorApp:
         embeddings: dict[str, Any] = {}
         query_embedding = None
         vision_config: dict[str, Any] = {}
+        index_available = False
         try:
             from .vision_index import (
                 create_embedder, embedding_map, load_cached_embedding_index,
@@ -514,6 +515,7 @@ class CreatorApp:
             if status["ready"]:
                 index = load_cached_embedding_index(project_id, folder / "embeddings.npz", model_id=status["model_id"])
                 embeddings = embedding_map(index)
+                index_available = bool(embeddings)
                 if query:
                     embedder = create_embedder(self.config_path, repository_root=self.repo_root)
                     query_embedding = embedder.encode_text([query])[0]
@@ -521,6 +523,7 @@ class CreatorApp:
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = {}
             query_embedding = None
+            index_available = False
         result = rank_alternatives(
             project_id, photo_id, folder, by_id, moments, query,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
@@ -531,6 +534,7 @@ class CreatorApp:
             result["matching_mode"] = "ONNX · obraz↔obraz"
         else:
             result["matching_mode"] = "Lokalny fallback leksykalny"
+        result["index_available"] = index_available
         return result
 
     def vision_status(self) -> dict[str, Any]:
@@ -1194,7 +1198,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     _api, _project, project_id, _alt, photo_id = path.strip("/").split("/")
                     query_values = parse_qs(parsed.query).get("query", [""])
                     alternatives = app.alternatives(project_id, photo_id, query=query_values[0])
-                    result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"], "matching_mode": alternatives["matching_mode"]}
+                    result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"], "matching_mode": alternatives["matching_mode"], "index_available": alternatives["index_available"]}
                 elif re.fullmatch(r"/api/project/[^/]+/photos", path):
                     project_id = path.split("/")[3]
                     result = app.photo_groups(project_id)
