@@ -964,7 +964,7 @@ class FfmpegIntegrationTests(unittest.TestCase):
             probe = subprocess.run(
                 [
                     shutil.which("ffprobe"), "-v", "error", "-count_frames",
-                    "-show_entries", "stream=codec_name,nb_read_frames,r_frame_rate,duration",
+                    "-show_entries", "stream=codec_type,codec_name,nb_read_frames,r_frame_rate,duration",
                     "-of", "json", str(output),
                 ],
                 check=True,
