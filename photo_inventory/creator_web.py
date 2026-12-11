@@ -525,7 +525,12 @@ class CreatorApp:
             project_id, photo_id, folder, by_id, moments, query,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
         )
-        result["matching_mode"] = "ONNX · obraz↔tekst" if embeddings else "Lokalny fallback leksykalny"
+        if query and query_embedding is not None and embeddings:
+            result["matching_mode"] = "ONNX · tekst→obraz"
+        elif not query and photo_id in embeddings:
+            result["matching_mode"] = "ONNX · obraz↔obraz"
+        else:
+            result["matching_mode"] = "Lokalny fallback leksykalny"
         return result
 
     def vision_status(self) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -15,8 +17,10 @@ from urllib.request import Request, urlopen
 from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
+from photo_inventory.cli import main as cli_main
 from photo_inventory.creator_web import CreatorApp, _send_download_response, create_server
-from photo_inventory.creator_alternatives import query_terms
+from photo_inventory.creator_alternatives import query_terms, rank_alternatives
+from photo_inventory.project_scan import project_dir_for
 
 
 def compact(source: str) -> str:
@@ -220,6 +224,71 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(result_ids, set(extra_ids[:3]))
         self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
         self.assertFalse(set(self.ids) & result_ids)
+
+    def test_visual_alternatives_keep_cosine_order_above_point_nine(self):
+        ids = ["111111111111", "222222222222", "333333333333"]
+        by_id = {photo_id: {"photo_id": photo_id, "relative_path": f"{photo_id}.jpg"} for photo_id in ids}
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids
+        ]})
+        cos_a, cos_b = 0.96, 0.94
+        result = rank_alternatives(
+            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
+            embeddings={
+                ids[0]: [1.0, 0.0],
+                ids[1]: [cos_a, (1 - cos_a**2) ** 0.5],
+                ids[2]: [cos_b, (1 - cos_b**2) ** 0.5],
+            },
+            vision_config={"image_min_similarity": 0.75, "lexical_bonus": 0.06},
+        )
+        cards = result["similar"]
+        self.assertEqual([card["photo_id"] for card in cards], ids[1:])
+        self.assertAlmostEqual(cards[0]["similarity"], cos_a, places=3)
+        self.assertAlmostEqual(cards[1]["similarity"], cos_b, places=3)
+        self.assertNotEqual([card["similarity"] for card in cards], [1.0, 1.0])
+
+    def test_two_word_query_uses_proportional_lexical_bonus_and_strict_low_visual_gate(self):
+        ids = ["111111111111", "222222222222", "333333333333", "444444444444"]
+        by_id = {
+            ids[0]: {"photo_id": ids[0], "relative_path": "base.jpg"},
+            ids[1]: {"photo_id": ids[1], "relative_path": "full-match.jpg", "folder_tags": ["różowe auto"]},
+            ids[2]: {"photo_id": ids[2], "relative_path": "one-word.jpg", "folder_tags": ["auto"]},
+            ids[3]: {"photo_id": ids[3], "relative_path": "low-visual.jpg", "folder_tags": ["auto"]},
+        }
+        def vector(similarity):
+            return [similarity, (1 - similarity**2) ** 0.5]
+        result = rank_alternatives(
+            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "różowe auto",
+            embeddings={ids[0]: [1.0, 0.0], ids[1]: vector(0.12), ids[2]: vector(0.10), ids[3]: vector(0.02)},
+            query_embedding=[1.0, 0.0],
+            vision_config={"text_min_similarity": 0.10, "lexical_bonus": 0.06},
+        )
+        cards = result["similar"]
+        self.assertEqual([card["photo_id"] for card in cards], ids[1:3])
+        self.assertAlmostEqual(cards[0]["similarity"], 0.18, places=3)
+        self.assertAlmostEqual(cards[1]["similarity"], 0.13, places=3)
+        self.assertGreater(cards[0]["similarity"], cards[1]["similarity"])
+
+    def test_vision_index_cli_accepts_project_id_and_matching_modes_are_precise(self):
+        output = io.StringIO()
+        with patch("photo_inventory.vision_index.build_project_index", return_value={"indexed_count": 2}) as build:
+            with redirect_stdout(output):
+                exit_code = cli_main(["vision", "index", "--project-id", "cli-test-project"])
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(build.call_args.args[0], project_dir_for("cli-test-project"))
+
+        fake_index = {"photo_ids": self.ids, "vectors": [[1.0, 0.0], [0.9, 0.1]]}
+        fake_embedder = Mock()
+        fake_embedder.encode_text.return_value = [[1.0, 0.0]]
+        with (
+            patch("photo_inventory.vision_index.model_status", return_value={"ready": True, "model_id": "siglip-test"}),
+            patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=fake_index),
+            patch("photo_inventory.vision_index.create_embedder", return_value=fake_embedder),
+        ):
+            image_mode = self.app.alternatives(self.project_id, self.ids[0])
+            text_mode = self.app.alternatives(self.project_id, self.ids[0], query="szukanie")
+        self.assertEqual(image_mode["matching_mode"], "ONNX · obraz↔obraz")
+        self.assertEqual(text_mode["matching_mode"], "ONNX · tekst→obraz")
 
     def test_ascii_query_stemming_uses_transliterated_suffixes(self):
         self.assertEqual(query_terms("zamków"), ["zamk"])
