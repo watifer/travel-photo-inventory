@@ -240,14 +240,26 @@ def make_handler(store: GalleryStore, token: str) -> type[BaseHTTPRequestHandler
             self._send(404, b"Not found", "text/plain; charset=utf-8")
 
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+            # Consume a bounded request body before rejecting an unauthenticated
+            # POST. Otherwise Windows may reset the socket while unread body
+            # bytes remain, hiding the intended 403 response from urllib.
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > 16_384:
+                    raise ValueError("Nieprawidłowy rozmiar żądania.")
+                body = self.rfile.read(length) if length else b""
+                if len(body) != length:
+                    raise ValueError("Niekompletne żądanie.")
+            except (TypeError, ValueError, OSError) as exc:
+                self._json(400, {"error": str(exc)})
+                return
             if not self._is_local_origin() or self.headers.get("X-Gallery-Token") != token:
                 self._json(403, {"error": "Odmowa dostępu do lokalnego API galerii."})
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > 16_384:
+                if length <= 0:
                     raise ValueError("Nieprawidłowy rozmiar żądania.")
-                payload = json.loads(self.rfile.read(length))
+                payload = json.loads(body)
                 if not isinstance(payload, dict):
                     raise ValueError("Dane muszą być obiektem JSON.")
                 path = urlsplit(self.path).path

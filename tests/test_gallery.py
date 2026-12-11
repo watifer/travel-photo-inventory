@@ -354,6 +354,8 @@ class GalleryWebTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as rejected:
                     urllib.request.urlopen(request, timeout=5)
                 self.assertEqual(rejected.exception.code, 403)
+                self.assertIn("Odmowa dostępu", rejected.exception.read().decode("utf-8"))
+                rejected.exception.close()
 
                 request = urllib.request.Request(
                     url + "/api/photo/" + photo_id,
