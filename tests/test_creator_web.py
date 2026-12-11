@@ -826,6 +826,12 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("model: gemini-3.8-flash", contents)
         self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
+    def test_response_csp_allows_audio_preview_data_urls(self):
+        request = Request(self.base + "/", headers={"X-Creator-Token": self.token})
+        with urlopen(request, timeout=4) as response:
+            policy = response.headers.get("Content-Security-Policy", "")
+        self.assertIn("media-src 'self' data:", policy)
+
     def test_direct_preview_csp_and_no_blob_thumbnail_loader(self):
         status, content_type, page = self.request("/")
         self.assertEqual(status, 200)

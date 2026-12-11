@@ -1272,7 +1272,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'")
             if set_creator_cookie:
                 self.send_header("Set-Cookie", f"CreatorToken={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400")
             self.send_header("Content-Length", str(len(data)))
