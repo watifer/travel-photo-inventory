@@ -107,8 +107,14 @@ def rank_alternatives(
     *,
     embeddings: dict[str, Any] | None = None,
     query_embedding: Any | None = None,
+    vision_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return local burst alternatives, semantic matches, or query results."""
+    config = vision_config or {}
+    image_min = float(config.get("image_min_similarity", 0.58))
+    text_min = float(config.get("text_min_similarity", 0.09))
+    lexical_bonus = float(config.get("lexical_bonus", 0.10))
+    category_penalty = float(config.get("category_mismatch_penalty", 0.12))
     same_ids: list[str] = []
     for episode in moments.get("episodes", []):
         if not isinstance(episode, dict):
@@ -201,32 +207,32 @@ def rank_alternatives(
                     motif for motif, stems in motif_stems.items()
                     if any(root_matches(candidate, stem) for candidate in candidate_terms for stem in stems)
                 }
-                score = 0.0
-                for term in requested_terms:
-                    if any(root_matches(term, candidate) for candidate in candidate_terms):
-                        score += 2.0
-                    elif query_motifs.get(term, set()) & candidate_motifs:
-                        score += 1.0
-                lexical_score = score
-                lexical_ok = bool(requested_terms) and lexical_score >= len(requested_terms)
+                lexical_match = any(
+                    root_matches(term, candidate)
+                    for term in requested_terms for candidate in candidate_terms
+                ) or any(query_motifs.get(term, set()) & candidate_motifs for term in requested_terms)
                 vector_score = None
                 vector = (embeddings or {}).get(candidate_id)
                 if query_embedding is not None and vector is not None:
                     try:
-                        if len(query_embedding) != len(vector):
-                            vector = None
-                        else:
+                        if len(query_embedding) == len(vector):
+                            # Stored vectors are float32-normalized on load; do
+                            # not remap SigLIP cosine into a generic [0,1] scale.
                             vector_score = float(sum(float(a) * float(b) for a, b in zip(query_embedding, vector)))
                     except (TypeError, ValueError, OverflowError):
                         vector_score = None
-                if vector_score is None and not lexical_ok:
+                if vector_score is not None and vector_score < text_min and not lexical_match:
                     continue
-                if vector_score is not None and vector_score < 0.12 and not lexical_ok:
+                if vector_score is None and not lexical_match:
                     continue
-                normalized_lexical = min(1.0, lexical_score / max(1, 2 * len(requested_terms))) if lexical_ok else 0.0
-                combined = (0.62 * ((vector_score + 1.0) / 2.0) + 0.38 * normalized_lexical) if vector_score is not None else normalized_lexical
-                if candidate_id in explicit_notes:
-                    combined = min(1.0, combined + 0.02)
+                query_categories = image_features(query)[1]
+                candidate_categories = set(candidate_motifs)
+                mismatch = bool(query_categories and candidate_categories and query_categories.isdisjoint(candidate_categories))
+                visual_component = vector_score if vector_score is not None else text_min
+                if mismatch:
+                    visual_component -= category_penalty
+                combined = max(0.0, visual_component) + (lexical_bonus if lexical_match else 0.0)
+                combined = min(1.0, combined)
                 burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
                 previous = query_results.get(burst_key)
                 if previous is None or combined > previous[0] or (combined == previous[0] and candidate_id < previous[1]):
@@ -269,19 +275,34 @@ def rank_alternatives(
 
     base_vector = (embeddings or {}).get(photo_id)
     if base_vector is not None:
+        base_categories = image_features(notes_by_id.get(photo_id, ""))[1]
         for candidate_id, candidate_vector in (embeddings or {}).items():
             if candidate_id in blocked or candidate_id not in by_id:
                 continue
             try:
+                if len(base_vector) != len(candidate_vector):
+                    continue
                 similarity = float(sum(float(a) * float(b) for a, b in zip(base_vector, candidate_vector)))
             except (TypeError, ValueError, OverflowError):
                 continue
-            if similarity < 0.18:
-                continue
             burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
             lexical = scored_by_burst.get(burst_key)
-            visual_score = (similarity + 1.0) / 2.0
-            combined = max(visual_score, min(1.0, 0.35 * lexical[0] + 0.65 * visual_score) if lexical else visual_score)
+            lexical_match = lexical is not None
+            if similarity < image_min and not lexical_match:
+                continue
+            candidate = by_id[candidate_id]
+            candidate_tags = candidate.get("folder_tags", [])
+            if not isinstance(candidate_tags, list):
+                candidate_tags = []
+            candidate_context = " ".join([
+                explicit_notes.get(candidate_id, ""),
+                str(candidate.get("relative_path") or ""),
+                " ".join(tag for tag in candidate_tags if isinstance(tag, str)),
+            ])
+            candidate_categories = image_features(candidate_context)[1]
+            mismatch = bool(base_categories and candidate_categories and base_categories.isdisjoint(candidate_categories))
+            combined = similarity - (category_penalty if mismatch else 0.0) + (lexical_bonus if lexical_match else 0.0)
+            combined = max(0.0, min(1.0, combined))
             previous = scored_by_burst.get(burst_key)
             if previous is None or combined > previous[0]:
                 scored_by_burst[burst_key] = (combined, candidate_id)

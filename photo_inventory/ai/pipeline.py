@@ -405,17 +405,25 @@ def run_describe(
     # Optional local ONNX vectors improve the preselection. The lexical selector
     # remains the exact fallback when packages/model/index are unavailable.
     embeddings = None
+    duplicate_threshold = 0.94
+    try:
+        from ..vision_index import load_vision_config
+        duplicate_threshold = load_vision_config(config_path)["duplicate_threshold"]
+    except (ImportError, OSError, ValueError, RuntimeError):
+        pass
     if execute:
         try:
             from ..vision_index import build_project_index, embedding_map, load_embedding_index, model_status
-            if model_status(config_path)["ready"]:
+            status = model_status(config_path)
+            if status["ready"]:
                 build_project_index(folder, config_path=config_path, progress_callback=progress_callback)
-                index = load_embedding_index(folder / "embeddings.npz")
+                index = load_embedding_index(folder / "embeddings.npz", model_id=status["model_id"])
                 embeddings = embedding_map(index)
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = None
     selected = select_vision_candidates(
-        photos, moments, max_photos=max_photos, preview_root=folder / "previews", embeddings=embeddings
+        photos, moments, max_photos=max_photos, preview_root=folder / "previews",
+        embeddings=embeddings, duplicate_threshold=duplicate_threshold,
     )
     if not selected:
         raise AiError("Brak zdjęć do analizy Vision AI.")

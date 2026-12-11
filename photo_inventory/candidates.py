@@ -471,10 +471,13 @@ def select_vision_candidates(
     max_photos: int,
     preview_root: Path,
     embeddings: dict[str, Any] | None = None,
+    duplicate_threshold: float = 0.94,
 ) -> list[dict[str, Any]]:
     """Select strong and visually diverse frames; absent vectors preserve legacy output."""
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
         raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
+    if isinstance(duplicate_threshold, bool) or not isinstance(duplicate_threshold, (int, float)) or not 0.0 <= duplicate_threshold <= 1.0:
+        raise ValueError("duplicate_threshold musi być liczbą z zakresu 0–1.")
     if not embeddings:
         return _legacy_select_vision_candidates(
             photos, moments, max_photos=max_photos, preview_root=preview_root
@@ -530,7 +533,7 @@ def select_vision_candidates(
                 for _selected_id, _selected_burst, selected_vector in selected_vectors
                 if vector is not None
             ), default=-1.0)
-            if vector is not None and similarity >= 0.94:
+            if vector is not None and similarity >= duplicate_threshold:
                 duplicates.append(candidate)
                 continue
             novelty = max(0.0, min(1.0, 1.0 - similarity)) if similarity >= 0 else 0.5

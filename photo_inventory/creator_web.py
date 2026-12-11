@@ -504,35 +504,40 @@ class CreatorApp:
             raise ValueError("Nie znaleziono zdjęcia.")
         embeddings: dict[str, Any] = {}
         query_embedding = None
+        vision_config: dict[str, Any] = {}
         try:
-            from .vision_index import create_embedder, embedding_map, load_embedding_index, model_status
-            status = model_status(repository_root=self.repo_root)
+            from .vision_index import (
+                create_embedder, embedding_map, load_cached_embedding_index,
+                load_vision_config, model_status,
+            )
+            status = model_status(self.config_path, repository_root=self.repo_root)
             if status["ready"]:
-                index = load_embedding_index(folder / "embeddings.npz", model_id=status["model_id"])
+                index = load_cached_embedding_index(project_id, folder / "embeddings.npz", model_id=status["model_id"])
                 embeddings = embedding_map(index)
                 if query:
-                    embedder = create_embedder(repository_root=self.repo_root)
+                    embedder = create_embedder(self.config_path, repository_root=self.repo_root)
                     query_embedding = embedder.encode_text([query])[0]
+            vision_config = load_vision_config(self.config_path)
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = {}
             query_embedding = None
         result = rank_alternatives(
             project_id, photo_id, folder, by_id, moments, query,
-            embeddings=embeddings, query_embedding=query_embedding,
+            embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
         )
         result["matching_mode"] = "ONNX · obraz↔tekst" if embeddings else "Lokalny fallback leksykalny"
         return result
 
     def vision_status(self) -> dict[str, Any]:
         from .vision_index import model_status
-        return model_status(repository_root=self.repo_root)
+        return model_status(self.config_path, repository_root=self.repo_root)
 
     def start_vision_download(self) -> str:
         from .vision_index import download_vision_model
         return self._start_job(
             "Pobieranie lokalnego modelu wizualnego",
             lambda update: {"model_dir": str(download_vision_model(
-                repository_root=self.repo_root,
+                self.config_path, repository_root=self.repo_root,
                 progress_callback=lambda done, total, message: update(done, total, message),
             ))},
         )
@@ -543,7 +548,7 @@ class CreatorApp:
         return self._start_job(
             "Indeksowanie zdjęć lokalnym modelem ONNX",
             lambda update: build_project_index(
-                folder, repository_root=self.repo_root,
+                folder, config_path=self.config_path, repository_root=self.repo_root,
                 progress_callback=lambda done, total, message: update(done, total, message),
             ),
             project_id=project_id,

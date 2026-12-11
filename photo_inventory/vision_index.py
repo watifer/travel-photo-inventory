@@ -8,14 +8,16 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import tempfile
-from dataclasses import dataclass
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol, Sequence
 
 INDEX_SCHEMA = "vision-embeddings-v1"
 DEFAULT_REPOSITORY = "onnx-community/siglip2-base-patch16-224-ONNX"
+_SESSION_CACHE: dict[tuple[str, str, str], Any] = {}
+_SESSION_CACHE_LOCK = threading.Lock()
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "repository": DEFAULT_REPOSITORY,
     "revision": "main",
@@ -23,6 +25,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_size": 224,
     "max_length": 64,
     "batch_size": 16,
+    "duplicate_threshold": 0.94,
+    "image_min_similarity": 0.58,
+    "text_min_similarity": 0.09,
+    "lexical_bonus": 0.10,
+    "category_mismatch_penalty": 0.12,
 }
 
 
@@ -61,7 +68,8 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
                         values[key] = section[key]
         except ImportError:
             pass
-        except (OSError, UnicodeError, ValueError):
+        except Exception:
+            # Invalid local YAML must not disable the lexical fallback.
             pass
     repository = values.get("repository")
     if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository):
@@ -76,6 +84,18 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
         value = values.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
             values[key] = default
+    for key, default in (
+        ("duplicate_threshold", 0.94),
+        ("image_min_similarity", 0.58),
+        ("text_min_similarity", 0.09),
+        ("lexical_bonus", 0.10),
+        ("category_mismatch_penalty", 0.12),
+    ):
+        value = values.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+            values[key] = default
+        else:
+            values[key] = float(value)
     return values
 
 
@@ -111,41 +131,61 @@ def _assert_real_directory(path: Path, *, create: bool = False) -> None:
         raise VisionIndexError(f"Oczekiwano katalogu modelu: {path}")
 
 
-def _select_model_files(files: Sequence[str], quantization: str) -> dict[str, str]:
-    safe_files = [str(PurePosixPath(name)) for name in files if isinstance(name, str) and not PurePosixPath(name).is_absolute() and ".." not in PurePosixPath(name).parts]
-    onnx = [name for name in safe_files if name.casefold().endswith(".onnx") and "/onnx/" in f"/{name.casefold()}/"]
-    if not onnx:
-        onnx = [name for name in safe_files if name.casefold().endswith(".onnx")]
-    q = quantization.casefold().replace("-", "")
-    preference = ("q8", "int8", "quantized") if q in {"q8", "int8", "quantized"} else (q, "q8", "int8", "quantized")
+def _select_model_files(files: Sequence[str], quantization: str = "q8") -> dict[str, str]:
+    """Select only a CPU-friendly image/text ONNX pair and minimal tokenizer assets."""
+    safe_files = [
+        str(PurePosixPath(name)) for name in files
+        if isinstance(name, str) and not PurePosixPath(name).is_absolute()
+        and ".." not in PurePosixPath(name).parts
+    ]
+    onnx = [name for name in safe_files if name.casefold().endswith(".onnx")]
+    cpu_markers = ("quantized", "int8", "uint8", "q8")
+    forbidden_markers = ("fp16", "float16", "q4f16", "bnb4", "4bit")
+
+    def is_forbidden(name: str) -> bool:
+        lower = name.casefold().replace("-", "_")
+        return any(marker in lower for marker in forbidden_markers)
+
+    def is_cpu_quantized(name: str) -> bool:
+        lower = name.casefold().replace("-", "_")
+        return any(marker in lower for marker in cpu_markers)
 
     def encoder(kind: str) -> str | None:
-        tokens = ("vision", "image") if kind == "image" else ("text", "language")
-        candidates = [name for name in onnx if any(token in name.casefold() for token in tokens)]
+        primary = "vision_model" if kind == "vision" else "text_model"
+        alternatives = (primary, "image_model" if kind == "vision" else "language_model")
+        candidates = [
+            name for name in onnx
+            if any(alias in PurePosixPath(name).name.casefold() for alias in alternatives)
+            and not is_forbidden(name)
+        ]
         if not candidates:
             return None
+        quantized = [name for name in candidates if is_cpu_quantized(name)]
+        pool = quantized or candidates
         def rank(name: str) -> tuple[int, int, int, str]:
             lower = name.casefold()
-            quant_rank = next((index for index, marker in enumerate(preference) if marker and marker in lower), len(preference))
-            return quant_rank, (0 if "/onnx/" in f"/{lower}/" else 1), len(name), name
-        return min(candidates, key=rank)
+            marker_rank = next((index for index, marker in enumerate(cpu_markers) if marker in lower), len(cpu_markers))
+            # Prefer the standard canonical graph if no supported quantized
+            # variant is available; ignore q4/fp16/bnb4 for CPU inference.
+            standard_rank = 0 if PurePosixPath(name).name.casefold() == f"{primary}.onnx" else 1
+            return marker_rank, standard_rank, len(name), name
+        return min(pool, key=rank)
 
     selected: dict[str, str] = {}
-    for required in ("tokenizer.json", "preprocessor_config.json", "config.json"):
+    required_assets = ("tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "config.json")
+    for required in required_assets:
         matches = [name for name in safe_files if PurePosixPath(name).name.casefold() == required]
         if matches:
             selected[required] = min(matches, key=lambda name: (name.count("/"), len(name), name))
-    image_file, text_file = encoder("image"), encoder("text")
-    if image_file:
-        selected["image_model"] = image_file
+    vision_file, text_file = encoder("vision"), encoder("text")
+    if vision_file:
+        selected["vision_model"] = vision_file
     if text_file:
         selected["text_model"] = text_file
-    missing = [name for name in ("tokenizer.json", "preprocessor_config.json", "config.json", "image_model", "text_model") if name not in selected]
+    missing = [name for name in (*required_assets, "vision_model", "text_model") if name not in selected]
     if missing:
-        raise VisionIndexError("Repozytorium modelu nie zawiera wymaganych tokenizer/config oraz enkoderów ONNX (image/text).")
-    # External tensor files are downloaded only when they are the obvious data
-    # companion of one of the selected ONNX graphs.
-    for key in ("image_model", "text_model"):
+        raise VisionIndexError("Repozytorium nie zawiera tokenizer_config/tokenizer/preprocessor/config oraz enkoderów ONNX vision/text.")
+    for key in ("vision_model", "text_model"):
         model_path = PurePosixPath(selected[key])
         stem = model_path.name[:-5]
         companions = [
@@ -153,7 +193,8 @@ def _select_model_files(files: Sequence[str], quantization: str) -> dict[str, st
             if name.casefold().endswith(".onnx_data")
             and PurePosixPath(name).parent == model_path.parent
             and (PurePosixPath(name).name.casefold().startswith(stem.casefold()) or len([
-                candidate for candidate in safe_files if candidate.casefold().endswith(".onnx") and PurePosixPath(candidate).parent == model_path.parent
+                candidate for candidate in safe_files
+                if candidate.casefold().endswith(".onnx_data") and PurePosixPath(candidate).parent == model_path.parent
             ]) == 1)
         ]
         for companion in companions:
@@ -167,11 +208,26 @@ def _local_model_files(directory: Path, config: dict[str, Any]) -> dict[str, str
     try:
         files = [path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file() and not path.is_symlink()]
         selected = _select_model_files(files, str(config["quantization"]))
-    except (OSError, VisionIndexError):
+        marker_path = directory / "model_ready.json"
+        if marker_path.is_symlink() or not marker_path.is_file():
+            return None
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        sizes = {name: (directory / name).stat().st_size for name in selected.values()}
+    except (OSError, UnicodeError, json.JSONDecodeError, VisionIndexError):
         return None
-    if any(not (directory / name).is_file() or (directory / name).is_symlink() for name in selected.values()):
-        return None
-    return selected
+    expected = {
+        "schema_version": "vision-model-ready-v1",
+        "repository": config["repository"],
+        "revision": config["revision"],
+        "quantization": config["quantization"],
+        "files": selected,
+        "sizes": sizes,
+    }
+    for name in selected.values():
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            return None
+    return selected if marker == expected else None
 
 
 def model_id_for(directory: Path, *, config: dict[str, Any] | None = None) -> str:
@@ -179,7 +235,7 @@ def model_id_for(directory: Path, *, config: dict[str, Any] | None = None) -> st
     files = _local_model_files(directory, cfg)
     if files is None:
         raise VisionIndexError("Lokalny model ONNX nie jest kompletny.")
-    return f"{cfg['repository']}@{cfg['revision']}|{files['image_model']}|{files['text_model']}"
+    return f"{cfg['repository']}@{cfg['revision']}|quant={cfg['quantization']}|{files['vision_model']}|{files['text_model']}"
 
 
 def model_status(config_path: str | os.PathLike[str] | None = None, *, repository_root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -218,23 +274,32 @@ def download_vision_model(
     token: str | None = None,
 ) -> Path:
     """Explicitly download only selected tokenizer/config/ONNX model files."""
+    config = load_vision_config(config_path)
+    repository = str(config["repository"])
+    directory = model_dir_for(repository, repository_root=repository_root)
+    if _local_model_files(directory, config) is not None:
+        return directory
+    _assert_real_directory(models_root(repository_root), create=True)
+    _assert_real_directory(directory, create=True)
+    marker_path = directory / "model_ready.json"
+    if marker_path.is_symlink():
+        raise VisionIndexError("Znacznik gotowości modelu nie może być linkiem symbolicznym.")
+    marker_path.unlink(missing_ok=True)
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().casefold() in {"1", "true", "yes", "on"}:
+        raise VisionIndexError("HF_HUB_OFFLINE jest aktywne, a pełny model ONNX nie jest dostępny lokalnie; pobieranie pominięto.")
     try:
         from huggingface_hub import hf_hub_download, list_repo_files
     except ImportError as exc:
         raise VisionIndexError('Brakuje pakietu huggingface-hub. Zainstaluj `pip install -e ".[vision]"`.') from exc
-    config = load_vision_config(config_path)
-    repository = str(config["repository"])
     try:
         files = list_repo_files(repository, revision=str(config["revision"]), token=token)
         selected = _select_model_files(files, str(config["quantization"]))
     except Exception as exc:
-        raise VisionIndexError(f"Nie można odczytać listy plików repozytorium modelu: {exc}") from exc
-    directory = model_dir_for(repository, repository_root=repository_root)
-    root = models_root(repository_root)
-    _assert_real_directory(root, create=True)
-    _assert_real_directory(directory, create=True)
+        raise VisionIndexError(f"Nie można odczytać listy plików repozytorium modelu (sprawdź połączenie/HF_HUB_OFFLINE): {exc}") from exc
     file_names = list(dict.fromkeys(selected.values()))
     total = len(file_names)
+    total_bytes = 0
+    sizes: dict[str, int] = {}
     for index, name in enumerate(file_names, start=1):
         target = directory.joinpath(*PurePosixPath(name).parts)
         current = directory
@@ -243,21 +308,49 @@ def download_vision_model(
             _assert_real_directory(current, create=True)
         if target.is_symlink():
             raise VisionIndexError(f"Plik modelu nie może być linkiem symbolicznym: {target}")
-        if not target.is_file():
+        try:
+            source = Path(hf_hub_download(repository, name, revision=str(config["revision"]), token=token))
+            fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".download", dir=target.parent)
+            copied = 0
             try:
-                source = Path(hf_hub_download(repository, name, revision=str(config["revision"]), token=token))
-                fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".download", dir=target.parent)
-                try:
-                    with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
-                        shutil.copyfileobj(input_file, output)
-                    os.replace(temp_name, target)
-                finally:
-                    Path(temp_name).unlink(missing_ok=True)
-            except Exception as exc:
-                raise VisionIndexError(f"Nie udało się pobrać {name}: {exc}") from exc
+                with os.fdopen(fd, "wb") as output, source.open("rb") as input_file:
+                    while chunk := input_file.read(1024 * 1024):
+                        output.write(chunk)
+                        copied += len(chunk)
+                os.replace(temp_name, target)
+            finally:
+                Path(temp_name).unlink(missing_ok=True)
+        except Exception as exc:
+            raise VisionIndexError(f"Nie udało się pobrać {name}: {exc}") from exc
+        size = target.stat().st_size
+        if size != copied:
+            raise VisionIndexError(f"Rozmiar pobranego pliku {name} jest niespójny.")
+        sizes[name] = size
+        total_bytes += size
         if progress_callback:
-            progress_callback(index, total, f"Pobrano plik modelu {index}/{total}: {PurePosixPath(name).name}")
+            progress_callback(index, total, f"Model {index}/{total}: {PurePosixPath(name).name} · {size:,} B; łącznie zapisano {total_bytes:,} B")
+    if set(sizes) != set(file_names):
+        raise VisionIndexError("Pobrany model jest niekompletny.")
+    marker = {
+        "schema_version": "vision-model-ready-v1",
+        "repository": config["repository"],
+        "revision": config["revision"],
+        "quantization": config["quantization"],
+        "files": selected,
+        "sizes": sizes,
+    }
+    fd, temp_name = tempfile.mkstemp(prefix=".model_ready.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(marker, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, marker_path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
     if _local_model_files(directory, config) is None:
+        marker_path.unlink(missing_ok=True)
         raise VisionIndexError("Pobrany model jest niekompletny.")
     return directory
 
@@ -295,16 +388,25 @@ def _output_index(outputs: Sequence[Any], preferred: Sequence[str]) -> int:
     return max(0, len(outputs) - 1)
 
 
-class OnnxVisionEmbedder:
-    """CPU ONNX embedder implementing image and text vector operations."""
-
-    def __init__(self, model_directory: str | os.PathLike[str], *, config: dict[str, Any] | None = None):
-        np = _numpy()
+def _cached_onnx_session(directory: Path, model_id: str, kind: str, model_file: str) -> Any:
+    key = (str(directory.resolve()), model_id, kind)
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(key)
+        if cached is not None:
+            return cached
         try:
             import onnxruntime as ort
-            from tokenizers import Tokenizer
         except ImportError as exc:
-            raise VisionIndexError('Brakuje dodatków wizualnych. Zainstaluj `pip install -e ".[vision]"`.') from exc
+            raise VisionIndexError('Brakuje onnxruntime. Zainstaluj `pip install -e ".[vision]"`.') from exc
+        session = ort.InferenceSession(str(directory / model_file), providers=["CPUExecutionProvider"])
+        _SESSION_CACHE[key] = session
+        return session
+
+
+class OnnxVisionEmbedder:
+    """Lazy CPU ONNX embedder; image and text sessions load independently."""
+
+    def __init__(self, model_directory: str | os.PathLike[str], *, config: dict[str, Any] | None = None):
         self.directory = Path(model_directory)
         if self.directory.is_symlink():
             raise VisionIndexError("Katalog modelu nie może być linkiem symbolicznym.")
@@ -312,21 +414,48 @@ class OnnxVisionEmbedder:
         files = _local_model_files(self.directory, self.config)
         if files is None:
             raise VisionIndexError("Lokalny model ONNX nie jest kompletny.")
+        self.files = files
         self.model_id = model_id_for(self.directory, config=self.config)
         self.preprocessor = _read_json_file(self.directory / files["preprocessor_config.json"])
+        self.tokenizer_config = _read_json_file(self.directory / files["tokenizer_config.json"])
         self.model_config = _read_json_file(self.directory / files["config.json"])
         self.image_size = self._image_size()
         self.image_mean = self._channel_values(self.preprocessor.get("image_mean"), (0.5, 0.5, 0.5))
         self.image_std = self._channel_values(self.preprocessor.get("image_std"), (0.5, 0.5, 0.5))
         self.max_length = self._max_length()
-        self.tokenizer = Tokenizer.from_file(str(self.directory / files["tokenizer.json"]))
-        self.image_session = ort.InferenceSession(str(self.directory / files["image_model"]), providers=["CPUExecutionProvider"])
-        self.text_session = ort.InferenceSession(str(self.directory / files["text_model"]), providers=["CPUExecutionProvider"])
-        self.image_inputs = self.image_session.get_inputs()
-        self.text_inputs = self.text_session.get_inputs()
-        self.image_outputs = self.image_session.get_outputs()
-        self.text_outputs = self.text_session.get_outputs()
-        self.np = np
+        self.pad_token_id, self.pad_token = self._special_token("pad_token", "pad_token_id", ("<pad>", "[PAD]"), 0)
+        self.eos_token_id, self.eos_token = self._special_token("eos_token", "eos_token_id", ("</s>", "<eos>"), None)
+        self._tokenizer: Any | None = None
+        self.np = _numpy()
+
+    def _session(self, kind: str) -> Any:
+        key = "vision_model" if kind == "vision" else "text_model"
+        return _cached_onnx_session(self.directory, self.model_id, kind, self.files[key])
+
+    def _get_tokenizer(self) -> Any:
+        if self._tokenizer is None:
+            try:
+                from tokenizers import Tokenizer
+            except ImportError as exc:
+                raise VisionIndexError('Brakuje tokenizers. Zainstaluj `pip install -e ".[vision]"`.') from exc
+            self._tokenizer = Tokenizer.from_file(str(self.directory / self.files["tokenizer.json"]))
+        return self._tokenizer
+
+    def _special_token(self, token_key: str, id_key: str, fallback_names: tuple[str, ...], fallback_id: int | None) -> tuple[int | None, str | None]:
+        raw = self.tokenizer_config.get(token_key)
+        if isinstance(raw, dict):
+            token = raw.get("content")
+        else:
+            token = raw if isinstance(raw, str) else None
+        token_id = self.tokenizer_config.get(id_key)
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
+            token_id = None
+        if token is None:
+            token = next((name for name in fallback_names if name), None)
+        if token_id is None and token:
+            # Resolve the ID lazily only when text encoding is requested.
+            return None, token
+        return (token_id if token_id is not None else fallback_id), token
 
     def _image_size(self) -> int:
         for source in (self.preprocessor, self.model_config):
@@ -351,6 +480,7 @@ class OnnxVisionEmbedder:
 
     def _max_length(self) -> int:
         candidates = (
+            self.tokenizer_config.get("model_max_length"),
             self.model_config.get("text_config", {}).get("max_position_embeddings") if isinstance(self.model_config.get("text_config"), dict) else None,
             self.model_config.get("max_position_embeddings"),
             self.config.get("max_length", 64),
@@ -379,26 +509,46 @@ class OnnxVisionEmbedder:
         if not batches:
             return np.empty((0, 0), dtype=np.float32)
         tensor = np.stack(batches).astype(np.float32, copy=False)
-        input_info = next((item for item in self.image_inputs if "pixel" in item.name.casefold() or "image" in item.name.casefold()), self.image_inputs[0])
-        output_index = _output_index(self.image_outputs, ("image_embeds", "pooler_output", "image_embedding", "embeddings"))
-        result = self.image_session.run([self.image_outputs[output_index].name], {input_info.name: tensor})[0]
+        session = self._session("vision")
+        inputs, outputs = session.get_inputs(), session.get_outputs()
+        input_info = next((item for item in inputs if "pixel" in item.name.casefold() or "image" in item.name.casefold()), inputs[0])
+        output_index = _output_index(outputs, ("image_embeds", "pooler_output", "image_embedding", "embeddings"))
+        result = session.run([outputs[output_index].name], {input_info.name: tensor})[0]
         return _normalize_rows(result)
 
     def encode_text(self, texts: Sequence[str]) -> Any:
         np = self.np
-        lowered = [str(text).lower() for text in texts]
-        self.tokenizer.enable_truncation(max_length=self.max_length)
-        pad_id = self.tokenizer.token_to_id("<pad>")
-        if pad_id is None:
-            pad_id = self.tokenizer.token_to_id("[PAD]")
+        tokenizer = self._get_tokenizer()
+        lowered = [str(text).lower() for text in texts]  # Keep UTF-8 Polish diacritics intact.
+        tokenizer.enable_truncation(max_length=self.max_length)
+        encodings = tokenizer.encode_batch(lowered)
+        pad_id = self.pad_token_id
+        if pad_id is None and self.pad_token:
+            pad_id = tokenizer.token_to_id(self.pad_token)
         if pad_id is None:
             pad_id = 0
-        self.tokenizer.enable_padding(length=self.max_length, pad_id=pad_id, pad_token="<pad>")
-        encodings = self.tokenizer.encode_batch(lowered)
-        ids = np.asarray([item.ids for item in encodings], dtype=np.int64)
-        masks = np.asarray([item.attention_mask for item in encodings], dtype=np.int64)
+        eos_id = self.eos_token_id
+        if eos_id is None and self.eos_token:
+            eos_id = tokenizer.token_to_id(self.eos_token)
+        if eos_id is None:
+            raise VisionIndexError("tokenizer_config.json nie zawiera rozpoznawalnego EOS token/id.")
+        rows: list[list[int]] = []
+        masks_list: list[list[int]] = []
+        for encoding in encodings:
+            # tokenizer.json may append EOS via a post-processor. Canonicalize
+            # each row so EOS appears exactly once, at the end of text tokens.
+            tokens = [int(token) for token in encoding.ids if int(token) != eos_id]
+            tokens = tokens[: max(0, self.max_length - 1)] + [eos_id]
+            attention = [1] * len(tokens)
+            padding = self.max_length - len(tokens)
+            rows.append(tokens + [pad_id] * padding)
+            masks_list.append(attention + [0] * padding)
+        ids = np.asarray(rows, dtype=np.int64).reshape((-1, self.max_length))
+        masks = np.asarray(masks_list, dtype=np.int64).reshape((-1, self.max_length))
+        session = self._session("text")
+        inputs, outputs = session.get_inputs(), session.get_outputs()
         values: dict[str, Any] = {}
-        for item in self.text_inputs:
+        for item in inputs:
             name = item.name.casefold()
             source = masks if "mask" in name else ids
             if "type" in name or "segment" in name:
@@ -409,8 +559,8 @@ class OnnxVisionEmbedder:
             elif "int64" in dtype or not dtype:
                 source = source.astype(np.int64)
             values[item.name] = source
-        output_index = _output_index(self.text_outputs, ("text_embeds", "pooler_output", "text_embedding", "embeddings"))
-        result = self.text_session.run([self.text_outputs[output_index].name], values)[0]
+        output_index = _output_index(outputs, ("text_embeds", "pooler_output", "text_embedding", "embeddings"))
+        result = session.run([outputs[output_index].name], values)[0]
         return _normalize_rows(result)
 
 
@@ -420,6 +570,10 @@ def create_embedder(config_path: str | os.PathLike[str] | None = None, *, reposi
     if _local_model_files(directory, config) is None:
         raise VisionIndexError("Lokalny model wizualny nie został pobrany.")
     return OnnxVisionEmbedder(directory, config=config)
+
+
+_INDEX_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_INDEX_CACHE_LOCK = threading.Lock()
 
 
 def load_embedding_index(path: str | os.PathLike[str], *, model_id: str | None = None) -> dict[str, Any] | None:
@@ -442,6 +596,30 @@ def load_embedding_index(path: str | os.PathLike[str], *, model_id: str | None =
         return None
 
 
+def load_cached_embedding_index(project_id: str, path: str | os.PathLike[str], *, model_id: str | None = None) -> dict[str, Any] | None:
+    """Cache decoded private vectors by project ID and file stat signature."""
+    target = Path(path)
+    if target.is_symlink():
+        return None
+    try:
+        stat = target.stat()
+    except OSError:
+        return None
+    key = (str(project_id), int(stat.st_mtime_ns), int(stat.st_size))
+    with _INDEX_CACHE_LOCK:
+        cached = _INDEX_CACHE.get(key)
+        if cached is not None and (model_id is None or cached.get("model_id") == model_id):
+            return cached
+    decoded = load_embedding_index(target, model_id=model_id)
+    if decoded is None:
+        return None
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE[key] = decoded
+        while len(_INDEX_CACHE) > 32:
+            _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+    return decoded
+
+
 def embedding_map(index: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(index, dict):
         return {}
@@ -460,11 +638,34 @@ def save_embedding_index(path: str | os.PathLike[str], model_id: str, values: di
     temp = Path(temp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
-            np.savez_compressed(handle, schema_version=np.asarray(INDEX_SCHEMA), model_id=np.asarray(model_id), photo_ids=np.asarray(photo_ids), vectors=vectors.astype(np.float16))
+            np.savez_compressed(
+                handle,
+                schema_version=np.asarray(INDEX_SCHEMA, dtype=str),
+                model_id=np.asarray(model_id, dtype=str),
+                photo_ids=np.asarray(photo_ids, dtype=str),
+                vectors=vectors.astype(np.float16),
+            )
         os.replace(temp, target)
     finally:
         temp.unlink(missing_ok=True)
     return target
+
+
+def _preview_is_valid(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as decoded:
+            decoded.load()
+        return True
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
 
 
 def build_project_index(
@@ -498,23 +699,31 @@ def build_project_index(
     if not model_id:
         raise VisionIndexError("Embedder nie podał identyfikatora modelu.")
     target = folder / "embeddings.npz"
-    previous = load_embedding_index(target, model_id=model_id)
-    old_map = embedding_map(previous)
-    valid_photos = [
+    previous = load_embedding_index(target)
+    same_model = previous is not None and previous.get("model_id") == model_id
+    old_map = embedding_map(previous) if same_model else {}
+    manifest_photos = [
         photo for photo in photos
         if isinstance(photo, dict)
         and isinstance(photo.get("photo_id"), str)
         and re.fullmatch(r"[0-9a-f]{12}", photo["photo_id"])
     ]
+    previews = folder / "previews"
+    valid_photos: list[dict[str, Any]] = []
+    for photo in manifest_photos:
+        photo_id = photo["photo_id"]
+        if _preview_is_valid(previews / f"{photo_id}.jpg"):
+            valid_photos.append(photo)
+        elif progress_callback:
+            progress_callback(0, max(1, len(manifest_photos)), f"Ostrzeżenie: pomijam brakujący lub uszkodzony podgląd {photo_id}.")
     current_ids = {photo["photo_id"] for photo in valid_photos}
     values = {photo_id: vector for photo_id, vector in old_map.items() if photo_id in current_ids}
     previous_ids = set(values)
     pending = [photo for photo in valid_photos if photo["photo_id"] not in values]
-    changed = len(values) != len(old_map)
+    changed = not same_model or len(values) != len(old_map)
     total = len(pending)
     batch_size = int(load_vision_config(config_path).get("batch_size", 16))
     done = 0
-    previews = folder / "previews"
     for start in range(0, total, batch_size):
         batch = pending[start:start + batch_size]
         paths = []
@@ -522,11 +731,6 @@ def build_project_index(
         for photo in batch:
             photo_id = photo["photo_id"]
             path = previews / f"{photo_id}.jpg"
-            if path.is_symlink() or not path.is_file():
-                done += 1
-                if progress_callback:
-                    progress_callback(done, total, f"Brak lokalnego podglądu: {photo_id}")
-                continue
             available.append(photo_id)
             paths.append(path)
         if paths:
