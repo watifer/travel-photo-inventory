@@ -347,7 +347,10 @@ def _write_wav_atomic(path: Path, samples: list[int], sample_rate: int) -> None:
             for sample in samples:
                 payload.extend(int(sample).to_bytes(2, "little", signed=True))
             handle.writeframes(bytes(payload))
-        with open(temp_name, "rb") as handle:
+        # Windows rejects fsync() on a read-only descriptor (EBADF); flush and
+        # sync through a read/write handle before the atomic replacement.
+        with open(temp_name, "rb+") as handle:
+            handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, path)
     finally:

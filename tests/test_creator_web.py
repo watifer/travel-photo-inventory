@@ -95,7 +95,10 @@ class CreatorWebTests(unittest.TestCase):
                 content = response.read()
                 return response.status, content_type, content
         except HTTPError as exc:
-            return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+            try:
+                return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+            finally:
+                exc.close()
 
     def wait_job(self, job_id):
         deadline = time.monotonic() + 4
@@ -962,7 +965,10 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as invalid:
             request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=../../etc/passwd", headers={"X-Creator-Token": self.token})
             urlopen(request, timeout=4)
-        self.assertEqual(invalid.exception.code, 400)
+        try:
+            self.assertEqual(invalid.exception.code, 400)
+        finally:
+            invalid.exception.close()
 
     def test_alternative_thumbnails_open_lightbox_without_action_click_bubbling(self):
         status, _content_type, page = self.request("/")
