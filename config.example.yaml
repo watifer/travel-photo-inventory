@@ -58,6 +58,7 @@ render:
   music_volume: 0.2
   music_crossfade_s: 0.5
   threads: 0 # 0 = automatyczny dobór liczby wątków; opcjonalnie ustaw konkretną wartość
+  parallel_batches: 0 # 0 = automatycznie (do 3), albo wymuś 1–3 paczki jednocześnie
   profiles:
     draft:
       width: 1920

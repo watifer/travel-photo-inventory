@@ -6,10 +6,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageFont
 
@@ -24,6 +26,7 @@ from photo_inventory.render import (
     SegmentAsset,
     _build_filter_graph,
     _execute_ffmpeg,
+    _FfmpegProcessGroup,
     _parse_ffmpeg_progress,
     _probe_qsv_encoder,
     _resolve_video_encoder,
@@ -556,6 +559,22 @@ class RendererTests(unittest.TestCase):
             with self.assertRaisesRegex(RenderError, "Intel Quick Sync"):
                 _resolve_video_encoder("h264_qsv", "ffmpeg", io.StringIO())
 
+    def test_ffmpeg_process_group_terminates_registered_processes_and_rejects_late_ones(self):
+        group = _FfmpegProcessGroup()
+        running = Mock()
+        running.poll.return_value = None
+        running.wait.return_value = 0
+        group.register(running)
+        group.terminate_all()
+        running.terminate.assert_called_once_with()
+        running.wait.assert_called_once_with(timeout=5)
+        self.assertTrue(group.cancelled)
+
+        late = Mock()
+        late.poll.return_value = None
+        group.register(late)
+        late.terminate.assert_called_once_with()
+
     def test_ffmpeg_progress_is_streamed_and_filter_complex_script_fallback_is_preserved(self):
         commands = []
         progress = []
@@ -592,14 +611,33 @@ class RendererTests(unittest.TestCase):
         scene = RenderScene(1, self.ids[0], "Kadr", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
         qsv_config = RenderConfig(include_credits=False, video_encoder="h264_qsv")
         plan = build_timeline_plan([scene], RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k"), qsv_config, credits_duration_s=1.0, credits_line_count=0)
+        qsv_assets = [SegmentAsset(self.root / f"input-{index}.jpg") for index, _segment in enumerate(plan.segments)]
         command, _graph = build_ffmpeg_command(
             "ffmpeg", self.project / "qsv.mp4", self.root / "qsv-filter.txt", plan,
-            [SegmentAsset(self.source / "day 1.jpg") for _segment in plan.segments],
+            qsv_assets,
             music=None, config=qsv_config, credits_layout=CreditsLayout((), (), 0, 0),
         )
         self.assertEqual(command[command.index("-c:v") + 1], "h264_qsv")
-        self.assertIn("-global_quality", command)
+        self.assertEqual(command[command.index("-global_quality") + 1], "29")
         self.assertEqual(command[command.index("-pix_fmt") + 1], "nv12")
+        scene_index = next(index for index, segment in enumerate(plan.segments) if segment.kind == "scene")
+        scene_path = str(qsv_assets[scene_index].primary)
+        scene_path_index = command.index(scene_path)
+        self.assertEqual(command[scene_path_index - 1], "-i")
+        self.assertIn("on/", _graph)
+        scene_filter = next(line for line in _graph.splitlines() if "zoompan=" in line)
+        self.assertIn("s=320x180", scene_filter)
+        self.assertNotIn("scale=320:180", scene_filter)
+        scene_segment = plan.segments[scene_index]
+        self.assertIn(f"d={scene_segment.source_input_frames or scene_segment.input_frames}", _graph)
+
+        x264_config = RenderConfig(include_credits=False, video_encoder="libx264")
+        x264_command, _ = build_ffmpeg_command(
+            "ffmpeg", self.project / "x264.mp4", self.root / "x264-filter.txt", plan,
+            [SegmentAsset(self.source / "day 1.jpg") for _segment in plan.segments],
+            music=None, config=x264_config, credits_layout=CreditsLayout((), (), 0, 0),
+        )
+        self.assertEqual(x264_command[x264_command.index("-crf") + 1], "25")
 
     def test_missing_ffmpeg_has_actionable_error(self):
         with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffmpeg" else "/mock/ffprobe"):
@@ -630,7 +668,7 @@ class RendererTests(unittest.TestCase):
 
         captured: dict[str, object] = {}
 
-        def fake_execute(command, *, stage, progress_callback=None):
+        def fake_execute(command, *, stage, progress_callback=None, process_group=None):
             captured["command"] = command
             if "-/filter_complex" in command:
                 script = Path(command[command.index("-/filter_complex") + 1])
@@ -676,9 +714,10 @@ class RendererTests(unittest.TestCase):
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
         self.assertIn("setpts=PTS-STARTPTS,scale=3840:2160", graph)
-        self.assertIn("d=1:s=3840x2160:fps=30,scale=1920:1080:flags=lanczos,fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
+        self.assertIn("d=150:s=1920x1080:fps=30,fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
         scene_source = next(line for line in graph.splitlines() if "zoompan=" in line)
         self.assertLess(scene_source.index("setpts=PTS-STARTPTS"), scene_source.index("zoompan="))
+        self.assertNotIn(",scale=1920:1080", scene_source)
         scene_output = next(line for line in graph.splitlines() if "overlay=x=0" in line)
         self.assertNotIn("setpts=PTS-STARTPTS", scene_output)
         canonical_xfade_output = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
@@ -689,7 +728,7 @@ class RendererTests(unittest.TestCase):
             if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
                 self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
         self.assertIn("zoompan=z='1+0.180000*on/", graph)
-        self.assertIn("s=3840x2160:fps=30", graph)
+        self.assertIn("s=1920x1080:fps=30", graph)
         self.assertNotIn("s=7680x4320:fps=30", graph)
         self.assertIn("scale=1920:1080:flags=lanczos", graph)
         transitions = [
@@ -730,8 +769,17 @@ class RendererTests(unittest.TestCase):
         calls: list[list[str]] = []
         graphs: list[str] = []
         callback_events: list[tuple[int, int, str]] = []
+        active_batches = 0
+        maximum_active_batches = 0
+        active_lock = threading.Lock()
 
-        def fake_execute(command, *, stage, progress_callback=None):
+        def fake_execute(command, *, stage, progress_callback=None, process_group=None):
+            nonlocal active_batches, maximum_active_batches
+            if process_group is not None:
+                with active_lock:
+                    active_batches += 1
+                    maximum_active_batches = max(maximum_active_batches, active_batches)
+                time.sleep(0.03)
             calls.append(command)
             if "-/filter_complex" in command:
                 filter_script = Path(command[command.index("-/filter_complex") + 1])
@@ -741,7 +789,15 @@ class RendererTests(unittest.TestCase):
             Path(command[-1]).write_bytes(b"compatible H.264 package or final MP4")
             if progress_callback:
                 progress_callback({"frame": "100", "progress": "end"})
+            if process_group is not None:
+                with active_lock:
+                    active_batches -= 1
 
+        batch_config = self.root / "batch-config.yaml"
+        batch_config.write_text(
+            self.config.read_text(encoding="utf-8").replace("render:\n", "render:\n  parallel_batches: 3\n", 1),
+            encoding="utf-8",
+        )
         console = io.StringIO()
         with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch(
             "photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4
@@ -749,13 +805,14 @@ class RendererTests(unittest.TestCase):
             result = run_render(
                 "render-test",
                 project_dir=self.project,
-                config_path=self.config,
+                config_path=batch_config,
                 output_path=output_path,
                 stream=console,
                 progress_callback=lambda completed, total, message: callback_events.append((completed, total, message)),
             )
 
         self.assertEqual(len(calls), 4)  # three compatible H.264 packages plus stream-copy concat
+        self.assertEqual(maximum_active_batches, 3)
         self.assertTrue(all(command[command.index("-c:v") + 1] == "libx264" for command in calls[:-1]))
         self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "copy")
         self.assertEqual(calls[-1].count("-i"), 1)
@@ -774,7 +831,7 @@ class RendererTests(unittest.TestCase):
         self.assertTrue(all(0 <= item[0] <= item[1] for item in callback_events))
         self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
         self.assertTrue(output_path.is_file())
-        self.assertIn("Renderowanie paczki", console.getvalue())
+        self.assertIn("Renderowanie paczek", console.getvalue())
         self.assertIn("Łączenie gotowych paczek", console.getvalue())
         self.assertTrue(any(total == result["total_frames"] and "Łączenie gotowych paczek" in message for _done, total, message in callback_events))
         self.assertEqual(callback_events[-1][:2], (result["total_frames"], result["total_frames"]))
@@ -786,7 +843,7 @@ class RendererTests(unittest.TestCase):
         storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
         captured = {}
 
-        def fake_execute(command, *, stage, progress_callback=None):
+        def fake_execute(command, *, stage, progress_callback=None, process_group=None):
             captured["command"] = command
             script = Path(command[command.index("-/filter_complex") + 1])
             captured["graph"] = script.read_text(encoding="utf-8")
@@ -830,7 +887,7 @@ class RendererTests(unittest.TestCase):
         self.assertIn("19.50 s", output.getvalue())
 
 
-@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg not installed")
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")
 class FfmpegIntegrationTests(unittest.TestCase):
     def test_two_synthetic_images_render_to_mp4_with_expected_duration(self):
         with tempfile.TemporaryDirectory() as temporary:
