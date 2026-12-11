@@ -257,9 +257,10 @@ class VisionIndexOfflineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             model_dir = Path(temporary)
             _make_ready_model(model_dir)
+            cache_before = dict(vision_index._SESSION_CACHE)
             with patch.dict(sys.modules, {"onnxruntime": None, "tokenizers": None}):
                 embedder = vision_index.OnnxVisionEmbedder(model_dir)
-                self.assertEqual(vision_index._SESSION_CACHE, {})
+                self.assertEqual(vision_index._SESSION_CACHE, cache_before)
                 self.assertIsNone(embedder._tokenizer)
 
             calls = []
@@ -313,15 +314,13 @@ class VisionIndexOfflineTests(unittest.TestCase):
 
             ort = types.SimpleNamespace(InferenceSession=FakeSession)
             tokenizers = types.SimpleNamespace(Tokenizer=FakeTokenizer)
-            vision_index._SESSION_CACHE.clear()
-            with patch.dict(sys.modules, {"onnxruntime": ort, "tokenizers": tokenizers}):
+            with patch.object(vision_index, "_SESSION_CACHE", {}), patch.dict(sys.modules, {"onnxruntime": ort, "tokenizers": tokenizers}):
                 embedder = vision_index.OnnxVisionEmbedder(model_dir)
                 embedder.encode_text(["ŻÓŁĆ"])
                 self.assertEqual(calls, ["text_model_q8.onnx"])
                 self.assertEqual(captured["texts"], ["żółć"])
                 self.assertEqual(captured["input_ids"].tolist(), [[7, 8, 2, 0, 0]])
                 self.assertEqual(captured["attention_mask"].tolist(), [[1, 1, 1, 0, 0]])
-            vision_index._SESSION_CACHE.clear()
 
     def test_status_does_not_trigger_model_download(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
