@@ -1050,7 +1050,14 @@
           </div>
         </div>
         <div class="field">
-          <label for="ttsModel">Model lektora (TTS)</label>
+          <label for="ttsModelChoices">Wybierz dostępny model TTS</label>
+          <select id="ttsModelChoices">
+            <option value="">Wybierz model lektora…</option>
+          </select>
+          <div class="help">Lista obejmuje znane modele TTS i modele TTS zwrócone przez „Pobierz dostępne modele”.</div>
+        </div>
+        <div class="field">
+          <label for="ttsModel">Model lektora (TTS) — można też wpisać ręcznie</label>
           <input id="ttsModel" type="text" list="ttsModelSuggestions" maxlength="160" autocomplete="off" />
           <datalist id="ttsModelSuggestions">
             <option value="gemini-2.5-flash-preview-tts"></option>
@@ -1299,6 +1306,45 @@
         prepare("mainModel", canonicalMain, models, false);
         prepare("visionModel", canonicalVision, models, true);
       }
+      const TTS_MODEL_SUGGESTIONS = [
+        "gemini-2.5-flash-preview-tts",
+        "gemini-3.8-flash-tts",
+        "gemini-3.8-flash-lite-tts",
+      ];
+      function populateTtsModelChoices(currentModel, models = []) {
+        const select = $("ttsModelChoices");
+        const choices = new Map(TTS_MODEL_SUGGESTIONS.map((name) => [name, name]));
+        for (const model of models || []) {
+          const name = normalizeModelName(model.name);
+          if (name && /tts/i.test(name))
+            choices.set(name, model.display_name ? `${name} · ${model.display_name}` : name);
+        }
+        const current = String(currentModel || "").trim();
+        if (current && !choices.has(current))
+          choices.set(current, `${current} (aktualnie w config.yaml)`);
+        select.replaceChildren();
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Wybierz model lektora…";
+        select.append(placeholder);
+        for (const [name, label] of choices) {
+          const option = document.createElement("option");
+          option.value = name;
+          option.textContent = label;
+          select.append(option);
+        }
+        select.value = current;
+      }
+      $("ttsModelChoices").onchange = () => {
+        if ($("ttsModelChoices").value)
+          $("ttsModel").value = $("ttsModelChoices").value;
+      };
+      $("ttsModel").oninput = () => {
+        const matching = Array.from($("ttsModelChoices").options).find(
+          (option) => option.value === $("ttsModel").value.trim(),
+        );
+        $("ttsModelChoices").value = matching?.value || "";
+      };
       function syncActions() {
         if (!project) return;
         const hasConcepts = !!(
@@ -3004,6 +3050,7 @@
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
           $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
+          populateTtsModelChoices($("ttsModel").value);
           $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
           $("useFolderTags").checked = !!s.use_folder_tags;
           $("settingsModal").classList.remove("hidden");
@@ -3028,13 +3075,15 @@
       $("fetchModels").onclick = async () => {
         try {
           const keepMain = $("mainModel").value,
-            keepVision = $("visionModel").value;
+            keepVision = $("visionModel").value,
+            keepTts = $("ttsModel").value;
           const r = await api("/api/settings/models", {});
           $("settingsStatus").textContent = "Pobieram listę modeli…";
           pollJob(r.job_id, (j) => {
             if (j.status === "done") {
               const options = j.result.models || [];
               populateModelSelects(keepMain, keepVision, options);
+              populateTtsModelChoices(keepTts, options);
               $("settingsStatus").textContent =
                 `Znaleziono ${options.length} modeli. Zachowałem dotychczasowe wybory.`;
             }

@@ -856,6 +856,8 @@ class CreatorWebTests(unittest.TestCase):
         _status, _content_type, page = self.request("/")
         html = page.decode("utf-8")
         self.assertIn('id="ttsModel"', html)
+        self.assertIn('id="ttsModelChoices"', html)
+        self.assertIn("populateTtsModelChoices(keepTts, options)", html)
         self.assertIn("Model lektora (TTS)", html)
         self.assertIn("gemini-3.8-flash-lite-tts", html)
         self.assertIn('id="ttsRequestsPerMinute"', html)
