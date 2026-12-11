@@ -714,7 +714,7 @@ class RendererTests(unittest.TestCase):
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
         self.assertIn("setpts=PTS-STARTPTS,scale=3840:2160", graph)
-        self.assertIn("d=150:s=1920x1080:fps=30,fps=fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
+        self.assertIn("d=150:s=1920x1080:fps=30,settb=1/30,setsar=1,format=yuv420p", graph)
         scene_source = next(line for line in graph.splitlines() if "zoompan=" in line)
         self.assertLess(scene_source.index("setpts=PTS-STARTPTS"), scene_source.index("zoompan="))
         self.assertNotIn(",scale=1920:1080", scene_source)
@@ -745,7 +745,7 @@ class RendererTests(unittest.TestCase):
         self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
         self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
         self.assertIn("pre_credits_black.png", " ".join(str(item) for item in command))
-        self.assertEqual(graph.count("fps=fps=30"), 21)
+        self.assertEqual(graph.count("fps=fps=30"), 19)
         self.assertEqual(graph.count("settb=1/30"), 19)
 
         threaded_config = self.root / "threaded.yaml"
@@ -885,6 +885,69 @@ class RendererTests(unittest.TestCase):
         self.assertIn("a.mp3", run_process.call_args_list[0].args[0][-1])
         self.assertIn("B.wav", run_process.call_args_list[1].args[0][-1])
         self.assertIn("19.50 s", output.getvalue())
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg not installed")
+class ZoompanIntegrationTests(unittest.TestCase):
+    def test_single_still_zoompan_emits_all_frames_and_trim_boundaries_stay_contiguous(self):
+        ffmpeg = shutil.which("ffmpeg")
+        assert ffmpeg is not None
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = Image.new("RGB", (900, 520))
+            pixels = image.load()
+            for y in range(520):
+                for x in range(900):
+                    pixels[x, y] = ((x * 13 + y * 3) % 256, (x * 2 + y * 11) % 256, ((x // 31 + y // 23) % 2) * 255)
+            still = root / "texture.jpg"
+            image.save(still, quality=95)
+            image.close()
+            frame_count = 30
+            frames_minus_one = frame_count - 1
+            output = root / "motion.gray"
+            filter_graph = (
+                "setpts=PTS-STARTPTS,scale=640:360:flags=lanczos:in_range=full:out_range=tv,"
+                f"zoompan=z='1+0.18*on/{frames_minus_one}':"
+                f"x='(iw-ow/zoom)*(0.14+0.72*on/{frames_minus_one})':y='(ih-oh/zoom)*0.5':"
+                f"d={frame_count}:s=320x180:fps=30,settb=1/30,format=gray"
+            )
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(still), "-vf", filter_graph,
+                 "-frames:v", str(frame_count), "-f", "rawvideo", str(output)],
+                check=True,
+                capture_output=True,
+            )
+            sequence = output.read_bytes()
+            bytes_per_frame = 320 * 180
+            self.assertEqual(len(sequence), frame_count * bytes_per_frame)
+            adjacent_differences = [
+                sum(abs(left - right) for left, right in zip(
+                    sequence[(index - 1) * bytes_per_frame:index * bytes_per_frame],
+                    sequence[index * bytes_per_frame:(index + 1) * bytes_per_frame],
+                )) / bytes_per_frame
+                for index in range(1, frame_count)
+            ]
+            self.assertGreater(min(adjacent_differences), 0.01)
+            self.assertGreater(
+                sum(abs(left - right) for left, right in zip(sequence[:bytes_per_frame], sequence[-bytes_per_frame:]))
+                / bytes_per_frame,
+                1.0,
+            )
+
+            chunks = []
+            for chunk_index, (start, end) in enumerate(((0, 10), (10, 20), (20, frame_count))):
+                chunk = root / f"chunk-{chunk_index}.gray"
+                subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "gray",
+                     "-video_size", "320x180", "-framerate", "30", "-i", str(output), "-vf",
+                     f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS", "-frames:v", str(end - start),
+                     "-f", "rawvideo", str(chunk)],
+                    check=True,
+                    capture_output=True,
+                )
+                chunks.append(chunk.read_bytes())
+            self.assertEqual(sum(len(chunk) for chunk in chunks), len(sequence))
+            self.assertEqual(b"".join(chunks), sequence)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")

@@ -1557,7 +1557,7 @@ def _build_filter_graph(
                 f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
                 f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
                 f"d={render_frames}:s={width}x{height}:fps={fps},"
-                f"fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p"
+                f"settb=1/{fps},setsar=1,format=yuv420p"
             )
             scene_filters = [zoompan]
             scene_duration_s = visual_duration_frames / fps
