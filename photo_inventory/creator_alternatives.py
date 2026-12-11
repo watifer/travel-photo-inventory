@@ -104,7 +104,10 @@ def rank_alternatives(
     by_id: dict[str, dict[str, Any]],
     moments: dict[str, Any],
     query: str,
-) -> dict[str, list[dict[str, Any]]]:
+    *,
+    embeddings: dict[str, Any] | None = None,
+    query_embedding: Any | None = None,
+) -> dict[str, Any]:
     """Return local burst alternatives, semantic matches, or query results."""
     same_ids: list[str] = []
     for episode in moments.get("episodes", []):
@@ -172,7 +175,7 @@ def rank_alternatives(
 
     if query:
         requested_terms = query_terms(query)
-        if requested_terms:
+        if requested_terms or query_embedding is not None:
             motif_stems = {
                 motif: {query_terms(alias)[0] for alias in aliases if query_terms(alias)}
                 for motif, aliases in _MOTIF_ALIASES.items()
@@ -204,18 +207,34 @@ def rank_alternatives(
                         score += 2.0
                     elif query_motifs.get(term, set()) & candidate_motifs:
                         score += 1.0
-                if score < len(requested_terms):
+                lexical_score = score
+                lexical_ok = bool(requested_terms) and lexical_score >= len(requested_terms)
+                vector_score = None
+                vector = (embeddings or {}).get(candidate_id)
+                if query_embedding is not None and vector is not None:
+                    try:
+                        if len(query_embedding) != len(vector):
+                            vector = None
+                        else:
+                            vector_score = float(sum(float(a) * float(b) for a, b in zip(query_embedding, vector)))
+                    except (TypeError, ValueError, OverflowError):
+                        vector_score = None
+                if vector_score is None and not lexical_ok:
                     continue
+                if vector_score is not None and vector_score < 0.12 and not lexical_ok:
+                    continue
+                normalized_lexical = min(1.0, lexical_score / max(1, 2 * len(requested_terms))) if lexical_ok else 0.0
+                combined = (0.62 * ((vector_score + 1.0) / 2.0) + 0.38 * normalized_lexical) if vector_score is not None else normalized_lexical
                 if candidate_id in explicit_notes:
-                    score += 0.25
+                    combined = min(1.0, combined + 0.02)
                 burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
                 previous = query_results.get(burst_key)
-                if previous is None or score > previous[0] or (score == previous[0] and candidate_id < previous[1]):
-                    query_results[burst_key] = (score, candidate_id)
+                if previous is None or combined > previous[0] or (combined == previous[0] and candidate_id < previous[1]):
+                    query_results[burst_key] = (combined, candidate_id)
             query_cards = []
             for score, candidate_id in sorted(query_results.values(), key=lambda pair: (-pair[0], pair[1]))[:12]:
                 card = _photo_card(project_id, by_id[candidate_id])
-                card["similarity"] = round(min(1.0, score / (2 * len(requested_terms) + 0.25)), 3)
+                card["similarity"] = round(score, 3)
                 query_cards.append(card)
             return {
                 "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
@@ -247,6 +266,25 @@ def rank_alternatives(
             previous = scored_by_burst.get(burst_key)
             if previous is None or score > previous[0] or (score == previous[0] and candidate_id < previous[1]):
                 scored_by_burst[burst_key] = (score, candidate_id)
+
+    base_vector = (embeddings or {}).get(photo_id)
+    if base_vector is not None:
+        for candidate_id, candidate_vector in (embeddings or {}).items():
+            if candidate_id in blocked or candidate_id not in by_id:
+                continue
+            try:
+                similarity = float(sum(float(a) * float(b) for a, b in zip(base_vector, candidate_vector)))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if similarity < 0.18:
+                continue
+            burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
+            lexical = scored_by_burst.get(burst_key)
+            visual_score = (similarity + 1.0) / 2.0
+            combined = max(visual_score, min(1.0, 0.35 * lexical[0] + 0.65 * visual_score) if lexical else visual_score)
+            previous = scored_by_burst.get(burst_key)
+            if previous is None or combined > previous[0]:
+                scored_by_burst[burst_key] = (combined, candidate_id)
 
     scored = sorted(((score, candidate_id) for score, candidate_id in scored_by_burst.values()), key=lambda pair: (-pair[0], pair[1]))
     similar = []

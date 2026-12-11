@@ -27,6 +27,28 @@ from photo_inventory.cli import main as cli_main
 
 
 class CandidateReportTests(unittest.TestCase):
+    def test_embedding_preselection_avoids_cross_episode_visual_duplicates(self) -> None:
+        from photo_inventory.candidates import select_vision_candidates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            previews = Path(temporary)
+            ids = ["a" * 12, "b" * 12, "c" * 12]
+            for index, photo_id in enumerate(ids):
+                self._save(previews / f"{photo_id}.jpg", color=(20 + index * 50, 70, 120))
+            photos = [{"photo_id": photo_id, "relative_path": f"{index}.jpg"} for index, photo_id in enumerate(ids)]
+            moments = {"episodes": [
+                {"moment_id": f"m{index}", "photo_ids": [photo_id], "bursts": [{"burst_id": f"b{index}", "photo_ids": [photo_id]}]}
+                for index, photo_id in enumerate(ids)
+            ]}
+            selected = select_vision_candidates(
+                photos, moments, max_photos=2, preview_root=previews,
+                embeddings={ids[0]: [1.0, 0.0], ids[1]: [1.0, 0.0], ids[2]: [0.0, 1.0]},
+            )
+            selected_ids = {photo["photo_id"] for photo in selected}
+            self.assertEqual(len(selected), 2)
+            self.assertIn(ids[2], selected_ids)
+            self.assertFalse({ids[0], ids[1]} <= selected_ids)
+
     @staticmethod
     def _save(path: Path, *, exif: Image.Exif | None = None, color=(18, 74, 132)) -> None:
         image = Image.new("RGB", (32, 20), color=color)

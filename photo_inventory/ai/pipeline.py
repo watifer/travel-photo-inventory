@@ -402,7 +402,21 @@ def run_describe(
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or not 0 <= max_photos <= 5000:
         raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
     moments = _load_moments(folder / "moments.json", photos)
-    selected = select_vision_candidates(photos, moments, max_photos=max_photos, preview_root=folder / "previews")
+    # Optional local ONNX vectors improve the preselection. The lexical selector
+    # remains the exact fallback when packages/model/index are unavailable.
+    embeddings = None
+    if execute:
+        try:
+            from ..vision_index import build_project_index, embedding_map, load_embedding_index, model_status
+            if model_status(config_path)["ready"]:
+                build_project_index(folder, config_path=config_path, progress_callback=progress_callback)
+                index = load_embedding_index(folder / "embeddings.npz")
+                embeddings = embedding_map(index)
+        except (ImportError, OSError, ValueError, RuntimeError):
+            embeddings = None
+    selected = select_vision_candidates(
+        photos, moments, max_photos=max_photos, preview_root=folder / "previews", embeddings=embeddings
+    )
     if not selected:
         raise AiError("Brak zdjęć do analizy Vision AI.")
     # Candidate selection balances moments; restore chronological context before

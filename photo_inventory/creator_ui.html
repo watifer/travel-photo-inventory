@@ -386,7 +386,7 @@
         border-color: #76c9bf;
       }
       .alt.similar {
-        border-color: #e7bd69;
+        border: 3px solid #f2c400;
       }
       .alt img {
         width: 100%;
@@ -1009,6 +1009,12 @@
             użyć ich tylko do opisu zdjęć.
           </div>
         </div>
+        <section class="field" aria-labelledby="localVisionHeading">
+          <h3 id="localVisionHeading">Lokalne podobieństwo zdjęć (ONNX)</h3>
+          <div class="muted" id="localVisionStatus">Sprawdzam dostępność lokalnego modelu…</div>
+          <button class="btn secondary" id="downloadVisionModel" type="button">Pobierz model lokalnie</button>
+          <div class="help">Model pobiera się wyłącznie po kliknięciu. Indeksowanie i dopasowanie zdjęć działa lokalnie; bez modelu pozostaje wyszukiwanie leksykalne.</div>
+        </section>
         <div class="row">
           <button class="btn secondary" id="fetchModels">
             Pobierz dostępne modele</button
@@ -2289,6 +2295,7 @@
               ? "?query=" + encodeURIComponent(value.trim())
               : "";
             const response = await api(endpoint + suffix, null, "GET");
+            hint.textContent = `${response.matching_mode || "Lokalny fallback leksykalny"} · tekst→obraz po polsku; nazwy plików i tagi są dodatkowymi wskazówkami.`;
             renderResults(response.similar_photos || []);
           } catch (error) {
             humanError(error);
@@ -2341,8 +2348,11 @@
           const legend = document.createElement("div");
           legend.className = "alt-legend";
           legend.innerHTML =
-            '<span><i class="legend-dot same"></i> Ten sam moment</span><span><i class="legend-dot similar"></i> Podobny temat / kadr</span>';
-          copy.append(title, legend);
+            '<span><i class="legend-dot same"></i> Ten sam moment</span><span><i class="legend-dot similar"></i> Podobieństwo obraz→obraz (żółta ramka)</span>';
+          const modeLabel = document.createElement("div");
+          modeLabel.className = "muted";
+          modeLabel.textContent = r.matching_mode || "Lokalny fallback leksykalny";
+          copy.append(title, legend, modeLabel);
           const close = document.createElement("button");
           close.className = "btn ghost";
           close.type = "button";
@@ -2354,6 +2364,38 @@
           };
           head.append(copy, close);
           panel.append(head);
+          const indexButton = document.createElement("button");
+          indexButton.type = "button";
+          indexButton.className = "btn secondary";
+          indexButton.textContent = "Indeksuj zdjęcia lokalnie (ONNX)";
+          indexButton.onclick = async () => {
+            indexButton.disabled = true;
+            try {
+              const result = await api(
+                "/api/project/" + encodeURIComponent(project.project_id) + "/vision/index",
+                {},
+              );
+              indexButton.textContent = "Indeksowanie w tle…";
+              pollJob(result.job_id, (job) => {
+                indexButton.textContent = job.message || "Indeksowanie…";
+                if (job.status === "done") {
+                  toast("Indeks zdjęć zapisany lokalnie.");
+                  panel.remove();
+                  showAlternatives(index, photoId);
+                }
+                if (job.status === "error") {
+                  indexButton.disabled = false;
+                  indexButton.textContent = "Ponów indeksowanie lokalne";
+                  humanError({ message: job.message });
+                }
+              });
+            } catch (error) {
+              indexButton.disabled = false;
+              indexButton.textContent = "Ponów indeksowanie lokalne";
+              humanError(error);
+            }
+          };
+          panel.append(indexButton);
           appendAlternativeGroup(
             panel,
             "Ten sam moment",
@@ -2653,6 +2695,43 @@
         project = null;
         await refreshProjects();
       };
+      async function refreshLocalVisionStatus() {
+        const node = $("localVisionStatus");
+        try {
+          const status = await api("/api/vision/status", null, "GET");
+          node.textContent = status.ready
+            ? `Gotowe · ${status.repository} · CPU / ONNX`
+            : status.missing_dependencies?.length
+              ? `Brak pakietów: ${status.missing_dependencies.join(", ")}. Zainstaluj opcję vision.`
+              : "Model nie jest pobrany. Wyszukiwanie leksykalne pozostaje dostępne.";
+          $("downloadVisionModel").disabled = !!status.missing_dependencies?.length;
+        } catch (error) {
+          node.textContent = `Lokalne dopasowanie niedostępne: ${error.message || "błąd"}`;
+        }
+      }
+      $("downloadVisionModel").onclick = async () => {
+        const button = $("downloadVisionModel");
+        button.disabled = true;
+        try {
+          const result = await api("/api/vision/download", {});
+          $("localVisionStatus").textContent = "Pobieranie modelu w tle…";
+          pollJob(result.job_id, (job) => {
+            $("localVisionStatus").textContent = job.message || "Pobieranie modelu…";
+            if (job.status === "done") {
+              refreshLocalVisionStatus();
+              toast("Model ONNX zapisany lokalnie.");
+            }
+            if (job.status === "error") {
+              $("localVisionStatus").textContent = job.message || "Nie udało się pobrać modelu.";
+              humanError({ message: job.message });
+              button.disabled = false;
+            }
+          });
+        } catch (error) {
+          button.disabled = false;
+          $("localVisionStatus").textContent = error.message || "Błąd pobierania modelu.";
+        }
+      };
       $("settingsBtn").onclick = async () => {
         try {
           const s = await api("/api/settings", null, "GET");
@@ -2661,6 +2740,7 @@
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
           $("settingsModal").classList.remove("hidden");
+          refreshLocalVisionStatus();
         } catch (e) {
           toast(e.message);
         }
