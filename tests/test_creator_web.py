@@ -253,6 +253,44 @@ class CreatorWebTests(unittest.TestCase):
         self.assertAlmostEqual(cards[1]["similarity"], cos_a, places=3)
         self.assertNotEqual([card["similarity"] for card in cards], [1.0, 1.0])
 
+    def test_image_mode_adaptive_cutoff_removes_low_background_similarity(self):
+        ids = ["111111111111", "222222222222", "333333333333"]
+        by_id = {photo_id: {"photo_id": photo_id, "relative_path": f"{photo_id}.jpg"} for photo_id in ids}
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids
+        ]})
+
+        def vector(similarity):
+            return [similarity, (1 - similarity**2) ** 0.5]
+
+        result = rank_alternatives(
+            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
+            embeddings={ids[0]: vector(1.0), ids[1]: vector(0.918), ids[2]: vector(0.847)},
+        )
+        self.assertEqual([card["photo_id"] for card in result["similar"]], [ids[1]])
+        self.assertAlmostEqual(result["similar"][0]["similarity"], 0.918, places=3)
+
+    def test_onnx_text_query_adaptive_cutoff_keeps_dense_themes_and_rejects_weak_or_empty(self):
+        ids = [f"{number:012d}" for number in range(1, 8)]
+        by_id = {photo_id: {"photo_id": photo_id, "relative_path": f"{photo_id}.jpg"} for photo_id in ids}
+
+        def vector(similarity):
+            return [similarity, (1 - similarity**2) ** 0.5]
+
+        def search(scores):
+            embeddings = {ids[0]: vector(1.0)}
+            embeddings.update({photo_id: vector(score) for photo_id, score in zip(ids[1:], scores)})
+            return rank_alternatives(
+                self.project_id, ids[0], self.project, by_id, {"episodes": []}, "wielbłąd",
+                embeddings=embeddings, query_embedding=vector(1.0),
+            )["similar"]
+
+        sparse = search([0.114, 0.089, 0.080])
+        self.assertEqual([card["similarity"] for card in sparse], [0.114])
+        dense = search([0.113, 0.108, 0.095])
+        self.assertEqual([card["similarity"] for card in dense], [0.113, 0.108, 0.095])
+        self.assertEqual(search([0.087, 0.080]), [])
+
     def test_onnx_text_query_uses_only_vector_threshold_order_and_burst_deduplication(self):
         ids = ["111111111111", "222222222222", "333333333333", "444444444444", "555555555555"]
         by_id = {
@@ -271,7 +309,7 @@ class CreatorWebTests(unittest.TestCase):
             self.project_id, ids[0], self.project, by_id, moments, "różowe auto",
             embeddings={ids[0]: vector(1.0), ids[1]: vector(0.40), ids[2]: vector(0.34), ids[3]: vector(0.31), ids[4]: vector(0.02)},
             query_embedding=vector(1.0),
-            vision_config={"text_min_similarity": 0.10, "lexical_bonus": 0.50, "category_mismatch_penalty": 0.50},
+            vision_config={"text_min_similarity": 0.10, "text_top_margin": 0.50, "lexical_bonus": 0.50, "category_mismatch_penalty": 0.50},
         )
         cards = result["similar"]
         self.assertEqual([card["photo_id"] for card in cards], [ids[1], ids[2]])

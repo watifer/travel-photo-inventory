@@ -112,7 +112,9 @@ def rank_alternatives(
     """Return local burst alternatives, semantic matches, or query results."""
     config = vision_config or {}
     image_min = float(config.get("image_min_similarity", 0.77))
-    text_min = float(config.get("text_min_similarity", 0.10))
+    image_margin = float(config.get("image_top_margin", 0.065))
+    text_min = float(config.get("text_min_similarity", 0.088))
+    text_margin = float(config.get("text_top_margin", 0.020))
     lexical_bonus = float(config.get("lexical_bonus", 0.06))
     category_penalty = float(config.get("category_mismatch_penalty", 0.12))
     same_ids: list[str] = []
@@ -199,8 +201,12 @@ def rank_alternatives(
                 previous = onnx_results.get(burst_key)
                 if previous is None or vector_score > previous[0] or (vector_score == previous[0] and candidate_id < previous[1]):
                     onnx_results[burst_key] = (vector_score, candidate_id)
+            text_cutoff = max(text_min, max((score for score, _candidate_id in onnx_results.values()), default=text_min) - text_margin)
             cards = []
-            for score, candidate_id in sorted(onnx_results.values(), key=lambda pair: (-pair[0], pair[1]))[:12]:
+            for score, candidate_id in sorted(
+                (item for item in onnx_results.values() if item[0] >= text_cutoff),
+                key=lambda pair: (-pair[0], pair[1]),
+            )[:12]:
                 card = _photo_card(project_id, by_id[candidate_id])
                 card["similarity"] = round(score, 3)
                 cards.append(card)
@@ -324,13 +330,13 @@ def rank_alternatives(
                 similarity = float(sum(float(a) * float(b) for a, b in zip(base_vector, candidate_vector)))
             except (TypeError, ValueError, OverflowError):
                 continue
-            if similarity < image_min:
-                continue
             # Category hints are derived only from visual descriptions, never
             # from arbitrary folder tags or source filenames.
             candidate_categories = image_features(notes_by_id.get(candidate_id, ""))[1]
             mismatch = bool(base_categories and candidate_categories and base_categories.isdisjoint(candidate_categories))
             visual_score = similarity - (category_penalty if mismatch else 0.0)
+            if visual_score < image_min:
+                continue
             burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
             previous = vector_by_burst.get(burst_key)
             if previous is None or visual_score > previous[0] or (visual_score == previous[0] and candidate_id < previous[1]):
@@ -338,6 +344,9 @@ def rank_alternatives(
 
     ranking = vector_by_burst if base_vector is not None else lexical_by_burst
     scored = sorted(((score, candidate_id) for score, candidate_id in ranking.values()), key=lambda pair: (-pair[0], pair[1]))
+    if base_vector is not None and scored:
+        image_cutoff = max(image_min, scored[0][0] - image_margin)
+        scored = [item for item in scored if item[0] >= image_cutoff]
     similar = []
     for score, candidate_id in scored[:12]:
         card = _photo_card(project_id, by_id[candidate_id])

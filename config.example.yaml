@@ -32,7 +32,10 @@ vision_index:
   batch_size: 16
   duplicate_threshold: 0.94
   image_min_similarity: 0.77
-  text_min_similarity: 0.10
+  image_top_margin: 0.065
+  text_min_similarity: 0.088
+  text_top_margin: 0.020
+  text_query_template: "zdjęcie przedstawiające {query}"
   lexical_bonus: 0.06
   category_mismatch_penalty: 0.12
 

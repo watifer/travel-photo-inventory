@@ -27,7 +27,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "batch_size": 16,
     "duplicate_threshold": 0.94,
     "image_min_similarity": 0.77,
-    "text_min_similarity": 0.10,
+    "image_top_margin": 0.065,
+    "text_min_similarity": 0.088,
+    "text_top_margin": 0.020,
+    "text_query_template": "zdjęcie przedstawiające {query}",
     "lexical_bonus": 0.06,
     "category_mismatch_penalty": 0.12,
 }
@@ -87,7 +90,9 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
     for key, default in (
         ("duplicate_threshold", 0.94),
         ("image_min_similarity", 0.77),
-        ("text_min_similarity", 0.10),
+        ("image_top_margin", 0.065),
+        ("text_min_similarity", 0.088),
+        ("text_top_margin", 0.020),
         ("lexical_bonus", 0.06),
         ("category_mismatch_penalty", 0.12),
     ):
@@ -96,6 +101,11 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
             values[key] = default
         else:
             values[key] = float(value)
+    template = values.get("text_query_template")
+    if not isinstance(template, str) or len(template) > 500 or (template.strip() and "{query}" not in template):
+        values["text_query_template"] = DEFAULT_CONFIG["text_query_template"]
+    else:
+        values["text_query_template"] = template.strip()
     return values
 
 
@@ -519,7 +529,14 @@ class OnnxVisionEmbedder:
     def encode_text(self, texts: Sequence[str]) -> Any:
         np = self.np
         tokenizer = self._get_tokenizer()
-        lowered = [str(text).lower() for text in texts]  # Keep UTF-8 Polish diacritics intact.
+        template = self.config.get("text_query_template", DEFAULT_CONFIG["text_query_template"])
+        prefixes = ("zdjęcie", "zdjecie", "na zdjęciu", "na zdjeciu", "a photo")
+        lowered = []
+        for text in texts:
+            query = str(text).strip().lower()  # Keep UTF-8 Polish diacritics intact.
+            if isinstance(template, str) and template.strip() and not query.startswith(prefixes):
+                query = template.replace("{query}", query)
+            lowered.append(query)
         tokenizer.enable_truncation(max_length=self.max_length)
         encodings = tokenizer.encode_batch(lowered)
         pad_id = self.pad_token_id

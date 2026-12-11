@@ -79,7 +79,10 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["batch_size"], 16)
             self.assertEqual(result["image_size"], 224)
             self.assertEqual(result["image_min_similarity"], 0.77)
-            self.assertEqual(result["text_min_similarity"], 0.10)
+            self.assertEqual(result["image_top_margin"], 0.065)
+            self.assertEqual(result["text_min_similarity"], 0.088)
+            self.assertEqual(result["text_top_margin"], 0.020)
+            self.assertEqual(result["text_query_template"], "zdjęcie przedstawiające {query}")
             self.assertEqual(result["lexical_bonus"], 0.06)
 
     def test_index_persistence_incremental_and_model_mismatch(self) -> None:
@@ -317,9 +320,17 @@ class VisionIndexOfflineTests(unittest.TestCase):
                 embedder = vision_index.OnnxVisionEmbedder(model_dir)
                 embedder.encode_text(["ŻÓŁĆ"])
                 self.assertEqual(calls, ["text_model_q8.onnx"])
-                self.assertEqual(captured["texts"], ["żółć"])
-                self.assertEqual(captured["input_ids"].tolist(), [[7, 8, 2, 0, 0]])
-                self.assertEqual(captured["attention_mask"].tolist(), [[1, 1, 1, 0, 0]])
+                self.assertEqual(captured["texts"], ["zdjęcie przedstawiające żółć"])
+                embedder.encode_text(["wielbłąd", "Na zdjęciu ŻÓŁĆ", "zdjecie kościół", "A PHOTO of a beach", "na zdjeciu kot"])
+                self.assertEqual(captured["texts"], [
+                    "zdjęcie przedstawiające wielbłąd",
+                    "na zdjęciu żółć",
+                    "zdjecie kościół",
+                    "a photo of a beach",
+                    "na zdjeciu kot",
+                ])
+                self.assertEqual(captured["input_ids"].tolist(), [[7, 8, 2, 0, 0]] * 5)
+                self.assertEqual(captured["attention_mask"].tolist(), [[1, 1, 1, 0, 0]] * 5)
 
     def test_status_does_not_trigger_model_download(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
