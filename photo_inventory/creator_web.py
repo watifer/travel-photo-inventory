@@ -803,10 +803,21 @@ class CreatorApp:
         vision_model = raw.get("vision_model", "") or ""
         ai_options = raw.get("ai", {})
         use_folder_tags = ai_options.get("use_folder_tags", False) if isinstance(ai_options, dict) else False
+        tts_options = raw.get("tts", {})
+        if not isinstance(tts_options, dict):
+            tts_options = {}
+        tts_model = tts_options.get("model", "gemini-2.5-flash-preview-tts")
+        rpm = tts_options.get("max_requests_per_minute", 9.0)
+        if not isinstance(tts_model, str) or not tts_model.strip():
+            tts_model = "gemini-2.5-flash-preview-tts"
+        if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(float(rpm)) or rpm < 0:
+            rpm = 9.0
         return {
             "key": self._mask_key(),
             "model": normalize_model_name(model) if isinstance(model, str) else "",
             "vision_model": normalize_model_name(vision_model) if isinstance(vision_model, str) else "",
+            "tts_model": tts_model.strip(),
+            "tts_max_requests_per_minute": float(rpm),
             "use_folder_tags": use_folder_tags is True,
         }
 
@@ -834,10 +845,23 @@ class CreatorApp:
                 raise ValueError(f"Nieprawidłowa nazwa {label}.")
         model = normalize_model_name(model)
         vision_model = normalize_model_name(vision_model)
+        tts_model = payload.get("tts_model")
+        if tts_model is not None and (
+            not isinstance(tts_model, str) or not tts_model.strip() or len(tts_model) > 160
+        ):
+            raise ValueError("Nieprawidłowa nazwa modelu TTS.")
+        tts_rpm = payload.get("tts_max_requests_per_minute")
+        if tts_rpm is not None and (
+            isinstance(tts_rpm, bool)
+            or not isinstance(tts_rpm, (int, float))
+            or not math.isfinite(float(tts_rpm))
+            or float(tts_rpm) < 0
+        ):
+            raise ValueError("Limit zapytań TTS musi być liczbą większą lub równą 0.")
         use_folder_tags = payload.get("use_folder_tags")
         if use_folder_tags is not None and not isinstance(use_folder_tags, bool):
             raise ValueError("use_folder_tags musi być wartością logiczną.")
-        if model or use_folder_tags is not None:
+        if model or use_folder_tags is not None or tts_model is not None or tts_rpm is not None:
             import yaml
             raw = {}
             if self.config_path.is_file() and not self.config_path.is_symlink():
@@ -856,6 +880,15 @@ class CreatorApp:
                     ai_options = {}
                 ai_options["use_folder_tags"] = use_folder_tags
                 raw["ai"] = ai_options
+            if tts_model is not None or tts_rpm is not None:
+                tts_options = raw.get("tts", {})
+                if not isinstance(tts_options, dict):
+                    tts_options = {}
+                if tts_model is not None:
+                    tts_options["model"] = tts_model.strip()
+                if tts_rpm is not None:
+                    tts_options["max_requests_per_minute"] = float(tts_rpm)
+                raw["tts"] = tts_options
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
             self._write_text_atomic(self.config_path, text)

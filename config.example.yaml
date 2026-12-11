@@ -54,6 +54,8 @@ max_scenes: 35
 # Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
 tts:
   model: gemini-2.5-flash-preview-tts
+  max_requests_per_minute: 9.0 # 0 = wyłącz ograniczanie; Tier 1 zwykle 10 TTS RPM
+  max_retries: 5
   voices:
     marek:
       label: "Marek (głęboki, dokumentalny)"

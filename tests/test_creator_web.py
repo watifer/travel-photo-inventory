@@ -826,6 +826,42 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("model: gemini-3.8-flash", contents)
         self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
+    def test_tts_model_and_rpm_settings_are_loaded_saved_and_keep_other_config(self):
+        self.app.config_path.write_text(
+            "model: gemini-main\n"
+            "vision_model: gemini-vision\n"
+            "tts:\n  model: gemini-2.5-flash-preview-tts\n  max_requests_per_minute: 9\n"
+            "  max_gain_db: 14\n  voices:\n    marek:\n      gemini_voice: Charon\n",
+            encoding="utf-8",
+        )
+        status, _content_type, body = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        settings = json.loads(body)
+        self.assertEqual(settings["tts_model"], "gemini-2.5-flash-preview-tts")
+        self.assertEqual(settings["tts_max_requests_per_minute"], 9.0)
+        status, _content_type, body = self.request("/api/settings", data={
+            "tts_model": "gemini-3.8-flash-lite-tts",
+            "tts_max_requests_per_minute": 8.5,
+        })
+        self.assertEqual(status, 200)
+        saved = json.loads(body)
+        self.assertEqual(saved["tts_model"], "gemini-3.8-flash-lite-tts")
+        self.assertEqual(saved["tts_max_requests_per_minute"], 8.5)
+        raw = yaml.safe_load(self.app.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["model"], "gemini-main")
+        self.assertEqual(raw["tts"]["max_gain_db"], 14)
+        self.assertEqual(raw["tts"]["voices"]["marek"]["gemini_voice"], "Charon")
+
+    def test_tts_settings_controls_are_present_in_creator_ui(self):
+        _status, _content_type, page = self.request("/")
+        html = page.decode("utf-8")
+        self.assertIn('id="ttsModel"', html)
+        self.assertIn("Model lektora (TTS)", html)
+        self.assertIn("gemini-3.8-flash-lite-tts", html)
+        self.assertIn('id="ttsRequestsPerMinute"', html)
+        self.assertIn("Limit zapytań lektora / min (RPM)", html)
+        self.assertIn("Tier 1 Google AI ma limit 10/min", html)
+
     def test_response_csp_allows_audio_preview_data_urls(self):
         request = Request(self.base + "/", headers={"X-Creator-Token": self.token})
         with urlopen(request, timeout=4) as response:

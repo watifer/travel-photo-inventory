@@ -7,11 +7,13 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from photo_inventory.ai.client import AiError
 from photo_inventory.tts import (
     GeminiTTSBackend,
+    RequestRateLimiter,
     TTSError,
     TTSConfig,
     _cache_paths,
@@ -65,6 +67,39 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 1234)
         self.assertEqual(kwargs["retry_options"].attempts, 1)
 
+    def test_429_retry_reports_wait_in_progress_callback_and_retries(self):
+        class HttpFailure(Exception):
+            code = 429
+            response = SimpleNamespace(headers={})
+        class FakeModels:
+            calls = 0
+            def generate_content(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise HttpFailure("rate limited")
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=bytes((1, 0)), mime_type="audio/L16;rate=24000"))
+                return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+        reports = []
+        backend = object.__new__(GeminiTTSBackend)
+        backend.client = SimpleNamespace(models=FakeModels())
+        backend.max_retries = 5
+        backend.retry_initial_delay_s = 0.01
+        backend.retry_max_delay_s = 0.1
+        backend.progress_callback = reports.append
+        backend.rate_limiter = RequestRateLimiter(clock=lambda: 0.0, sleep=lambda _delay: None)
+        backend.max_requests_per_minute = 0
+        def retry_without_wait(operation, **kwargs):
+            try:
+                operation()
+            except HttpFailure:
+                kwargs["on_retry"](429, 1, 0.01)
+            return operation()
+        with patch("photo_inventory.tts.call_with_retry", side_effect=retry_without_wait):
+            audio, mime = backend.generate_audio(model="tts-test", gemini_voice="Charon", text="Próbka")
+        self.assertEqual((audio, mime), (bytes((1, 0)), "audio/L16;rate=24000"))
+        self.assertEqual(backend.client.models.calls, 2)
+        self.assertIn("Limit zapytań API", reports[0])
+
     def test_tts_four_xx_error_includes_scrubbed_api_message(self):
         class HttpResponse:
             text = ""
@@ -86,6 +121,50 @@ class TtsTests(unittest.TestCase):
         self.assertIn("Szczegóły odpowiedzi API", str(raised.exception))
         self.assertNotIn("secret-test", str(raised.exception))
 
+    def test_rate_limiter_spaces_api_calls_at_configured_rpm(self):
+        class FakeClock:
+            now = 0.0
+            sleeps = []
+            def clock(self):
+                return self.now
+            def sleep(self, delay):
+                self.sleeps.append(delay)
+                self.now += delay
+        fake_clock = FakeClock()
+        limiter = RequestRateLimiter(clock=fake_clock.clock, sleep=fake_clock.sleep)
+        backend = FakeBackend()
+        config = TTSConfig(max_requests_per_minute=9.0)
+        with tempfile.TemporaryDirectory() as temporary:
+            prepare_tts_clip("Pierwszy klip", cache_dir=temporary, backend=backend, config=config, rate_limiter=limiter)
+            prepare_tts_clip("Drugi klip", cache_dir=temporary, backend=backend, config=config, rate_limiter=limiter)
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(fake_clock.sleeps, [60.0 / 9.0])
+
+    def test_rate_limiter_does_not_delay_cache_hits_or_disabled_rpm(self):
+        class FakeClock:
+            now = 0.0
+            sleeps = []
+            def clock(self):
+                return self.now
+            def sleep(self, delay):
+                self.sleeps.append(delay)
+                self.now += delay
+        fake_clock = FakeClock()
+        limiter = RequestRateLimiter(clock=fake_clock.clock, sleep=fake_clock.sleep)
+        backend = FakeBackend()
+        with tempfile.TemporaryDirectory() as temporary:
+            prepare_tts_clip("Zapisany klip", cache_dir=temporary, backend=backend, rate_limiter=limiter)
+            fake_clock.now = 1.0
+            cached = prepare_tts_clip("Zapisany klip", cache_dir=temporary, backend=backend, rate_limiter=limiter)
+            uncapped = prepare_tts_clip(
+                "Nowy klip bez limitu", cache_dir=temporary, backend=backend,
+                config=TTSConfig(max_requests_per_minute=0), rate_limiter=limiter,
+            )
+        self.assertTrue(cached.cached)
+        self.assertTrue(uncapped.generated)
+        self.assertEqual(len(backend.calls), 2)
+        self.assertEqual(fake_clock.sleeps, [])
+
     def test_tts_config_defaults_and_duck_validation(self):
         config = load_tts_config("/does/not/exist/config.yaml")
         self.assertEqual(config.model, "gemini-2.5-flash-preview-tts")
@@ -96,6 +175,8 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(config.speeds["fast"]["factor"], 1.12)
         self.assertEqual(config.tail_margin_s, 0.5)
         self.assertEqual(config.duck_level, 0.28)
+        self.assertEqual(config.max_requests_per_minute, 9.0)
+        self.assertEqual(config.max_retries, 5)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "bad.yaml"
             path.write_text("tts:\n  duck_level: 0\n", encoding="utf-8")
@@ -104,6 +185,11 @@ class TtsTests(unittest.TestCase):
             path.write_text("tts:\n  duck_fade_down_s: 0\n", encoding="utf-8")
             with self.assertRaisesRegex(TTSError, "duck_fade_down_s"):
                 load_tts_config(path)
+            path.write_text("tts:\n  max_requests_per_minute: -1\n", encoding="utf-8")
+            with self.assertRaisesRegex(TTSError, "max_requests_per_minute"):
+                load_tts_config(path)
+            path.write_text("tts:\n  max_requests_per_minute: 0\n", encoding="utf-8")
+            self.assertEqual(load_tts_config(path).max_requests_per_minute, 0.0)
 
     def test_decodes_raw_pcm_wav_mono_and_stereo_average(self):
         pcm = struct.pack("<hhhh", -400, 0, 700, 120)

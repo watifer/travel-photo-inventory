@@ -1049,6 +1049,21 @@
             użyć ich tylko do opisu zdjęć.
           </div>
         </div>
+        <div class="field">
+          <label for="ttsModel">Model lektora (TTS)</label>
+          <input id="ttsModel" type="text" list="ttsModelSuggestions" maxlength="160" autocomplete="off" />
+          <datalist id="ttsModelSuggestions">
+            <option value="gemini-2.5-flash-preview-tts"></option>
+            <option value="gemini-3.8-flash-tts"></option>
+            <option value="gemini-3.8-flash-lite-tts"></option>
+          </datalist>
+          <div class="help">Możesz wybrać podpowiedź lub wpisać dowolny model TTS Gemini.</div>
+        </div>
+        <div class="field">
+          <label for="ttsRequestsPerMinute">Limit zapytań lektora / min (RPM)</label>
+          <input id="ttsRequestsPerMinute" type="number" min="0" step="any" value="9" />
+          <div class="help">Tier 1 Google AI ma limit 10/min — wartość 9 zapobiega blokadom 429. Wpisz 0, aby wyłączyć ograniczanie.</div>
+        </div>
         <label class="row"><input id="useFolderTags" type="checkbox" /> Użyj nazw folderów jako dodatkowego kontekstu w opisach AI</label>
         <div class="help">Domyślnie opisy Etapu A powstają bez nazw folderów i plików.</div>
         <section class="field" aria-labelledby="localVisionHeading">
@@ -2988,6 +3003,8 @@
             ? "Klucz ustawiony: " + s.key.masked
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
+          $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
+          $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
           $("useFolderTags").checked = !!s.use_folder_tags;
           $("settingsModal").classList.remove("hidden");
           refreshLocalVisionStatus();
@@ -3032,10 +3049,15 @@
       };
       $("saveSettings").onclick = async () => {
         try {
+          const ttsRpm = Number($("ttsRequestsPerMinute").value);
+          if (!Number.isFinite(ttsRpm) || ttsRpm < 0)
+            throw new Error("Limit zapytań lektora musi być liczbą większą lub równą 0.");
           const r = await api("/api/settings", {
             api_key: $("apiKey").value,
             model: $("mainModel").value,
             vision_model: $("visionModel").value,
+            tts_model: $("ttsModel").value.trim(),
+            tts_max_requests_per_minute: ttsRpm,
             use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";

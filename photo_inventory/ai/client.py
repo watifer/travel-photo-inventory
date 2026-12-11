@@ -161,6 +161,7 @@ def call_with_retry(
     max_delay_s: float,
     sleep: Callable[[float], None] = time.sleep,
     model: str,
+    on_retry: Callable[[int, int, float], None] | None = None,
 ) -> Any:
     retries = 0
     while True:
@@ -174,6 +175,8 @@ def call_with_retry(
                 if delay is None:
                     delay = min(initial_delay_s * (2**retries), max_delay_s)
                 retries += 1
+                if on_retry is not None:
+                    on_retry(status, retries, delay)
                 sleep(delay)
                 continue
             if status == 404 or status == 400:

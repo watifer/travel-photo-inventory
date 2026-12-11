@@ -2316,10 +2316,16 @@ def run_render(
                     print(message, file=output_stream, flush=True)
                     if progress_callback:
                         progress_callback(index - 1, len(spoken_scenes), message)
+
+                    def report_tts_progress(detail: str) -> None:
+                        print(detail, file=output_stream, flush=True)
+                        if progress_callback:
+                            progress_callback(index - 1, len(spoken_scenes), detail)
+
                     prepared = prepare_tts_clip(
                         scene.caption, cache_dir=cache_dir, voice_id=config.voice_id,
                         speed=config.voice_speed, config=tts_config, backend=tts_backend,
-                        ffmpeg_path=ffmpeg,
+                        ffmpeg_path=ffmpeg, progress_callback=report_tts_progress,
                     )
                     speech_clips[scene.scene_order] = prepared
                     speech_durations[scene.scene_order] = prepared.duration_s

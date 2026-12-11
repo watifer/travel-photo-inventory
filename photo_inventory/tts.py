@@ -36,6 +36,38 @@ class TTSError(ValueError):
     """Safe, Polish-facing speech synthesis/cache error."""
 
 
+class RequestRateLimiter:
+    """Space request starts evenly; clock and sleep are injectable for tests."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._last_request_at: float | None = None
+
+    def wait(self, requests_per_minute: float) -> None:
+        if (
+            isinstance(requests_per_minute, bool)
+            or not isinstance(requests_per_minute, (int, float))
+            or not math.isfinite(float(requests_per_minute))
+            or requests_per_minute < 0
+        ):
+            raise ValueError("requests_per_minute must be a finite number >= 0")
+        if requests_per_minute == 0:
+            return
+        interval = 60.0 / float(requests_per_minute)
+        with self._lock:
+            now = self._clock()
+            allowed_at = now if self._last_request_at is None else max(now, self._last_request_at + interval)
+            self._last_request_at = allowed_at
+        delay = allowed_at - now
+        if delay > 0:
+            self._sleep(delay)
+
+
+_DEFAULT_TTS_RATE_LIMITER = RequestRateLimiter()
+
+
 @dataclass(frozen=True)
 class TTSConfig:
     model: str = "gemini-2.5-flash-preview-tts"
@@ -54,7 +86,8 @@ class TTSConfig:
     peak_ceiling_dbfs: float = -1.5
     min_active_rms_dbfs: float = -50.0
     sample_rate: int = DEFAULT_SAMPLE_RATE
-    max_retries: int = 3
+    max_retries: int = 5
+    max_requests_per_minute: float = 9.0
     retry_initial_delay_s: float = 0.5
     retry_max_delay_s: float = 4.0
 
@@ -117,6 +150,14 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
     model = raw.get("model", "gemini-2.5-flash-preview-tts")
     if not isinstance(model, str) or not model.strip() or len(model) > 160:
         raise TTSError("`tts.model` musi być nazwą modelu Gemini TTS.")
+    max_requests_per_minute = raw.get("max_requests_per_minute", 9.0)
+    if (
+        isinstance(max_requests_per_minute, bool)
+        or not isinstance(max_requests_per_minute, (int, float))
+        or not math.isfinite(float(max_requests_per_minute))
+        or float(max_requests_per_minute) < 0
+    ):
+        raise TTSError("`tts.max_requests_per_minute` musi być liczbą większą lub równą 0.")
     duck_level = number("duck_level", 0.28, 0.000001, 1.0)
     down = number("duck_fade_down_s", 0.35, 0.000001, 60.0)
     up = number("duck_fade_up_s", 0.50, 0.000001, 60.0)
@@ -133,7 +174,8 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
         peak_ceiling_dbfs=number("peak_ceiling_dbfs", -1.5, -90.0, 0.0),
         min_active_rms_dbfs=number("min_active_rms_dbfs", -50.0, -100.0, 0.0),
         sample_rate=integer("sample_rate", DEFAULT_SAMPLE_RATE, 8000, 96000),
-        max_retries=integer("max_retries", 3, 0, 10),
+        max_retries=integer("max_retries", 5, 0, 10),
+        max_requests_per_minute=float(max_requests_per_minute),
         retry_initial_delay_s=number("retry_initial_delay_s", 0.5, 0.01, 30.0),
         retry_max_delay_s=number("retry_max_delay_s", 4.0, 0.01, 120.0),
     )
@@ -431,6 +473,9 @@ class GeminiTTSBackend:
         max_retries: int = 3,
         retry_initial_delay_s: float = 0.5,
         retry_max_delay_s: float = 4.0,
+        progress_callback: Callable[[str], None] | None = None,
+        rate_limiter: RequestRateLimiter | None = None,
+        max_requests_per_minute: float = 9.0,
     ):
         try:
             from google import genai
@@ -440,6 +485,9 @@ class GeminiTTSBackend:
         self.max_retries = max_retries
         self.retry_initial_delay_s = retry_initial_delay_s
         self.retry_max_delay_s = retry_max_delay_s
+        self.progress_callback = progress_callback
+        self.rate_limiter = rate_limiter or _DEFAULT_TTS_RATE_LIMITER
+        self.max_requests_per_minute = max_requests_per_minute
         try:
             retry = types.HttpRetryOptions(attempts=1)
             self.client = genai.Client(
@@ -460,6 +508,14 @@ class GeminiTTSBackend:
             "response_modalities": ["AUDIO"],
             "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": gemini_voice}}},
         }
+        def retry_notice(status: int, retry_number: int, delay_s: float) -> None:
+            if status == 429 and self.progress_callback is not None:
+                self.progress_callback(
+                    f"Limit zapytań API — krótkie oczekiwanie przed ponowieniem lektora "
+                    f"({retry_number}/{self.max_retries})."
+                )
+            self.rate_limiter.wait(self.max_requests_per_minute)
+
         response = call_with_retry(
             lambda: self.client.models.generate_content(
                 model=model,
@@ -470,6 +526,7 @@ class GeminiTTSBackend:
             initial_delay_s=self.retry_initial_delay_s,
             max_delay_s=self.retry_max_delay_s,
             model=model,
+            on_retry=retry_notice,
         )
         parts: list[Any] = []
         candidates = getattr(response, "candidates", None) or []
@@ -502,6 +559,7 @@ def prepare_tts_clip(
     api_key_loader: Callable[[], str] = load_api_key,
     ffmpeg_path: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    rate_limiter: RequestRateLimiter | None = None,
 ) -> PreparedClip:
     active = config or load_tts_config(config_path)
     normalized = normalize_text(text)
@@ -538,7 +596,12 @@ def prepare_tts_clip(
                     max_retries=active.max_retries,
                     retry_initial_delay_s=active.retry_initial_delay_s,
                     retry_max_delay_s=active.retry_max_delay_s,
+                    progress_callback=progress_callback,
+                    rate_limiter=rate_limiter or _DEFAULT_TTS_RATE_LIMITER,
+                    max_requests_per_minute=active.max_requests_per_minute,
                 )
+            if backend is None or rate_limiter is not None:
+                (rate_limiter or _DEFAULT_TTS_RATE_LIMITER).wait(active.max_requests_per_minute)
             try:
                 audio_bytes, mime_type = active_backend.generate_audio(
                     model=active.model, gemini_voice=voices[voice_id]["gemini_voice"], text=normalized,
