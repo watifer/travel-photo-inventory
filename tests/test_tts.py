@@ -9,7 +9,9 @@ import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from photo_inventory.ai.client import AiError
 from photo_inventory.tts import (
+    GeminiTTSBackend,
     TTSError,
     TTSConfig,
     _cache_paths,
@@ -53,6 +55,37 @@ class FakeBackend:
 
 
 class TtsTests(unittest.TestCase):
+    def test_gemini_backend_forces_v1beta_http_api_version(self):
+        with patch("google.genai.types.HttpOptions") as http_options, patch("google.genai.Client") as client:
+            backend = GeminiTTSBackend("offline-test-key", timeout_ms=1234)
+        self.assertIsNotNone(backend.client)
+        client.assert_called_once()
+        kwargs = http_options.call_args.kwargs
+        self.assertEqual(kwargs["api_version"], "v1beta")
+        self.assertEqual(kwargs["timeout"], 1234)
+        self.assertEqual(kwargs["retry_options"].attempts, 1)
+
+    def test_tts_four_xx_error_includes_scrubbed_api_message(self):
+        class HttpResponse:
+            text = ""
+            def json(self):
+                return {"error": {"message": 'Unknown name "speechConfig" at generation_config; api_key=secret-test'}}
+        class HttpFailure(Exception):
+            code = 400
+            response = HttpResponse()
+        class FailingBackend:
+            def generate_audio(self, **_kwargs):
+                try:
+                    raise HttpFailure("HTTP 400")
+                except HttpFailure as original:
+                    raise AiError("Gemini odrzucił żądanie (HTTP 400).") from original
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(TTSError) as raised:
+                prepare_tts_clip("Cześć", cache_dir=temporary, backend=FailingBackend())
+        self.assertIn('Unknown name "speechConfig"', str(raised.exception))
+        self.assertIn("Szczegóły odpowiedzi API", str(raised.exception))
+        self.assertNotIn("secret-test", str(raised.exception))
+
     def test_tts_config_defaults_and_duck_validation(self):
         config = load_tts_config("/does/not/exist/config.yaml")
         self.assertEqual(config.model, "gemini-2.5-flash-preview-tts")

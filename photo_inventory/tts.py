@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from .ai.client import AiError, call_with_retry
+from .ai.client import AiError, call_with_retry, http_status_code
 from .ai.config import load_api_key
 
 PROMPT_VERSION = "v1"
@@ -370,6 +370,58 @@ def _duration(path: Path) -> tuple[float, int]:
         raise TTSError(f"Plik cache lektora {path.name} nie jest prawidłowym WAV.") from exc
 
 
+_API_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(?:api[_ -]?key|access[_ -]?token|authorization)\b\s*[:=]\s*[^\s,;]+"
+)
+_API_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:key|api_key|access_token)=)[^&\s]+")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+
+
+def _safe_http_error_detail(error: BaseException, *, api_key: str | None = None) -> str:
+    """Return a short API message, never the exception URL or unfiltered text."""
+    response = getattr(error, "response", None)
+    payload = getattr(error, "response_json", None)
+    if payload is None:
+        reader = getattr(response, "json", None)
+        if callable(reader):
+            try:
+                payload = reader()
+            except Exception:
+                payload = None
+    candidates: list[str] = []
+    allowed = {"message", "detail", "description", "status", "reason"}
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if str(key).casefold().replace("-", "_") in allowed and isinstance(nested, (str, int, float)):
+                    candidates.append(str(nested))
+                elif isinstance(nested, (dict, list)):
+                    collect(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                collect(nested)
+
+    collect(payload)
+    message = getattr(error, "message", None)
+    if isinstance(message, str) and message.strip():
+        candidates.append(message.strip())
+    if not candidates:
+        body = getattr(response, "text", None)
+        if isinstance(body, str) and body.strip():
+            candidates.append(body.strip())
+    detail = " ".join(dict.fromkeys(candidates))
+    if api_key:
+        detail = detail.replace(api_key, "[redacted]")
+    detail = _API_QUERY_SECRET_RE.sub(r"\1[redacted]", detail)
+    detail = _API_SECRET_ASSIGNMENT_RE.sub("[redacted]", detail)
+    detail = _GOOGLE_API_KEY_RE.sub("[redacted]", detail)
+    detail = " ".join(detail.split())
+    if len(detail) > 200:
+        detail = detail[:200] + "…"
+    return detail
+
+
 class GeminiTTSBackend:
     def __init__(
         self,
@@ -390,7 +442,12 @@ class GeminiTTSBackend:
         self.retry_max_delay_s = retry_max_delay_s
         try:
             retry = types.HttpRetryOptions(attempts=1)
-            self.client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms, retry_options=retry))
+            self.client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(
+                    api_version="v1beta", timeout=timeout_ms, retry_options=retry,
+                ),
+            )
         except Exception as exc:
             raise TTSError(f"Nie można utworzyć klienta Gemini TTS ({type(exc).__name__}).") from exc
 
@@ -489,7 +546,17 @@ def prepare_tts_clip(
             except TTSError:
                 raise
             except AiError as exc:
-                raise TTSError(str(exc)) from exc
+                cause = exc.__cause__
+                status = http_status_code(cause) if cause is not None else None
+                detail = (
+                    _safe_http_error_detail(cause, api_key=api_key)
+                    if cause is not None and status is not None and 400 <= status < 500
+                    else ""
+                )
+                message = str(exc)
+                if detail:
+                    message += f" Szczegóły odpowiedzi API: {detail}"
+                raise TTSError(message) from exc
             except Exception as exc:
                 raise TTSError(f"Nie udało się wygenerować głosu lektora ({type(exc).__name__}).") from exc
             samples, sample_rate = decode_audio(audio_bytes, mime_type, config=active)

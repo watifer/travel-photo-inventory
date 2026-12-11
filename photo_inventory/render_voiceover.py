@@ -293,7 +293,10 @@ def build_voiceover_mux_command(
             graph.append(f"[musicbase]volume='{duck_expression}':eval=frame[ducked]")
             music_label = "ducked"
         if voice_index is not None:
-            graph.append(f"[voice][{music_label}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]")
+            graph.append(
+                f"[voice][{music_label}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+            )
+            graph.append("[mixed]alimiter=limit=0.95:level=false[aout]")
         else:
             graph.append(f"[{music_label}]anull[aout]")
     elif voice_index is not None:

@@ -673,10 +673,16 @@ class RendererTests(unittest.TestCase):
                     config=config, duration_s=1.0, audio_bitrate=profile.audio_bitrate,
                     duck_expression=envelope if include_music else "",
                 )
-                self.assertIn("amix=inputs=2:duration=first:dropout_transition=0:normalize=0", graph) if include_music else self.assertIn("[voice]anull[aout]", graph)
                 if include_music:
+                    amix = "[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+                    limiter = "[mixed]alimiter=limit=0.95:level=false[aout]"
+                    self.assertIn(amix, graph)
+                    self.assertIn(limiter, graph)
+                    self.assertLess(graph.index(amix), graph.index(limiter))
                     self.assertIn("afade=t=out", graph)
                     self.assertIn("volume='", graph)
+                else:
+                    self.assertIn("[voice]anull[aout]", graph)
                 subprocess.run(command, check=True, timeout=30, capture_output=True)
                 self.assertGreater(output.stat().st_size, 0)
 
