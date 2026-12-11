@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -213,9 +214,30 @@ def _cache_paths(cache_dir: Path, key: str, factor: float) -> tuple[Path, Path]:
     return base, final
 
 
+def _has_complete_wav_data(path: Path, expected_bytes: int) -> bool:
+    """Read RIFF chunk headers only; avoid platform-specific Wave_read offsets."""
+    file_size = path.stat().st_size
+    with path.open("rb") as audio:
+        header = audio.read(12)
+        if len(header) != 12 or header[8:12] != b"WAVE" or header[:4] not in {b"RIFF", b"RF64"}:
+            return False
+        offset = 12
+        while offset + 8 <= file_size:
+            audio.seek(offset)
+            chunk_header = audio.read(8)
+            if len(chunk_header) != 8:
+                return False
+            chunk_name, chunk_size = struct.unpack("<4sI", chunk_header)
+            payload_offset = offset + 8
+            if chunk_name == b"data":
+                declared_size_ok = chunk_size == 0xFFFFFFFF or chunk_size >= expected_bytes
+                return declared_size_ok and file_size >= payload_offset + expected_bytes
+            offset = payload_offset + chunk_size + (chunk_size & 1)
+    return False
+
+
 def _valid_wav(path: Path) -> bool:
     try:
-        file_size = path.stat().st_size
         with wave.open(str(path), "rb") as handle:
             channels, frames = handle.getnchannels(), handle.getnframes()
             if (
@@ -226,19 +248,9 @@ def _valid_wav(path: Path) -> bool:
                 or handle.getframerate() < 1
             ):
                 return False
-            # Check the RIFF chunk's declared and on-disk bounds without loading
-            # the audio payload; readframes() can report a short read on Windows
-            # immediately after an atomic cache replace.
-            data_chunk = getattr(handle, "_data_chunk", None)
-            if data_chunk is None:
-                return False
             expected_bytes = frames * channels * 2
-            data_offset = data_chunk.offset + 8  # chunk header precedes its payload
-            return (
-                data_chunk.chunksize >= expected_bytes
-                and file_size >= data_offset + expected_bytes
-            )
-    except (OSError, EOFError, wave.Error, ValueError, AttributeError):
+        return _has_complete_wav_data(path, expected_bytes)
+    except (OSError, EOFError, wave.Error, ValueError, struct.error):
         return False
 
 
