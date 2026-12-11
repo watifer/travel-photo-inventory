@@ -559,16 +559,14 @@ class RendererTests(unittest.TestCase):
     def test_ffmpeg_progress_is_streamed_and_filter_complex_script_fallback_is_preserved(self):
         commands = []
         progress = []
+        stdout_stream = io.StringIO("frame=7\nspeed=1.5x\nprogress=end\n")
 
         def spawn(command, *, stderr, **kwargs):
             commands.append(command)
             if len(commands) == 1:
                 stderr.write(b"Unrecognized option '-/filter_complex'\n")
                 return SimpleNamespace(stdout=iter(()), wait=lambda: 1)
-            return SimpleNamespace(
-                stdout=iter(["frame=7\n", "speed=1.5x\n", "progress=end\n"]),
-                wait=lambda: 0,
-            )
+            return SimpleNamespace(stdout=stdout_stream, wait=lambda: 0)
 
         with patch("photo_inventory.render.subprocess.Popen", side_effect=spawn):
             _execute_ffmpeg(
@@ -577,6 +575,7 @@ class RendererTests(unittest.TestCase):
                 progress_callback=progress.append,
             )
         self.assertEqual(len(commands), 2)
+        self.assertTrue(stdout_stream.closed)
         self.assertIn("-filter_complex_script", commands[1])
         self.assertIn("-progress", commands[1])
         self.assertIn("-nostats", commands[1])

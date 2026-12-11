@@ -1638,6 +1638,13 @@ def _build_filter_graph(
                 f"end_frame={segment.trim_start_frames + frame_count},setpts=PTS-STARTPTS[{trimmed_clip}]"
             )
             clip_labels[-1] = trimmed_clip
+        if segment.source_input_frames is not None:
+            normalized_clip = f"norm{index}"
+            graph.append(
+                f"[{clip_labels[-1]}]setpts=PTS-STARTPTS,fps=fps={fps},"
+                f"settb=1/{fps}[{normalized_clip}]"
+            )
+            clip_labels[-1] = normalized_clip
 
     if transition_indices is not None and len(transition_indices) != len(plan.transitions):
         raise RenderError("Liczba indeksów przejść nie pasuje do osi czasu.")
@@ -1981,9 +1988,14 @@ def _execute_ffmpeg(
             except OSError as exc:
                 raise RenderError(f"Nie udało się uruchomić ffmpeg ({stage}).") from exc
             if process.stdout is not None:
-                for event in _parse_ffmpeg_progress(process.stdout):
-                    if progress_callback is not None:
-                        progress_callback(event)
+                try:
+                    for event in _parse_ffmpeg_progress(process.stdout):
+                        if progress_callback is not None:
+                            progress_callback(event)
+                finally:
+                    close_stdout = getattr(process.stdout, "close", None)
+                    if close_stdout is not None:
+                        close_stdout()
             return_code = process.wait()
             stderr_file.flush()
             stderr_file.seek(0, os.SEEK_END)
