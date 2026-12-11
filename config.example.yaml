@@ -35,6 +35,7 @@ render:
   # Pionowe kadry: rozmyte tło z tego samego zdjęcia albo klasyczne czarne pasy.
   portrait_background: blur
   caption_style: cinema # cinema (domyślnie), adaptive, shadow albo box
+  video_encoder: libx264 # libx264 (domyślnie), h264_qsv albo auto; Creator domyślnie używa auto
   # font_path: "C:/Windows/Fonts/segoeui.ttf" # opcjonalnie; domyślnie auto-wyszukiwanie
   subtitle: ""
   year: ""

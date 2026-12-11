@@ -76,6 +76,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         "motion": {"soft", "standard", "off"},
         "portrait_background": {"blur", "black"},
         "caption_style": {"cinema", "adaptive", "box"},
+        "video_encoder": {"auto", "libx264", "h264_qsv"},
         "narrator_mode": {"auto", "we", "i", "impersonal"},
     }
     for key, allowed in choices.items():
@@ -137,6 +138,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
     previous.setdefault("caption_style", "cinema")
+    previous.setdefault("video_encoder", "auto")
     previous.setdefault("narrator_mode", "auto")
     return previous
 
@@ -295,6 +297,7 @@ class CreatorApp:
             "include_credits": bool(state.get("include_credits", True)),
             "portrait_background": state.get("portrait_background", "blur"),
             "caption_style": state.get("caption_style", "cinema"),
+            "video_encoder": state.get("video_encoder", "auto"),
             "subtitle": state.get("subtitle") or "",
             "year": state.get("year") or "",
             "transitions": transitions,

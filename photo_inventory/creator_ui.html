@@ -798,6 +798,14 @@
                 </select>
               </div>
               <div class="field">
+                <label>Koder wideo</label>
+                <select id="videoEncoder">
+                  <option value="auto" selected>Automatyczny (QSV, jeśli dostępne)</option>
+                  <option value="libx264">Zgodny (libx264)</option>
+                  <option value="h264_qsv">Intel Quick Sync (wymuś QSV)</option>
+                </select>
+              </div>
+              <div class="field">
                 <label>Głośność muzyki</label
                 ><select id="musicVolume">
                   <option value="0.2">Cicho</option>
@@ -1368,6 +1376,7 @@
           motion: $("motion").value,
           portrait_background: $("portrait").value,
           caption_style: $("captionStyle").value,
+          video_encoder: $("videoEncoder").value,
           music_volume: normalizeMusicVolume($("musicVolume").value),
         };
       }
@@ -1402,6 +1411,7 @@
         $("motion").value = s.motion || "standard";
         $("portrait").value = s.portrait_background || "blur";
         $("captionStyle").value = s.caption_style || "cinema";
+        $("videoEncoder").value = s.video_encoder || "auto";
         $("musicVolume").value = String(
           normalizeMusicVolume(s.music_volume ?? 0.4),
         );

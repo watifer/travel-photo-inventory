@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image, ImageFont
@@ -22,6 +23,12 @@ from photo_inventory.render import (
     CreditsLayout,
     SegmentAsset,
     _build_filter_graph,
+    _execute_ffmpeg,
+    _parse_ffmpeg_progress,
+    _probe_qsv_encoder,
+    _resolve_video_encoder,
+    build_ffmpeg_concat_command,
+    build_ffmpeg_command,
     AUDIO_EXTENSIONS,
     _load_audio_tracks,
     RenderError,
@@ -288,7 +295,7 @@ class RendererTests(unittest.TestCase):
         six_scene_plan = build_timeline_plan(scenes[:6], profile, RenderConfig(), credits_duration_s=8.0, credits_line_count=4)
         six_scene_batches = _split_render_plan(six_scene_plan, 4)
         _combined, boundary_indices = _combine_batch_plans(six_scene_plan, six_scene_batches)
-        self.assertIn(7, boundary_indices)
+        self.assertIn(8, boundary_indices)
         self.assertIn(7, _forced_fade_indices(six_scene_plan))
 
     def test_chunked_scene_fades_only_at_movie_boundaries(self):
@@ -313,7 +320,13 @@ class RendererTests(unittest.TestCase):
                 credits_layout=CreditsLayout((), (), 0, 0),
             )
             self.assertEqual(graph.count(fade_in), int(batch_index == 0))
-            self.assertEqual(graph.count(fade_out), int(batch_index == len(batches) - 1))
+            # The last scene is encoded in both neighboring packages across their
+            # overlap; its fade curve remains global and identical in both copies.
+            expected_last_fade_copies = sum(
+                segment.kind == "scene" and segment.motion_index == 14
+                for segment in batch.plan.segments
+            )
+            self.assertEqual(graph.count(fade_out), expected_last_fade_copies)
 
     def test_aac_and_flac_are_supported_music_extensions(self):
         self.assertTrue({".aac", ".flac"}.issubset(AUDIO_EXTENSIONS))
@@ -471,9 +484,13 @@ class RendererTests(unittest.TestCase):
         diagnostics += ["[Parsed_xfade_66] The inputs needs to be a constant frame rate"]
         diagnostics += [f"tail diagnostic {index}" for index in range(14)]
         stderr = "\n\n".join(diagnostics)
+        def failed_process(_command, *, stderr, **_kwargs):
+            stderr.write(stderr_payload.encode("utf-8"))
+            return SimpleNamespace(stdout=iter(()), wait=lambda: 1)
+
+        stderr_payload = stderr
         with self._mock_binaries(), patch(
-            "photo_inventory.render.subprocess.run",
-            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr=stderr),
+            "photo_inventory.render.subprocess.Popen", side_effect=failed_process,
         ):
             with self.assertRaises(RenderError) as raised:
                 run_render(
@@ -487,6 +504,103 @@ class RendererTests(unittest.TestCase):
         self.assertIn("old diagnostic 4", message)
         self.assertIn("[Parsed_xfade_66] The inputs needs to be a constant frame rate", message)
         self.assertIn("tail diagnostic 13", message)
+
+    def test_packaged_batches_conserve_frames_and_absorb_short_black_boundaries(self):
+        profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(index, self.ids[(index - 1) % 2], f"Scena {index}", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 16)
+        ]
+        config = RenderConfig(transition_s=1.0, intro_duration_s=3.0)
+        plan = build_timeline_plan(scenes, profile, config, credits_duration_s=8.0, credits_line_count=4)
+        batches = _split_render_plan(plan, 6)
+        self.assertEqual(sum(batch.plan.total_frames for batch in batches), plan.total_frames)
+        self.assertEqual([batch.start_index for batch in batches][0], 0)
+        for batch in batches:
+            opening = plan.segments[batch.start_index]
+            self.assertFalse(
+                opening.kind in {"opening_black", "pre_credits_black"}
+                and opening.duration_frames <= plan.transition_frames
+            )
+        for previous, following in zip(batches, batches[1:]):
+            self.assertEqual(previous.plan.segments[-1].duration_frames, plan.transition_frames)
+            self.assertEqual(following.plan.segments[0].trim_start_frames, plan.transition_frames)
+        combined, boundaries = _combine_batch_plans(plan, batches)
+        self.assertEqual(sum(segment.input_frames for segment in combined.segments), plan.total_frames)
+        self.assertEqual(len(boundaries), len(batches) - 1)
+
+    def test_progress_records_parse_and_encoder_selection_falls_back_or_uses_qsv(self):
+        records = list(_parse_ffmpeg_progress([
+            "frame=12\n", "out_time_us=400000\n", "speed=2.0x\n", "progress=continue\n",
+            "frame=24\n", "progress=end\n",
+        ]))
+        self.assertEqual(records, [
+            {"frame": "12", "out_time_us": "400000", "speed": "2.0x", "progress": "continue"},
+            {"frame": "24", "progress": "end"},
+        ])
+        _probe_qsv_encoder.cache_clear()
+        with patch(
+            "photo_inventory.render.subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+        ) as qsv_probe:
+            self.assertTrue(_probe_qsv_encoder("ffmpeg"))
+            self.assertTrue(_probe_qsv_encoder("ffmpeg"))
+            qsv_probe.assert_called_once()
+        _probe_qsv_encoder.cache_clear()
+        with patch("photo_inventory.render._probe_qsv_encoder", return_value=True):
+            self.assertEqual(_resolve_video_encoder("auto", "ffmpeg", io.StringIO()), "h264_qsv")
+        with patch("photo_inventory.render._probe_qsv_encoder", return_value=False):
+            warning = io.StringIO()
+            self.assertEqual(_resolve_video_encoder("auto", "ffmpeg", warning), "libx264")
+            self.assertIn("QSV niedostępne", warning.getvalue())
+            with self.assertRaisesRegex(RenderError, "Intel Quick Sync"):
+                _resolve_video_encoder("h264_qsv", "ffmpeg", io.StringIO())
+
+    def test_ffmpeg_progress_is_streamed_and_filter_complex_script_fallback_is_preserved(self):
+        commands = []
+        progress = []
+
+        def spawn(command, *, stderr, **kwargs):
+            commands.append(command)
+            if len(commands) == 1:
+                stderr.write(b"Unrecognized option '-/filter_complex'\n")
+                return SimpleNamespace(stdout=iter(()), wait=lambda: 1)
+            return SimpleNamespace(
+                stdout=iter(["frame=7\n", "speed=1.5x\n", "progress=end\n"]),
+                wait=lambda: 0,
+            )
+
+        with patch("photo_inventory.render.subprocess.Popen", side_effect=spawn):
+            _execute_ffmpeg(
+                ["ffmpeg", "-/filter_complex", "graph.txt", "-y", "out.mp4"],
+                stage="test",
+                progress_callback=progress.append,
+            )
+        self.assertEqual(len(commands), 2)
+        self.assertIn("-filter_complex_script", commands[1])
+        self.assertIn("-progress", commands[1])
+        self.assertIn("-nostats", commands[1])
+        self.assertEqual(progress, [{"frame": "7", "speed": "1.5x", "progress": "end"}])
+
+    def test_encoder_yaml_accepts_supported_values_and_rejects_invalid(self):
+        config = self.root / "encoder.yaml"
+        config.write_text("render:\n  video_encoder: h264_qsv\n", encoding="utf-8")
+        loaded, _profiles, _directory = load_render_config(config)
+        self.assertEqual(loaded.video_encoder, "h264_qsv")
+        config.write_text("render:\n  video_encoder: bad_encoder\n", encoding="utf-8")
+        with self.assertRaisesRegex(RenderError, "video_encoder"):
+            load_render_config(config)
+        scene = RenderScene(1, self.ids[0], "Kadr", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+        qsv_config = RenderConfig(include_credits=False, video_encoder="h264_qsv")
+        plan = build_timeline_plan([scene], RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k"), qsv_config, credits_duration_s=1.0, credits_line_count=0)
+        command, _graph = build_ffmpeg_command(
+            "ffmpeg", self.project / "qsv.mp4", self.root / "qsv-filter.txt", plan,
+            [SegmentAsset(self.source / "day 1.jpg") for _segment in plan.segments],
+            music=None, config=qsv_config, credits_layout=CreditsLayout((), (), 0, 0),
+        )
+        self.assertEqual(command[command.index("-c:v") + 1], "h264_qsv")
+        self.assertIn("-global_quality", command)
+        self.assertEqual(command[command.index("-pix_fmt") + 1], "nv12")
 
     def test_missing_ffmpeg_has_actionable_error(self):
         with patch("photo_inventory.render.shutil.which", side_effect=lambda binary: None if binary == "ffmpeg" else "/mock/ffprobe"):
@@ -517,14 +631,16 @@ class RendererTests(unittest.TestCase):
 
         captured: dict[str, object] = {}
 
-        def fake_ffmpeg(command, *, check, capture_output, text):
+        def fake_execute(command, *, stage, progress_callback=None):
             captured["command"] = command
-            script = Path(command[command.index("-/filter_complex") + 1])
-            captured["graph"] = script.read_text(encoding="utf-8")
+            if "-/filter_complex" in command:
+                script = Path(command[command.index("-/filter_complex") + 1])
+                captured["graph"] = script.read_text(encoding="utf-8")
             Path(command[-1]).write_bytes(b"synthetic MP4 data")
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            if progress_callback:
+                progress_callback({"frame": "100", "progress": "end"})
 
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch(
             "photo_inventory.render.os.replace", wraps=os.replace
         ) as replace_file:
             code = main([
@@ -538,7 +654,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
 
         stderr = io.StringIO()
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch(
             "photo_inventory.render.os.replace", side_effect=PermissionError("file is locked")
         ), patch("sys.stderr", stderr):
             locked_code = main([
@@ -600,7 +716,7 @@ class RendererTests(unittest.TestCase):
             encoding="utf-8",
         )
         threaded_output = self.project / "threaded.mp4"
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute):
             code = main([
                 "render", "--project-id", "render-test",
                 "--project-dir", str(self.project), "--config", str(threaded_config),
@@ -610,21 +726,25 @@ class RendererTests(unittest.TestCase):
         threaded_command = captured["command"]
         self.assertEqual(threaded_command[threaded_command.index("-threads:v") + 1], "4")
 
-    def test_chunked_render_uses_lossless_intermediates_and_reports_progress(self):
+    def test_chunked_render_uses_compatible_h264_packages_and_reports_progress(self):
         output_path = self.project / "chunked.mp4"
         calls: list[list[str]] = []
         graphs: list[str] = []
         callback_events: list[tuple[int, int, str]] = []
 
-        def fake_ffmpeg(command, *, check, capture_output, text):
+        def fake_execute(command, *, stage, progress_callback=None):
             calls.append(command)
-            filter_script = Path(command[command.index("-/filter_complex") + 1])
-            graphs.append(filter_script.read_text(encoding="utf-8"))
-            Path(command[-1]).write_bytes(b"lossless intermediate or final mp4")
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            if "-/filter_complex" in command:
+                filter_script = Path(command[command.index("-/filter_complex") + 1])
+                graphs.append(filter_script.read_text(encoding="utf-8"))
+            else:
+                graphs.append("")
+            Path(command[-1]).write_bytes(b"compatible H.264 package or final MP4")
+            if progress_callback:
+                progress_callback({"frame": "100", "progress": "end"})
 
         console = io.StringIO()
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg), patch(
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch(
             "photo_inventory.render._DIRECT_RENDER_SEGMENT_LIMIT", 4
         ), patch("photo_inventory.render._RENDER_BATCH_SIZE", 3):
             result = run_render(
@@ -636,30 +756,29 @@ class RendererTests(unittest.TestCase):
                 progress_callback=lambda completed, total, message: callback_events.append((completed, total, message)),
             )
 
-        self.assertEqual(len(calls), 4)  # three small FFV1 batches, then final xfade encoding
-        self.assertTrue(all(command[command.index("-c:v") + 1] == "ffv1" for command in calls[:-1]))
-        self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "libx264")
-        self.assertEqual(calls[-1].count("-i"), 3)
-        final_graph = graphs[-1]
+        self.assertEqual(len(calls), 4)  # three compatible H.264 packages plus stream-copy concat
+        self.assertTrue(all(command[command.index("-c:v") + 1] == "libx264" for command in calls[:-1]))
+        self.assertEqual(calls[-1][calls[-1].index("-c:v") + 1], "copy")
+        self.assertEqual(calls[-1].count("-i"), 1)
+        self.assertIn("-f", calls[-1])
+        self.assertEqual(graphs[-1], "")
         cfr_normalization = "setpts=PTS-STARTPTS,fps=fps=30,settb=1/30,setsar=1,format=yuv420p"
-        self.assertIn(f"[0:v]{cfr_normalization},trim=", final_graph)
-        self.assertIn(f"[1:v]{cfr_normalization},trim=", final_graph)
-        self.assertEqual(final_graph.count(cfr_normalization), 5)  # three inputs plus two successive xfade outputs
-        self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", final_graph)
         for batch_graph in graphs:
             self.assertNotIn("fps=fps=30,settb=1/30,setsar=1,format=yuv420p,setpts=PTS-STARTPTS", batch_graph)
             for filter_chain in batch_graph.splitlines():
                 if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
                     self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
         for batch_graph in graphs[:-1]:
-            self.assertEqual(batch_graph.count(cfr_normalization), batch_graph.count("xfade=transition="))
+            self.assertEqual(batch_graph.count("[vout]"), 1)
+        self.assertTrue(callback_events)
+        self.assertEqual({item[1] for item in callback_events}, {callback_events[0][1]})
+        self.assertTrue(all(0 <= item[0] <= item[1] for item in callback_events))
         self.assertEqual(int(calls[-1][calls[-1].index("-frames:v") + 1]), result["total_frames"])
-        self.assertEqual(float(calls[-1][calls[-1].index("-t") + 1]), result["duration_s"])
         self.assertTrue(output_path.is_file())
-        self.assertIn("Renderowanie scen 1–1/2", console.getvalue())
-        self.assertIn("Łączenie segmentów i kodowanie końcowe", console.getvalue())
-        self.assertTrue(any(total == 2 and "Łączenie segmentów" in message for _done, total, message in callback_events))
-        self.assertEqual(callback_events[-1][:2], (2, 2))
+        self.assertIn("Renderowanie paczki", console.getvalue())
+        self.assertIn("Łączenie gotowych paczek", console.getvalue())
+        self.assertTrue(any(total == result["total_frames"] and "Łączenie gotowych paczek" in message for _done, total, message in callback_events))
+        self.assertEqual(callback_events[-1][:2], (result["total_frames"], result["total_frames"]))
 
     def test_blank_caption_skips_caption_asset_and_overlay(self):
         storyboard_path = self.project / "storyboard.json"
@@ -668,14 +787,15 @@ class RendererTests(unittest.TestCase):
         storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
         captured = {}
 
-        def fake_ffmpeg(command, *, check, capture_output, text):
+        def fake_execute(command, *, stage, progress_callback=None):
             captured["command"] = command
             script = Path(command[command.index("-/filter_complex") + 1])
             captured["graph"] = script.read_text(encoding="utf-8")
             Path(command[-1]).write_bytes(b"mp4")
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+            if progress_callback:
+                progress_callback({"frame": "100", "progress": "end"})
 
-        with self._mock_binaries(), patch("photo_inventory.render.subprocess.run", side_effect=fake_ffmpeg):
+        with self._mock_binaries(), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute):
             run_render(
                 "render-test", project_dir=self.project, config_path=self.config,
                 output_path=self.project / "visual-breath.mp4", stream=io.StringIO(),
@@ -711,7 +831,7 @@ class RendererTests(unittest.TestCase):
         self.assertIn("19.50 s", output.getvalue())
 
 
-@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")
+@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg not installed")
 class FfmpegIntegrationTests(unittest.TestCase):
     def test_two_synthetic_images_render_to_mp4_with_expected_duration(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -786,6 +906,77 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertEqual(video_stream["r_frame_rate"], "10/1")
             self.assertAlmostEqual(float(video_stream["duration"]), result["total_frames"] / 10, delta=1e-6)
             self.assertAlmostEqual(float(probe_data["format"]["duration"]), result["duration_s"], delta=1e-6)
+
+    def test_long_project_packages_concat_to_exact_h264_frame_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            project = root / "project"
+            source.mkdir()
+            project.mkdir()
+            photo_ids = []
+            photos = []
+            scenes = []
+            for index in range(13):
+                filename = f"photo-{index:02d}.jpg"
+                photo_id = f"2000000000{index:02d}"
+                _write_jpeg(source / filename, size=(64, 36) if index % 2 else (36, 64))
+                photo_ids.append(photo_id)
+                photos.append({"photo_id": photo_id, "relative_path": filename})
+                scenes.append({
+                    "scene_order": index + 1,
+                    "photo_id": photo_id,
+                    "caption": f"Moment {index + 1}",
+                    "duration_s": 0.4,
+                    "uncertain": False,
+                    "facts_used": [],
+                })
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "long-smoke",
+                "source_root": str(source),
+                "photos": photos,
+            }), encoding="utf-8")
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA,
+                "title": "Packaged render test",
+                "scenes": scenes,
+            }), encoding="utf-8")
+            config = root / "fast.yaml"
+            config.write_text(
+                "render:\n"
+                "  transition_s: 0.1\n"
+                "  intro_duration_s: 0.5\n"
+                "  include_credits: false\n"
+                "  pre_credits_black_s: 0.1\n"
+                "  outro_duration_s: 0.5\n"
+                "  profiles:\n"
+                "    draft:\n"
+                "      width: 320\n"
+                "      height: 180\n"
+                "      fps: 10\n"
+                "      preset: superfast\n"
+                "      crf: 35\n"
+                "      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "long-smoke.mp4"
+            result = run_render("long-smoke", project_dir=project, config_path=config, output_path=output)
+            probe = subprocess.run(
+                [
+                    shutil.which("ffprobe"), "-v", "error", "-count_frames",
+                    "-show_entries", "stream=codec_name,nb_read_frames,r_frame_rate,duration",
+                    "-of", "json", str(output),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            stream = next(item for item in json.loads(probe.stdout)["streams"] if item["codec_type"] == "video")
+            self.assertEqual(stream["codec_name"], "h264")
+            self.assertEqual(int(stream["nb_read_frames"]), result["total_frames"])
+            self.assertEqual(stream["r_frame_rate"], "10/1")
+            self.assertAlmostEqual(float(stream["duration"]), result["total_frames"] / 10, delta=1e-6)
 
 
 if __name__ == "__main__":

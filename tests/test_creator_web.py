@@ -323,6 +323,29 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("narrator_mode".encode(), body)
 
+    def test_video_encoder_persists_and_legacy_state_defaults_to_auto(self):
+        self.write_json("creator_state.json", {"schema_version": "creator-state-v1", "state": {"title": "Trip"}})
+        self.assertEqual(self.app.project(self.project_id)["state"]["video_encoder"], "auto")
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/state", data={"video_encoder": "libx264"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["video_encoder"], "libx264")
+        saved_state = json.loads((self.project / "creator_state.json").read_text(encoding="utf-8"))["state"]
+        self.assertEqual(saved_state["video_encoder"], "libx264")
+        config = (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
+        self.assertIn("video_encoder: libx264", config)
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/state", data={"video_encoder": "h264_qsv"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["state"]["video_encoder"], "h264_qsv")
+        self.assertIn("video_encoder: h264_qsv", (self.project / "creator_render_config.yaml").read_text(encoding="utf-8"))
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/state", data={"video_encoder": "bad"}
+        )
+        self.assertEqual(status, 400)
+
     def test_project_creation_is_backgrounded_and_originals_remain_read_only(self):
         source = self.root / "source"
         source.mkdir()
