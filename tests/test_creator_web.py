@@ -1117,8 +1117,8 @@ class CreatorWebTests(unittest.TestCase):
             "videoOnlyFields", "updateVideoSceneCard(operation.index)",
             'querySelector(".video-clip-from")', 'querySelector(".video-clip-to")',
             "video-selected-span", "video-audio-select", "refreshFilmSummary()",
-            "Okno w oknie", "visual.requestPictureInPicture()", "document.exitPictureInPicture()",
-            "skipClipEndPauseUntilSeek", "Koniec musi być późniejszy niż początek",
+            "Okno w oknie", "lightboxPipButton", "video.requestPictureInPicture()", "document.exitPictureInPicture()",
+            'addEventListener("play"', "skipClipEndPauseUntilSeek", "Koniec musi być późniejszy niż początek",
         ):
             self.assertIn(marker, html)
         self.assertIn("Otwórz w systemowej przeglądarce zdjęć", html)
