@@ -669,7 +669,7 @@ class CreatorApp:
             raise ValueError("Nieprawidłowy identyfikator oryginalnego pliku.")
         _folder, manifest, _moments = self._project_photos(project_id)
         media = next((item for item in manifest["photos"] if item.get("photo_id") == photo_id), None)
-        if not media or not isinstance(media.get("relative_path"), str):
+        if not media or media.get("media_type", "photo") not in {"photo", "video"} or not isinstance(media.get("relative_path"), str):
             raise FileNotFoundError("Nie znaleziono oryginalnego pliku.")
         source_value = manifest.get("source_root")
         if not isinstance(source_value, str) or not source_value:
@@ -705,14 +705,26 @@ class CreatorApp:
             raise ValueError("Wskazany oryginalny plik jest wideo.")
         return path
 
+    def open_original_media(self, project_id: str, photo_id: str) -> None:
+        target = self.original_media_path(project_id, photo_id)
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            if sys.platform == "win32":
+                message = f"Nie udało się otworzyć pliku w domyślnej aplikacji systemu — sprawdź skojarzenie plików {target.suffix or 'dla tego pliku'} w Windows."
+            else:
+                message = "Nie udało się otworzyć pliku w domyślnej aplikacji systemu. Sprawdź, czy plik jest dostępny i czy zainstalowano aplikację obsługującą jego format."
+            raise OSError(message) from exc
+
     def open_original_photo(self, project_id: str, photo_id: str) -> None:
-        target = self.original_photo_path(project_id, photo_id)
-        if sys.platform == "win32":
-            os.startfile(str(target))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        """Backward-compatible photo-only entry point."""
+        self.original_photo_path(project_id, photo_id)
+        self.open_original_media(project_id, photo_id)
 
     def _resolve_used_photo_ids(
         self,
@@ -2053,7 +2065,7 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = {"opened": True}
                 elif re.fullmatch(r"/api/projects/[^/]+/open-original", path):
                     project_id = path.split("/")[3]
-                    app.open_original_photo(project_id, data.get("photo_id", ""))
+                    app.open_original_media(project_id, data.get("photo_id", ""))
                     result = {"opened": True}
                 elif re.fullmatch(r"/api/project/[^/]+/open-(video|folder)", path):
                     parts = path.strip("/").split("/")

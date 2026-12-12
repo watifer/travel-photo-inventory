@@ -1110,15 +1110,54 @@ class CreatorWebTests(unittest.TestCase):
         self.assertRegex(script, r"function\s+closePhotoLightbox\s*\(")
         for marker in ("lightboxPrimaryAction", "lightboxSecondaryAction", "replaceAlternative", "addPhotoToStoryboard"):
             self.assertIn(marker, script)
+        for marker in (
+            'id="lightboxVideo"', 'controls', 'preload="metadata"',
+            "media.media_type === \"video\"", "Otwórz w systemowym odtwarzaczu",
+            "lightboxVideo.pause()", 'removeAttribute("src")',
+            "videoOnlyFields", "updateVideoSceneCard(operation.index)",
+            'querySelector(".video-clip-from")', 'querySelector(".video-clip-to")',
+            "video-selected-span", "video-audio-select", "refreshFilmSummary()",
+            "Okno w oknie", "visual.requestPictureInPicture()", "document.exitPictureInPicture()",
+            "skipClipEndPauseUntilSeek", "Koniec musi być późniejszy niż początek",
+        ):
+            self.assertIn(marker, html)
+        self.assertIn("Otwórz w systemowej przeglądarce zdjęć", html)
+        self.assertIn(compact('if (updateInPlace) updateVideoSceneCard(operation.index); else renderEditor(project.storyboard);'), compact(script))
+        update_helper = re.search(r"function updateVideoSceneCard\(index\) \{(.*?)\n      \}", script, re.S)
+        self.assertIsNotNone(update_helper)
+        self.assertNotIn("renderEditor", update_helper.group(1))
+        self.assertNotIn("innerHTML", update_helper.group(1))
         self.assertIn("scroll-margin-top: 92px", html)
 
     def test_original_photo_path_and_system_open_endpoint(self):
         path = self.app.original_photo_path(self.project_id, self.ids[0])
         self.assertEqual(path, (self.root / "photos" / "day" / "0.jpg").resolve())
-        with patch.object(self.app, "open_original_photo") as open_photo:
+        with patch.object(self.app, "open_original_media") as open_media:
             status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": self.ids[1]})
         self.assertEqual(status, 200)
-        open_photo.assert_called_once_with(self.project_id, self.ids[1])
+        open_media.assert_called_once_with(self.project_id, self.ids[1])
+
+    def test_system_open_accepts_video_and_reports_launcher_oserror(self):
+        video_id, video_path = self._add_video_media()
+        self.assertEqual(self.app.original_media_path(self.project_id, video_id), video_path.resolve())
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch("photo_inventory.creator_web.os.startfile", create=True) as launcher:
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": video_id})
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        launcher.assert_called_once_with(str(video_path.resolve()))
+
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch(
+            "photo_inventory.creator_web.os.startfile", create=True, side_effect=OSError("no association")
+        ):
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": video_id})
+        self.assertEqual(status, 400)
+        self.assertIn("sprawdź skojarzenie plików .mp4 w Windows", json.loads(body)["error"])
+
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        next(item for item in manifest["photos"] if item["photo_id"] == video_id)["relative_path"] = "../outside.mp4"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "ścieżka"):
+            self.app.original_media_path(self.project_id, video_id)
 
     def test_active_project_job_blocks_edits_and_parallel_api_jobs_with_409(self):
         gate = threading.Event()
