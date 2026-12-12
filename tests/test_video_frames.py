@@ -51,6 +51,9 @@ class VideoFramesOfflineTests(unittest.TestCase):
             payload = build_video_contact_sheet([frame])
         self.assertTrue(payload.startswith(b"\xff\xd8"))
         self.assertLess(len(payload), 100_000)
+        from io import BytesIO
+        with Image.open(BytesIO(payload)) as sheet:
+            self.assertLessEqual(sheet.width, 1024)
         with self.assertRaises(ValueError):
             build_video_contact_sheet([])
 

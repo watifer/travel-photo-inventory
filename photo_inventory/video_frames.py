@@ -130,7 +130,7 @@ def build_video_contact_sheet(
     frames: Sequence[Any],
     *,
     tile_height: int = 416,
-    tile_width: int = 448,
+    tile_width: int = 336,
     separator: int = 6,
 ) -> bytes:
     """Build a compact, EXIF-free horizontal JPEG sheet for Gemini Vision only."""

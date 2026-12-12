@@ -1318,19 +1318,21 @@ class AiPipelineTests(unittest.TestCase):
 
 
     def test_video_describe_uses_gemini_sheet_metadata_and_resumes_incrementally(self):
-        photo_ids = self.write_project(1)
-        video_id = "abcdef123456"
+        self.write_project(1)
+        video_ids = ["abcdef123456", "abcdef123457", "abcdef123458", "abcdef123459"]
         source = self.root / "video-source"
         source.mkdir()
-        (source / "trip.mp4").write_bytes(b"offline fake media")
-        _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
         manifest_path = self.project / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["source_root"] = str(source)
-        manifest["photos"].append({
-            **_photo(video_id, index=2), "relative_path": "trip.mp4", "media_type": "video",
-            "duration_s": 12.5, "has_audio": True,
-        })
+        for index, video_id in enumerate(video_ids):
+            relative = f"trip-{index}.mp4"
+            (source / relative).write_bytes(b"offline fake media")
+            _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+            manifest["photos"].append({
+                **_photo(video_id, index=index + 2), "relative_path": relative, "media_type": "video",
+                "duration_s": 12.5 + index, "has_audio": True,
+            })
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
         with patch("photo_inventory.ai.pipeline._video_contact_sheet_bytes", return_value=b"synthetic-contact-sheet") as sheet, patch(
@@ -1341,19 +1343,18 @@ class AiPipelineTests(unittest.TestCase):
                 max_vision_photos=5, include_videos=True, execute=True, client=fake,
                 sleep=lambda _delay: None, stream=io.StringIO(),
             )
-            self.assertEqual(result["completed_count"], 2)
-            sheet.assert_called_once()
+            self.assertEqual(result["completed_count"], 5)
+            self.assertEqual(sheet.call_count, 4, "unused photo-selection seats are deterministically recovered for video candidates")
             payloads = [
                 json.loads(part.text.removeprefix("PHOTO_METADATA "))
                 for part in fake.models.calls[0]["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
-            video_metadata = next(item for item in payloads if item["photo_id"] == video_id)
-            self.assertEqual(video_metadata["media_type"], "video")
-            self.assertEqual(video_metadata["duration_s"], 12.5)
-            self.assertTrue(video_metadata["has_audio"])
+            video_metadata = [item for item in payloads if item["photo_id"] in video_ids]
+            self.assertEqual({item["photo_id"] for item in video_metadata}, set(video_ids))
+            self.assertTrue(all(item["media_type"] == "video" and item["has_audio"] for item in video_metadata))
             notes = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
-            self.assertIn(video_id, [item["photo_id"] for item in notes["photos"]])
+            self.assertTrue(set(video_ids).issubset({item["photo_id"] for item in notes["photos"]}))
             calls = len(fake.models.calls)
             resumed = run_describe(
                 "test-project", config_path=self.config, project_dir=self.project,
@@ -1363,6 +1364,20 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(resumed["api_calls"], 0)
             self.assertEqual(len(fake.models.calls), calls)
 
+    def test_unavailable_video_without_project_thumbnail_is_skipped_not_uploaded(self):
+        self.write_project(1)
+        video_id = "abcdef123456"
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"] = [{**_photo(video_id, index=2), "relative_path": "missing.mp4", "media_type": "video", "duration_s": 15.0}]
+        manifest["source_root"] = str(self.root / "missing-source")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (self.project / "previews" / f"{video_id}.jpg").unlink(missing_ok=True)
+        fake = FakeClient(lambda _kwargs, _call: self.fail("unavailable media must not reach Gemini"))
+        result = run_describe("test-project", config_path=self.config, project_dir=self.project,
+                              include_videos=True, execute=True, client=fake, stream=io.StringIO())
+        self.assertEqual(result["api_calls"], 0)
+        self.assertEqual(fake.models.calls, [])
 
     def test_storyboard_video_cuts_allow_repeated_ids_and_scene_refs_are_transient(self):
         video_id = "abcdef123456"

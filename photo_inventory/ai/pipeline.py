@@ -155,7 +155,17 @@ def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]], *, includ
     moments = _load_moments(project_dir / "moments.json", photos)
     selected_ids = moments.get("vision_photo_ids")
     if not isinstance(selected_ids, list) or not selected_ids:
-        return [photo for photo in photos if include_videos or photo.get("media_type", "photo") != "video"]
+        described_video_ids: set[str] = set()
+        if include_videos:
+            try:
+                document = json.loads((project_dir / "vision_notes.json").read_text(encoding="utf-8"))
+                described_video_ids = {
+                    item.get("photo_id") for item in document.get("photos", [])
+                    if isinstance(item, dict) and item.get("media_type") == "video" and isinstance(item.get("photo_id"), str)
+                } if isinstance(document, dict) else set()
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                pass
+        return [photo for photo in photos if photo.get("media_type", "photo") != "video" or photo.get("photo_id") in described_video_ids]
     by_id = {photo["photo_id"]: photo for photo in photos}
     if any(not isinstance(photo_id, str) for photo_id in selected_ids) or len(selected_ids) != len(set(selected_ids)):
         raise AiError("moments.json zawiera powtórzone lub nieprawidłowe ID zdjęć do Vision AI.")
@@ -215,9 +225,15 @@ def _preview_path(project_dir: Path, photo: dict[str, Any]) -> Path:
 
 
 def _ready_photos(project_dir: Path, photos: list[dict[str, Any]], manifest: dict[str, Any] | None = None) -> None:
+    def preview_ready(photo: dict[str, Any]) -> bool:
+        try:
+            path = _preview_path(project_dir, photo)
+            return photo.get("preview_status") == "ready" and path.is_file()
+        except (AiError, OSError):
+            return False
     unavailable = [
         photo for photo in photos
-        if (photo.get("preview_status") != "ready" or not _preview_path(project_dir, photo).is_file())
+        if not preview_ready(photo)
         and not (photo.get("media_type") == "video" and manifest and _source_media_path(project_dir, manifest, photo) is not None)
     ]
     if unavailable:
@@ -328,7 +344,10 @@ def _video_contact_sheet_bytes(project_dir: Path, manifest: dict[str, Any], phot
     from ..video_frames import build_video_contact_sheet, extract_video_keyframes
     import shutil
     source = _source_media_path(project_dir, manifest, photo)
-    thumb = _preview_path(project_dir, photo)
+    try:
+        thumb = _preview_path(project_dir, photo)
+    except AiError:
+        thumb = None
     frames, _warning = extract_video_keyframes(
         source, float(photo.get("duration_s") or 0), shutil.which("ffmpeg"), fallback_thumb_path=thumb,
     )
@@ -491,6 +510,7 @@ def run_describe(
             embeddings = None
     by_id = by_all_id
     explicit_photo_ids = photo_ids is not None
+    video_slot_count = 0
     if explicit_photo_ids:
         if not isinstance(photo_ids, list) or len(photo_ids) > 5000 or any(
             not isinstance(photo_id, str) or photo_id not in by_id for photo_id in photo_ids
@@ -519,7 +539,8 @@ def run_describe(
         selected_videos: list[dict[str, Any]] = []
         if video_budget:
             ordered_videos = sorted(videos, key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]))
-            count = min(len(ordered_videos), max(video_budget, total_budget - len(selected)))
+            count = min(len(ordered_videos), 8, max(video_budget, total_budget - len(selected)))
+            video_slot_count = count
             # Evenly spread the deterministic sample through the time/path-sorted clips.
             indexes = sorted({min(len(ordered_videos) - 1, int((index + 0.5) * len(ordered_videos) / count)) for index in range(count)})
             selected_videos = [ordered_videos[index] for index in indexes]
@@ -538,14 +559,25 @@ def run_describe(
         except (AiError, OSError):
             return False
     selected = [photo for photo in selected if clip_available(photo)]
-    selection_photos = [photo for photo in selection_photos if clip_available(photo)]
-    if not selected:
-        raise AiError("Brak dostępnych zdjęć lub klipów do analizy Vision AI.")
+    if not explicit_photo_ids and video_slot_count:
+        selected_video_ids = {photo["photo_id"] for photo in selected if photo.get("media_type") == "video"}
+        selected_video_count = len(selected_video_ids)
+        ordered_videos = sorted(videos, key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]))
+        for candidate in ordered_videos:
+            if selected_video_count >= video_slot_count:
+                break
+            if candidate["photo_id"] in selected_video_ids or not clip_available(candidate):
+                continue
+            selected.append(candidate)
+            selected_video_ids.add(candidate["photo_id"])
+            selected_video_count += 1
+        selection_photos = list(selected)
+    else:
+        selection_photos = [photo for photo in selection_photos if clip_available(photo)]
     # Candidate selection balances moments; restore chronological context before
     # forming batches so each API request contains nearby dates together.
     selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
-    _set_vision_selection(moments, selection_photos, folder)
     _ready_photos(folder, selected, manifest)
     notes_path = folder / "vision_notes.json"
     all_known_ids = {photo["photo_id"] for photo in all_photos}
@@ -557,6 +589,23 @@ def run_describe(
     notes_for_save = dict(existing_notes)
     photos_for_save = all_photos
     pending = [photo for photo in selected if photo["photo_id"] not in completed]
+    video_sheets: dict[str, bytes] = {}
+    if execute:
+        failed_video_ids: set[str] = set()
+        for photo in pending:
+            if photo.get("media_type") != "video":
+                continue
+            sheet = _video_contact_sheet_bytes(folder, manifest, photo)
+            if sheet is None:
+                failed_video_ids.add(photo["photo_id"])
+                print(f"Pominięto klip {photo['photo_id']}: brak możliwych do odczytu klatek i miniatury.", file=output)
+            else:
+                video_sheets[photo["photo_id"]] = sheet
+        if failed_video_ids:
+            selected = [photo for photo in selected if photo["photo_id"] not in failed_video_ids]
+            selection_photos = [photo for photo in selection_photos if photo["photo_id"] not in failed_video_ids]
+            pending = [photo for photo in pending if photo["photo_id"] not in failed_video_ids]
+    _set_vision_selection(moments, selection_photos, folder)
     _print_describe_plan(
         project_id=slug,
         config=config,
@@ -598,7 +647,7 @@ def run_describe(
             metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
             image_bytes = (
-                _video_contact_sheet_bytes(folder, manifest, photo)
+                video_sheets.get(photo["photo_id"])
                 if photo.get("media_type") == "video"
                 else _read_preview_bytes(folder, photo)
             )
