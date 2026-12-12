@@ -1084,6 +1084,10 @@
               <div class="progress-bar" id="progressBar"></div>
             </div>
             <div class="status" id="taskStatus"></div>
+            <div id="aiVideoOptionField" class="field hidden">
+              <label><input id="aiIncludeVideos" type="checkbox" /> Pozwól AI wstawiać klipy wideo do scenariusza</label>
+              <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
+            </div>
             <div class="row">
               <button class="btn large" id="prepareBtn">
                 Przeanalizuj zdjęcia i zaproponuj pomysły</button
@@ -1357,6 +1361,13 @@
             object-fit: contain;
           "
         />
+        <video
+          id="lightboxVideo"
+          controls
+          preload="metadata"
+          class="hidden"
+          style="display:block;max-width:100%;max-height:62vh;margin:12px auto;object-fit:contain"
+        ></video>
         <div class="row">
           <button
             class="btn secondary hidden"
@@ -1366,7 +1377,9 @@
             class="btn secondary hidden"
             id="lightboxSecondaryAction"
           ></button
-          ><button class="btn secondary" id="openSystemPhoto">
+          ><button class="btn secondary hidden" id="lightboxPipButton" type="button">
+            Okno w oknie
+          </button><button class="btn secondary" id="openSystemPhoto">
             Otwórz w systemowej przeglądarce zdjęć
           </button>
         </div>
@@ -1375,6 +1388,7 @@
     <script>
       const TOKEN = __TOKEN__;
       let project = null,
+        aiVideoOptionTouched = false,
         selectedConcept = null,
         modelsJob = null,
         taskId = null,
@@ -1977,6 +1991,7 @@
           caption_style: $("captionStyle").value,
           video_encoder: $("videoEncoder").value,
           music_volume: normalizeMusicVolume($("musicVolume").value),
+          ...(aiVideoOptionTouched || project ? { ai_include_videos: $("aiIncludeVideos").checked } : {}),
           narration_mode: $("narrationMode").value,
           voice_id: $("voiceId").value,
           voice_speed: $("voiceSpeed").value,
@@ -2000,6 +2015,9 @@
         $("subtitle").value = s.subtitle || "";
         $("year").value = s.year || "";
         $("includeCredits").checked = s.include_credits !== false;
+        $("aiIncludeVideos").checked = s.ai_include_videos === true;
+        $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
+        aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
           "hidden",
           !$("includeCredits").checked,
@@ -2124,6 +2142,8 @@
         return () => (stopped = true);
       }
       $("newBtn").onclick = () => {
+        allPhotos = [];
+        $("aiVideoOptionField").classList.add("hidden");
         clearTransientMessages();
         resetTransientProjectUi();
         $("createBtn").classList.remove("hidden");
@@ -2143,6 +2163,8 @@
         $("creditPlaces").value = "";
         $("creditOther").value = "";
         $("includeCredits").checked = true;
+        $("aiIncludeVideos").checked = false;
+        aiVideoOptionTouched = false;
         $("includeCredits").dispatchEvent(new Event("change"));
         $("pace").value = "naturalne";
         $("focusPerson").value = "";
@@ -2311,6 +2333,7 @@
       );
       $("backToSettings").onclick = () => setStep(1);
       $("backToEditor").onclick = () => setStep(2);
+      $("aiIncludeVideos").onchange = () => { aiVideoOptionTouched = true; };
       $("saveProjectSettings").onclick = async () => {
         if (await persistProjectSettings()) setStep(2);
       };
@@ -2367,12 +2390,16 @@
         }
       };
       async function refreshProject() {
-        if (project)
+        if (project) {
           project = await api(
             "/api/project/" + encodeURIComponent(project.project_id),
             null,
             "GET",
           );
+          const mediaList = await api(`/api/project/${encodeURIComponent(project.project_id)}/photos`, null, "GET");
+          allPhotos = mediaList.photos || [];
+          $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
+        }
       }
       function showTaskButton(button, id, label) {
         const isRender = button.id === "renderBtn",
@@ -2646,6 +2673,62 @@
           title: $("storyboardTitle").value.trim(),
         });
 
+      function refreshFilmSummary() {
+        const scenes = project?.storyboard?.scenes || [];
+        let total = 0;
+        let titleCards = 0;
+        let videoCount = 0;
+        let activeVideoAudioCount = 0;
+        for (const scene of scenes) {
+          const isTitleCard = scene.scene_type === "title_card";
+          const isVideo = scene.scene_type === "video";
+          const media = isVideo ? allPhotos.find((item) => item.photo_id === scene.photo_id) || {} : {};
+          if (isTitleCard) titleCards += 1;
+          if (isVideo) {
+            videoCount += 1;
+            if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
+          }
+          total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
+        }
+        const count = scenes.length;
+        const sceneLabel = polishCount(count, "scena", "sceny", "scen");
+        const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
+        const videoLabel = polishCount(videoCount, "klip wideo", "klipy wideo", "klipów wideo");
+        const estimated = total + (project?.state?.include_credits ? 29 : 5) - count;
+        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
+        $("filmDuration").textContent = fmt(estimated);
+        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}, dźwięk w ${activeVideoAudioCount}` : ""} · ok. ${fmt(estimated)} · muzyka ${project?.state?.music_path ? "dodana" : "brak"} · napisy końcowe ${project?.state?.include_credits ? "włączone" : "wyłączone"}`;
+      }
+      function updateVideoSceneCard(index) {
+        const scene = project?.storyboard?.scenes?.[index];
+        const card = $("scenes").querySelector(`[data-scene-index="${index}"]`);
+        if (!scene || scene.scene_type !== "video" || !card) return;
+        const media = allPhotos.find((item) => item.photo_id === scene.photo_id) || {};
+        const start = Number(scene.clip_start_s) || 0;
+        const end = Number(scene.clip_end_s) || start;
+        const from = card.querySelector(".video-clip-from");
+        const to = card.querySelector(".video-clip-to");
+        const selectedSpan = card.querySelector(".video-selected-span");
+        const audio = card.querySelector(".video-audio-select");
+        if (from) from.value = formatVideoTime(start);
+        if (to) to.value = formatVideoTime(end);
+        if (selectedSpan) selectedSpan.textContent = `Wybrany fragment: ${formatVideoTime(end - start)} z ${formatVideoTime(media.duration_s)}`;
+        if (audio) audio.value = scene.video_audio === "on" && media.has_audio ? "on" : "muted";
+        refreshFilmSummary();
+      }
+      function bindPictureInPictureButton(video, button) {
+        button.hidden = !document.pictureInPictureEnabled;
+        button.onclick = async () => {
+          try {
+            if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
+            else await video.requestPictureInPicture();
+          } catch (error) {
+            showNotice(`Nie udało się otworzyć okna w oknie: ${error.message || "funkcja jest niedostępna"}`);
+          }
+        };
+        video.addEventListener("enterpictureinpicture", () => { button.textContent = "Zamknij okno w oknie"; });
+        video.addEventListener("leavepictureinpicture", () => { button.textContent = "Okno w oknie"; });
+      }
       function formatVideoTime(seconds) {
         const tenths = Math.max(0, Math.round((Number(seconds) || 0) * 10));
         const hours = Math.floor(tenths / 36000);
@@ -2712,9 +2795,6 @@
             visual.addEventListener("loadedmetadata", () => {
               visual.currentTime = Math.min(Number(scene.clip_start_s) || 0, Math.max(0, visual.duration - 0.05));
             }, { once: true });
-            visual.addEventListener("timeupdate", () => {
-              if (visual.currentTime >= Number(scene.clip_end_s) - 0.02) visual.pause();
-            });
           } else {
             visual = document.createElement("img");
             visual.className = "scene-thumb";
@@ -2759,6 +2839,7 @@
             const from = document.createElement("input");
             from.type = "text";
             from.inputMode = "decimal";
+            from.className = "video-clip-from";
             from.value = formatVideoTime(clipStart);
             from.setAttribute("aria-label", `Od Sceny ${i + 1}`);
             const toLabel = document.createElement("label");
@@ -2766,21 +2847,30 @@
             const to = document.createElement("input");
             to.type = "text";
             to.inputMode = "decimal";
+            to.className = "video-clip-to";
             to.value = formatVideoTime(clipEnd);
             to.setAttribute("aria-label", `Do Sceny ${i + 1}`);
+            const restoreRangeInputs = () => {
+              const current = project?.storyboard?.scenes?.[i] || scene;
+              from.value = formatVideoTime(current.clip_start_s);
+              to.value = formatVideoTime(current.clip_end_s);
+            };
             const commitRange = async () => {
               const startValue = parseVideoTime(from.value);
               const endValue = parseVideoTime(to.value);
-              if (!Number.isFinite(startValue) || !Number.isFinite(endValue) || startValue < 0 || endValue <= startValue || endValue > Number(media.duration_s)) {
+              if (Number.isFinite(startValue) && Number.isFinite(endValue) && endValue <= startValue) {
+                showNotice("Koniec musi być późniejszy niż początek");
+                restoreRangeInputs();
+                return;
+              }
+              if (!Number.isFinite(startValue) || !Number.isFinite(endValue) || startValue < 0 || endValue > Number(media.duration_s)) {
                 showNotice(`Zakres klipu musi mieścić się w 0–${formatVideoTime(media.duration_s)}.`);
-                from.value = formatVideoTime(clipStart);
-                to.value = formatVideoTime(clipEnd);
+                restoreRangeInputs();
                 return;
               }
               if (endValue - startValue < Math.min(1, Number(media.duration_s))) {
                 showNotice("Wybrany fragment jest krótszy niż minimalna długość klipu.");
-                from.value = formatVideoTime(clipStart);
-                to.value = formatVideoTime(clipEnd);
+                restoreRangeInputs();
                 return;
               }
               await editScene({ action: "update", index: i, clip_start_s: startValue, clip_end_s: endValue });
@@ -2795,9 +2885,21 @@
             const setStart = document.createElement("button");
             setStart.className = "btn secondary";
             setStart.textContent = "Ustaw początek z podglądu";
-            setStart.onclick = () => {
-              from.value = formatVideoTime(visual.currentTime || 0);
-              commitRange();
+            setStart.onclick = async () => {
+              const duration = Number(media.duration_s) || Number(visual.duration) || 0;
+              const minLength = Math.min(1, duration);
+              let startValue = Math.max(0, Math.min(visual.currentTime || 0, Math.max(0, duration - minLength)));
+              let endValue = parseVideoTime(to.value);
+              if (startValue >= endValue) {
+                endValue = Math.min(duration, startValue + Math.max(minLength, Number(project.video_default_clip_s) || 5));
+                if (endValue <= startValue) {
+                  startValue = Math.max(0, duration - minLength);
+                  endValue = duration;
+                }
+              }
+              from.value = formatVideoTime(startValue);
+              to.value = formatVideoTime(endValue);
+              await commitRange();
             };
             const setEnd = document.createElement("button");
             setEnd.className = "btn secondary";
@@ -2806,7 +2908,12 @@
               to.value = formatVideoTime(visual.currentTime || 0);
               commitRange();
             };
-            previewButtons.append(setStart, setEnd);
+            const pipButton = document.createElement("button");
+            pipButton.className = "btn secondary video-pip-button";
+            pipButton.type = "button";
+            pipButton.textContent = "Okno w oknie";
+            bindPictureInPictureButton(visual, pipButton);
+            previewButtons.append(setStart, setEnd, pipButton);
             const selectedSpan = document.createElement("div");
             selectedSpan.className = "muted video-selected-span";
             selectedSpan.textContent = `Wybrany fragment: ${formatVideoTime(clipEnd - clipStart)} z ${formatVideoTime(media.duration_s)}`;
@@ -2814,6 +2921,7 @@
             audioLabel.className = "video-audio-toggle";
             audioLabel.textContent = "Dźwięk z wideo ";
             const audio = document.createElement("select");
+            audio.className = "video-audio-select";
             audio.innerHTML = '<option value="muted">Wyciszony (gra tylko muzyka)</option><option value="on">Włączony (muzyka lekko się ścisza)</option>';
             audio.value = scene.video_audio === "on" && media.has_audio ? "on" : "muted";
             audio.disabled = !media.has_audio;
@@ -2866,14 +2974,7 @@
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
         });
-        const count = storyboard.scenes.length;
-        const sceneLabel = polishCount(count, "scena", "sceny", "scen");
-        const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
-        const videoLabel = polishCount(videoCount, "klip wideo", "klipy wideo", "klipów wideo");
-        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
-        const estimated = total + (project.state.include_credits ? 29 : 5) - count;
-        $("filmDuration").textContent = fmt(estimated);
-        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}, dźwięk w ${activeVideoAudioCount}` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+        refreshFilmSummary();
       }
       function makeSceneAction(text, action, index, scene = null) {
         const button = document.createElement("button");
@@ -2902,6 +3003,11 @@
         return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, "0")}`;
       }
       async function editScene(operation) {
+        const targetScene = project?.storyboard?.scenes?.[operation.index];
+        const videoOnlyFields = new Set(["action", "index", "clip_start_s", "clip_end_s", "video_audio"]);
+        const updateInPlace = operation.action === "update" && targetScene?.scene_type === "video" &&
+          Object.keys(operation).every((key) => videoOnlyFields.has(key)) &&
+          Object.keys(operation).some((key) => ["clip_start_s", "clip_end_s", "video_audio"].includes(key));
         if (sceneEditInFlight) {
           toast(
             "Trwa zapisywanie poprzedniej zmiany sceny. Spróbuj ponownie za chwilę.",
@@ -2916,7 +3022,8 @@
             operation,
           );
           project.storyboard = r.storyboard;
-          renderEditor(project.storyboard);
+          if (updateInPlace) updateVideoSceneCard(operation.index);
+          else renderEditor(project.storyboard);
           return r;
         } catch (e) {
           humanError(e);
@@ -2940,7 +3047,8 @@
         return `Wstaw poniżej (po scenie ${index + 1})`;
       }
       async function replaceAlternative(photo, index, fromLightbox = false, allowUsed = false) {
-        const used = sceneNumberForPhoto(photo.photo_id, index);
+        const isVideo = photo.media_type === "video";
+        const used = isVideo ? null : sceneNumberForPhoto(photo.photo_id, index);
         if (used && !allowUsed) {
           toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
           return;
@@ -2952,9 +3060,10 @@
         const keepPanel = !!oldCard?.querySelector(".alt-panel");
         const anchorTop = oldCard?.getBoundingClientRect().top ?? null;
         const result = await editScene({
-          action: "replace",
+          action: isVideo ? "replace-video" : "replace",
           index,
           photo_id: photo.photo_id,
+          ...(isVideo ? { clip_start_s: 0, clip_end_s: Math.min(Number(photo.duration_s), Number(project.video_default_clip_s) || 5), video_audio: "muted" } : {}),
           allow_duplicate: allowUsed,
         });
         if (!result) return;
@@ -2983,7 +3092,8 @@
       function makeAlternativeCard(photo, index, kind, allowUsed = false) {
         const item = document.createElement("div");
         item.className = `alt ${kind}`;
-        const used = sceneNumberForPhoto(photo.photo_id, index);
+        const isVideo = photo.media_type === "video";
+        const used = isVideo ? null : sceneNumberForPhoto(photo.photo_id, index);
         const blockedByUse = !!used && !allowUsed;
         const img = document.createElement("img");
         setImage(img, photo.thumb_url);
@@ -2996,12 +3106,12 @@
             ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
             : {
                 primary: {
-                  label: "Podmień to zdjęcie",
+                  label: isVideo ? "Podmień scenę klipem wideo" : "Podmień to zdjęcie",
                   run: () => replaceAlternative(photo, index, true, !!used),
                 },
                 secondary: {
-                  label: insertBelowLabel(index),
-                  run: () => addPhotoToStoryboard(photo, index, !!used),
+                  label: isVideo ? insertBelowLabel(index) + " · klip" : insertBelowLabel(index),
+                  run: () => isVideo ? addVideoToStoryboard(photo, index) : addPhotoToStoryboard(photo, index, !!used),
                 },
               };
           openLightbox(photo.photo_id, photo.relative_path, actions);
@@ -3009,6 +3119,12 @@
         const label = document.createElement("div");
         label.textContent = photo.relative_path;
         item.append(img, label);
+        if (isVideo) {
+          const badge = document.createElement("span");
+          badge.className = "video-media-badge";
+          badge.textContent = `WIDEO · ${formatVideoTime(photo.duration_s)}`;
+          item.append(badge);
+        }
         if (used) {
           const badge = document.createElement("span");
           badge.className = "alt-badge";
@@ -3017,7 +3133,7 @@
         }
         const replace = document.createElement("button");
         replace.className = "btn secondary";
-        replace.textContent = "Podmień to zdjęcie";
+        replace.textContent = isVideo ? "Podmień scenę klipem wideo" : "Podmień to zdjęcie";
         replace.disabled = blockedByUse;
         replace.dataset.conflictDisabled = blockedByUse ? "true" : "false";
         replace.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
@@ -3028,14 +3144,15 @@
         };
         const add = document.createElement("button");
         add.className = "btn secondary";
-        add.textContent = insertBelowLabel(index);
+        add.textContent = isVideo ? insertBelowLabel(index) + " · klip" : insertBelowLabel(index);
         add.disabled = blockedByUse;
         add.dataset.conflictDisabled = blockedByUse ? "true" : "false";
         add.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         add.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          addPhotoToStoryboard(photo, index, !!used);
+          if (isVideo) addVideoToStoryboard(photo, index);
+          else addPhotoToStoryboard(photo, index, !!used);
         };
         item.append(replace, add);
         return item;
@@ -3357,18 +3474,19 @@
         img.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          if (isVideo) addVideoToStoryboard(photo);
-          else openLightbox(
+          openLightbox(
             photo.photo_id,
             photo.relative_path,
-            blockedByUse
-              ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
-              : {
-                  primary: {
-                    label: "Dodaj do filmu",
-                    run: () => addPhotoToStoryboard(photo, null, !!used),
+            isVideo
+              ? { primary: { label: "Dodaj klip wideo", run: () => addVideoToStoryboard(photo) } }
+              : blockedByUse
+                ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
+                : {
+                    primary: {
+                      label: "Dodaj do filmu",
+                      run: () => addPhotoToStoryboard(photo, null, !!used),
+                    },
                   },
-                },
           );
         };
         const label = document.createElement("div");
@@ -3618,6 +3736,16 @@
       }
       function closePhotoLightbox() {
         clearTransientMessages();
+        const lightboxVideo = $("lightboxVideo");
+        if (document.pictureInPictureElement === lightboxVideo) document.exitPictureInPicture().catch(() => {});
+        $("lightboxPipButton").classList.add("hidden");
+        $("lightboxPipButton").textContent = "Okno w oknie";
+        lightboxVideo.pause();
+        lightboxVideo.removeAttribute("src");
+        lightboxVideo.removeAttribute("poster");
+        lightboxVideo.load();
+        lightboxVideo.classList.add("hidden");
+        $("lightboxImage").classList.remove("hidden");
         $("photoLightbox").classList.add("hidden");
         lightboxPhotoId = null;
         lightboxPrimaryHandler = null;
@@ -3644,17 +3772,36 @@
       });
       async function openLightbox(photoId, label, actions = null) {
         clearTransientMessages();
+        const lightboxVideo = $("lightboxVideo");
+        lightboxVideo.pause();
+        lightboxVideo.removeAttribute("src");
+        lightboxVideo.removeAttribute("poster");
+        lightboxVideo.load();
         lightboxPhotoId = photoId;
         lightboxPrimaryHandler = actions?.primary?.run || null;
         lightboxSecondaryHandler = actions?.secondary?.run || null;
+        const media = allPhotos.find((item) => item.photo_id === photoId) || {};
+        const pipButton = $("lightboxPipButton");
+        pipButton.classList.toggle("hidden", media.media_type !== "video" || !document.pictureInPictureEnabled);
+        pipButton.textContent = "Okno w oknie";
+        const mediaUrl = "/api/projects/" + encodeURIComponent(project.project_id) + "/original/" + encodeURIComponent(photoId);
         $("lightboxTitle").textContent = label
           ? `Podgląd · ${label}`
           : "Podgląd zdjęcia";
-        $("lightboxImage").src =
-          "/api/projects/" +
-          encodeURIComponent(project.project_id) +
-          "/original/" +
-          encodeURIComponent(photoId);
+        if (media.media_type === "video") {
+          $("lightboxImage").removeAttribute("src");
+          $("lightboxImage").classList.add("hidden");
+          lightboxVideo.poster = media.thumb_url || `/api/projects/${encodeURIComponent(project.project_id)}/preview/${encodeURIComponent(photoId)}`;
+          lightboxVideo.src = mediaUrl;
+          lightboxVideo.classList.remove("hidden");
+        } else {
+          lightboxVideo.classList.add("hidden");
+          $("lightboxImage").classList.remove("hidden");
+          $("lightboxImage").src = mediaUrl;
+        }
+        $("openSystemPhoto").textContent = media.media_type === "video"
+          ? "Otwórz w systemowym odtwarzaczu"
+          : "Otwórz w systemowej przeglądarce zdjęć";
         configureLightboxAction(
           "lightboxPrimaryAction",
           actions?.primary,
@@ -3667,9 +3814,11 @@
         );
         $("photoLightbox").classList.remove("hidden");
       }
+      bindPictureInPictureButton($("lightboxVideo"), $("lightboxPipButton"));
       $("openSystemPhoto").onclick = async (event) => {
         event.preventDefault();
         event.stopPropagation();
+        const media = allPhotos.find((item) => item.photo_id === lightboxPhotoId) || {};
         try {
           await api(
             "/api/projects/" +
@@ -3677,9 +3826,12 @@
               "/open-original",
             { photo_id: lightboxPhotoId },
           );
-          toast("Otworzono oryginalne zdjęcie w systemowej przeglądarce.");
+          toast(media.media_type === "video"
+            ? "Otworzono klip w systemowym odtwarzaczu."
+            : "Otworzono oryginalne zdjęcie w systemowej przeglądarce.");
         } catch (e) {
           humanError(e);
+          toast(`Nie udało się otworzyć pliku: ${e.message || "błąd serwera"}`);
         }
       };
       $("backConcepts").onclick = async () => {
@@ -3770,6 +3922,8 @@
       $("homeBtn").onclick = async () => {
         clearTransientMessages();
         project = null;
+        allPhotos = [];
+        $("aiVideoOptionField").classList.add("hidden");
         resetTransientProjectUi();
         $("landing").append($("newForm"));
         $("newForm").classList.add("hidden");

@@ -409,6 +409,21 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual([card["similarity"] for card in cards], [0.4, 0.34])
         self.assertNotIn(ids[4], [card["photo_id"] for card in cards], "Matching filename and tags cannot admit a visually poor image")
 
+    def test_video_search_cards_expose_media_metadata_for_badges(self):
+        photo_id, video_id = "111111111111", "abcdef123456"
+        by_id = {
+            photo_id: {"photo_id": photo_id, "relative_path": "base.jpg"},
+            video_id: {"photo_id": video_id, "relative_path": "street.mp4", "media_type": "video", "duration_s": 73.4, "has_audio": True},
+        }
+        result = rank_alternatives(
+            self.project_id, photo_id, self.project, by_id, {"episodes": []}, "",
+            embeddings={photo_id: [1.0, 0.0], video_id: [0.99, 0.1]},
+        )
+        self.assertEqual(len(result["similar"]), 1)
+        card = result["similar"][0]
+        self.assertEqual((card["media_type"], card["duration_s"], card["has_audio"]), ("video", 73.4, True))
+        self.assertTrue(card["thumb_url"].endswith(video_id))
+
     def test_vision_index_cli_accepts_project_id_and_matching_modes_are_precise(self):
         output = io.StringIO()
         with patch("photo_inventory.vision_index.build_project_index", return_value={"indexed_count": 2}) as build:
@@ -499,6 +514,27 @@ class CreatorWebTests(unittest.TestCase):
         ]})
         response = self.app.alternatives(self.project_id, self.ids[0])
         self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
+
+    def test_ai_video_preference_persists_and_legacy_default_is_derived_once(self):
+        state_path = self.project / "creator_state.json"
+        document = json.loads(state_path.read_text(encoding="utf-8"))
+        document["state"].pop("ai_include_videos", None)
+        state_path.write_text(json.dumps(document), encoding="utf-8")
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"].append({"photo_id": "abcdef123456", "media_type": "video"})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertTrue(self.app._state(self.project)["ai_include_videos"], "legacy projects derive the default when no choice is saved")
+        saved = self.app.save_project_state(self.project_id, {"ai_include_videos": False})
+        self.assertFalse(saved["ai_include_videos"])
+        manifest["photos"] = [item for item in manifest["photos"] if item.get("media_type") != "video"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertFalse(self.app._state(self.project)["ai_include_videos"])
+        manifest["photos"].append({"photo_id": "abcdef123456", "media_type": "video"})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertFalse(self.app._state(self.project)["ai_include_videos"], "rescan/reopen must preserve an explicitly saved false")
+        with self.assertRaises(ValueError):
+            self.app.save_project_state(self.project_id, {"ai_include_videos": "yes"})
 
     def test_narration_options_default_save_restore_and_write_into_project_render_config(self):
         state = self.app._state(self.project)
@@ -621,6 +657,7 @@ class CreatorWebTests(unittest.TestCase):
             "project-month-group", "source-path-button", "Zamknij komunikat",
             "Wszystkie", "Zdjęcia", "Wideo", "WIDEO ·",
             "Ustaw początek z podglądu", "Ustaw koniec z podglądu",
+            "aiIncludeVideos", "Pozwól AI wstawiać klipy wideo do scenariusza", "AI dobierze wstępne fragmenty na podstawie 3 klatek", "Podmień scenę klipem wideo",
             "+ Kolejny fragment", "Dźwięk z wideo", "Plik nie ma ścieżki dźwiękowej",
             "storyboard-warning", "Film można renderować mimo tej uwagi.",
         ):
@@ -631,7 +668,7 @@ class CreatorWebTests(unittest.TestCase):
             "busyLockState", "polishCount", "plansze", "sceny", "group_key",
             "open-source-folder", "resetTransientProjectUi", "clearTransientMessages",
             "feedbackText", "scene-video-preview", "visual.controls = true",
-            "parseVideoTime", "formatVideoTime", "mediaFilter", "video_audio", "addVideoToStoryboard",
+            "parseVideoTime", "formatVideoTime", "mediaFilter", "video_audio", "addVideoToStoryboard", "replace-video",
         ):
             self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
@@ -1073,15 +1110,57 @@ class CreatorWebTests(unittest.TestCase):
         self.assertRegex(script, r"function\s+closePhotoLightbox\s*\(")
         for marker in ("lightboxPrimaryAction", "lightboxSecondaryAction", "replaceAlternative", "addPhotoToStoryboard"):
             self.assertIn(marker, script)
+        for marker in (
+            'id="lightboxVideo"', 'controls', 'preload="metadata"',
+            "media.media_type === \"video\"", "Otwórz w systemowym odtwarzaczu",
+            "lightboxVideo.pause()", 'removeAttribute("src")',
+            "videoOnlyFields", "updateVideoSceneCard(operation.index)",
+            'querySelector(".video-clip-from")', 'querySelector(".video-clip-to")',
+            "video-selected-span", "video-audio-select", "refreshFilmSummary()",
+            "Okno w oknie", "lightboxPipButton", "video.requestPictureInPicture()", "document.exitPictureInPicture()",
+            "Koniec musi być późniejszy niż początek",
+        ):
+            self.assertIn(marker, html)
+        self.assertIn("Otwórz w systemowej przeglądarce zdjęć", html)
+        self.assertIn(compact('if (updateInPlace) updateVideoSceneCard(operation.index); else renderEditor(project.storyboard);'), compact(script))
+        self.assertNotIn('visual.addEventListener("timeupdate"', script)
+        self.assertNotIn('visual.addEventListener("play"', script)
+        self.assertIn('visual.addEventListener("loadedmetadata"', script)
+        update_helper = re.search(r"function updateVideoSceneCard\(index\) \{(.*?)\n      \}", script, re.S)
+        self.assertIsNotNone(update_helper)
+        self.assertNotIn("renderEditor", update_helper.group(1))
+        self.assertNotIn("innerHTML", update_helper.group(1))
         self.assertIn("scroll-margin-top: 92px", html)
 
     def test_original_photo_path_and_system_open_endpoint(self):
         path = self.app.original_photo_path(self.project_id, self.ids[0])
         self.assertEqual(path, (self.root / "photos" / "day" / "0.jpg").resolve())
-        with patch.object(self.app, "open_original_photo") as open_photo:
+        with patch.object(self.app, "open_original_media") as open_media:
             status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": self.ids[1]})
         self.assertEqual(status, 200)
-        open_photo.assert_called_once_with(self.project_id, self.ids[1])
+        open_media.assert_called_once_with(self.project_id, self.ids[1])
+
+    def test_system_open_accepts_video_and_reports_launcher_oserror(self):
+        video_id, video_path = self._add_video_media()
+        self.assertEqual(self.app.original_media_path(self.project_id, video_id), video_path.resolve())
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch("photo_inventory.creator_web.os.startfile", create=True) as launcher:
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": video_id})
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        launcher.assert_called_once_with(str(video_path.resolve()))
+
+        with patch("photo_inventory.creator_web.sys.platform", "win32"), patch(
+            "photo_inventory.creator_web.os.startfile", create=True, side_effect=OSError("no association")
+        ):
+            status, _content_type, body = self.request(f"/api/projects/{self.project_id}/open-original", data={"photo_id": video_id})
+        self.assertEqual(status, 400)
+        self.assertIn("sprawdź skojarzenie plików .mp4 w Windows", json.loads(body)["error"])
+
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        next(item for item in manifest["photos"] if item["photo_id"] == video_id)["relative_path"] = "../outside.mp4"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "ścieżka"):
+            self.app.original_media_path(self.project_id, video_id)
 
     def test_active_project_job_blocks_edits_and_parallel_api_jobs_with_409(self):
         gate = threading.Event()
@@ -1137,6 +1216,21 @@ class CreatorWebTests(unittest.TestCase):
                 {"scene_type": "video", "photo_id": video_id, "clip_start_s": 239.5, "clip_end_s": 240,
                  "duration_s": 0.5},
             ]})
+
+    def test_yellow_alternative_replacement_creates_complete_muted_video_scene(self):
+        video_id, _path = self._add_video_media(duration=30.0, has_audio=True)
+        status, _content_type, body = self.request(f"/api/project/{self.project_id}/scene", data={
+            "action": "replace-video", "index": 0, "photo_id": video_id,
+            "clip_start_s": 4.0, "clip_end_s": 10.0,
+        })
+        self.assertEqual(status, 200)
+        scene = json.loads(body)["storyboard"]["scenes"][0]
+        self.assertEqual(scene["scene_type"], "video")
+        self.assertEqual(scene["photo_id"], video_id)
+        self.assertEqual((scene["clip_start_s"], scene["clip_end_s"], scene["duration_s"]), (4.0, 10.0, 6.0))
+        self.assertEqual(scene["caption"], "")
+        self.assertEqual(scene["facts_used"], [])
+        self.assertEqual(scene["video_audio"], "muted")
 
     def test_storyboard_field_warnings_are_preserved_and_nonblocking(self):
         warning = {"field": "caption", "message": "Lokalizacji Oman nie da się potwierdzić wyłącznie z pikseli."}

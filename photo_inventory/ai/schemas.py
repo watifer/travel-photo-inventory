@@ -52,10 +52,14 @@ STORYBOARD_RESPONSE_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "scene_order": {"type": "integer"},
-                    "scene_type": {"type": "string", "enum": ["photo", "title_card"]},
+                    "scene_type": {"type": "string", "enum": ["photo", "title_card", "video"]},
                     "photo_id": {"type": ["string", "null"]},
                     "caption": {"type": "string", "minLength": 0},
                     "duration_s": {"type": "number"},
+                    "clip_start_s": {"type": "number"},
+                    "clip_end_s": {"type": "number"},
+                    "video_audio": {"type": "string", "enum": ["muted"]},
+                    "scene_ref": {"type": "string"},
                     "uncertain": {"type": "boolean"},
                     "warnings": {
                         "type": "array",
