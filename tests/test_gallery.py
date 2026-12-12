@@ -189,10 +189,10 @@ class GalleryStoreTests(unittest.TestCase):
                 (repo / ".gitignore").write_text("private/\n", encoding="utf-8")
                 store = GalleryStore(source, "trip", unsafe_root)
                 self.assertTrue(store.state_path.is_file())
-                self.assertTrue(store.thumbnail_dir.is_relative_to(unsafe_root))
+                self.assertTrue(store.thumbnail_dir.is_relative_to(unsafe_root.resolve()))
 
                 subprocess.run(
-                    ["git", "-C", str(repo), "add", "-f", store.state_path.relative_to(repo).as_posix()],
+                    ["git", "-C", str(repo), "add", "-f", store.state_path.resolve().relative_to(repo.resolve()).as_posix()],
                     check=True,
                 )
                 original_state = store.state_path.read_bytes()
@@ -269,7 +269,7 @@ class GalleryStoreTests(unittest.TestCase):
             state = json.loads(store.state_path.read_text(encoding="utf-8"))
             self.assertIn("gps", state["photos"][hotel_photo["photo_id"]])
             self.assertEqual(state["photos"][hotel_photo["photo_id"]]["gps"]["status"], "obecne")
-            self.assertTrue(store.state_path.is_relative_to(state_dir))
+            self.assertTrue(store.state_path.is_relative_to(state_dir.resolve()))
 
             reopened = GalleryStore(source, "test-trip", state_dir)
             saved = next(record for record in reopened.records if record["relative_path"] == "hotel-am.jpg")

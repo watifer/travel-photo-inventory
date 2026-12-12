@@ -148,7 +148,11 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(rebuilt_index["photo_ids"].tolist(), ["bbbbbbbbbbbb"])
 
     def test_legacy_embedding_index_without_fingerprints_is_rebuilt(self):
-        import numpy as np
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("Optional numpy is not installed; exercised with [vision] extra")
+
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             (folder / "previews").mkdir()
@@ -172,7 +176,11 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertNotEqual(migrated["vectors"][0].tolist(), [0.0, 1.0])
 
     def test_video_index_averages_separate_frames_fingerprints_and_drops_orphans(self):
-        import numpy as np
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("Optional numpy is not installed; exercised with [vision] extra")
+
         from PIL import Image
         from photo_inventory.video_frames import extract_video_keyframes
 

@@ -278,7 +278,7 @@ class ProjectScanTests(unittest.TestCase):
 class AiPipelineTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.project = self.root / "project"
         self.project.mkdir()
         self.config = self.root / "config.yaml"
@@ -883,7 +883,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(saved["scenes"][0]["facts_used"], ["F1"])
         preview_path = self.project / "storyboard_preview.html"
         self.assertTrue(preview_path.is_file())
-        self.assertEqual(result["storyboard_preview"], str(preview_path))
+        self.assertEqual(Path(result["storyboard_preview"]).resolve(), preview_path.resolve())
         preview = preview_path.read_text(encoding="utf-8")
         for column in ("scene_order", "relative_path", "photo_id", "duration_s", "facts_used", "uncertain", "caption"):
             self.assertIn(f"<th>{column}</th>", preview)
