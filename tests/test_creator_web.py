@@ -1118,11 +1118,14 @@ class CreatorWebTests(unittest.TestCase):
             'querySelector(".video-clip-from")', 'querySelector(".video-clip-to")',
             "video-selected-span", "video-audio-select", "refreshFilmSummary()",
             "Okno w oknie", "lightboxPipButton", "video.requestPictureInPicture()", "document.exitPictureInPicture()",
-            'addEventListener("play"', "skipClipEndPauseUntilSeek", "Koniec musi być późniejszy niż początek",
+            "Koniec musi być późniejszy niż początek",
         ):
             self.assertIn(marker, html)
         self.assertIn("Otwórz w systemowej przeglądarce zdjęć", html)
         self.assertIn(compact('if (updateInPlace) updateVideoSceneCard(operation.index); else renderEditor(project.storyboard);'), compact(script))
+        self.assertNotIn('visual.addEventListener("timeupdate"', script)
+        self.assertNotIn('visual.addEventListener("play"', script)
+        self.assertIn('visual.addEventListener("loadedmetadata"', script)
         update_helper = re.search(r"function updateVideoSceneCard\(index\) \{(.*?)\n      \}", script, re.S)
         self.assertIsNotNone(update_helper)
         self.assertNotIn("renderEditor", update_helper.group(1))

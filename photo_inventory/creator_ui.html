@@ -2710,8 +2710,6 @@
         const to = card.querySelector(".video-clip-to");
         const selectedSpan = card.querySelector(".video-selected-span");
         const audio = card.querySelector(".video-audio-select");
-        const video = card.querySelector(".scene-video-preview");
-        if (video && !video.paused && video.currentTime >= end - 0.02) video.dataset.skipClipEndPauseUntilSeek = "true";
         if (from) from.value = formatVideoTime(start);
         if (to) to.value = formatVideoTime(end);
         if (selectedSpan) selectedSpan.textContent = `Wybrany fragment: ${formatVideoTime(end - start)} z ${formatVideoTime(media.duration_s)}`;
@@ -2797,22 +2795,6 @@
             visual.addEventListener("loadedmetadata", () => {
               visual.currentTime = Math.min(Number(scene.clip_start_s) || 0, Math.max(0, visual.duration - 0.05));
             }, { once: true });
-            visual.addEventListener("play", () => {
-              const currentScene = project?.storyboard?.scenes?.[Number(card.dataset.sceneIndex)] || scene;
-              if (visual.currentTime >= Number(currentScene.clip_end_s) - 0.02) {
-                delete visual.dataset.skipClipEndPauseUntilSeek;
-                visual.currentTime = Math.min(Number(currentScene.clip_start_s) || 0, Math.max(0, visual.duration - 0.05));
-              }
-            });
-            visual.addEventListener("timeupdate", () => {
-              if (visual.dataset.skipClipEndPauseUntilSeek === "true") return;
-              const currentScene = project?.storyboard?.scenes?.[Number(card.dataset.sceneIndex)] || scene;
-              if (visual.currentTime >= Number(currentScene.clip_end_s) - 0.02) visual.pause();
-            });
-            visual.addEventListener("seeking", () => {
-              const currentScene = project?.storyboard?.scenes?.[Number(card.dataset.sceneIndex)] || scene;
-              if (visual.currentTime < Number(currentScene.clip_end_s) - 0.02) delete visual.dataset.skipClipEndPauseUntilSeek;
-            });
           } else {
             visual = document.createElement("img");
             visual.className = "scene-thumb";
