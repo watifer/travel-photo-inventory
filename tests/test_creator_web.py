@@ -537,6 +537,10 @@ class CreatorWebTests(unittest.TestCase):
             self.app.save_settings({"use_folder_tags": "yes"})
 
     def test_storyboard_feedback_describes_missing_active_scene_photos_first(self):
+        self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [
+            {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
+            {"scene_type": "title_card", "photo_id": None, "caption": "Nowy dzień", "duration_s": 2.5},
+        ]})
         with (
             patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}) as describe,
             patch("photo_inventory.ai.pipeline.run_storyboard", return_value={"scene_count": 1}) as storyboard,
@@ -1117,6 +1121,24 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Kreator filmów".encode(), body)
         self.assertIn(self.token.encode(), body)
         self.assertNotIn(b"__TOKEN__", body)
+
+    def test_title_cards_save_edit_reorder_and_render_as_editor_controls(self):
+        inserted = self.app.edit_scene(self.project_id, {"action": "add-title-card", "index": 0})["storyboard"]
+        self.assertEqual(inserted["scenes"][1]["scene_type"], "title_card")
+        self.assertIsNone(inserted["scenes"][1]["photo_id"])
+        self.assertEqual(inserted["scenes"][1]["duration_s"], 2.5)
+        self.app.edit_scene(self.project_id, {"action": "update", "index": 1, "caption": "Nowy\ndzień", "duration_s": 3.5})
+        self.app.edit_scene(self.project_id, {"action": "add-title-card", "index": 1})
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual([scene.get("scene_type", "photo") for scene in saved["scenes"]], ["photo", "title_card", "title_card"])
+        self.assertEqual(saved["scenes"][1]["caption"], "Nowy\ndzień")
+        self.assertEqual(saved["scenes"][1]["duration_s"], 3.5)
+        used = self.app._resolve_used_photo_ids(self.project, {photo_id: {} for photo_id in self.ids}, None)
+        self.assertEqual(used, {self.ids[0]})
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn("+ Plansza poniżej", page)
+        self.assertIn('buttons.push(["Inne ujęcia z tego momentu", "alternatives"])', page)
+        self.assertIn('scene_type || "photo"', page)
 
 
 if __name__ == "__main__":

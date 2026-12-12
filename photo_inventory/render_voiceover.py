@@ -49,6 +49,8 @@ def fit_voiceover_timeline(
     adjusted = list(scenes)
     extensions: dict[int, SceneExtension] = {}
     for index, scene in enumerate(adjusted):
+        if getattr(scene, "scene_type", "photo") == "title_card":
+            continue
         if scene.scene_order in speech_durations:
             minimum = (transition_frames + 1) / fps
             if scene.duration_s < minimum:
@@ -69,6 +71,8 @@ def fit_voiceover_timeline(
         changed = False
         windows = []
         for scene in adjusted:
+            if getattr(scene, "scene_type", "photo") == "title_card":
+                continue
             speech_s = speech_durations.get(scene.scene_order)
             if speech_s is None:
                 continue
@@ -101,6 +105,8 @@ def fit_voiceover_timeline(
         if changed:
             continue
         for scene in adjusted:
+            if getattr(scene, "scene_type", "photo") == "title_card":
+                continue
             speech_s = speech_durations.get(scene.scene_order)
             if speech_s is None:
                 continue

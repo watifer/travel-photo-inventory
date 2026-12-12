@@ -52,7 +52,8 @@ STORYBOARD_RESPONSE_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "scene_order": {"type": "integer"},
-                    "photo_id": {"type": "string"},
+                    "scene_type": {"type": "string", "enum": ["photo", "title_card"]},
+                    "photo_id": {"type": ["string", "null"]},
                     "caption": {"type": "string", "minLength": 0},
                     "duration_s": {"type": "number"},
                     "uncertain": {"type": "boolean"},
@@ -61,7 +62,7 @@ STORYBOARD_RESPONSE_SCHEMA = {
                         "items": {"type": "string"},
                     },
                 },
-                "required": ["scene_order", "photo_id", "caption", "duration_s", "uncertain", "facts_used"],
+                "required": ["scene_order", "photo_id"],
                 "additionalProperties": False,
             },
         },

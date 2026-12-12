@@ -96,13 +96,14 @@ class RenderConfig:
 @dataclass(frozen=True)
 class RenderScene:
     scene_order: int
-    photo_id: str
+    photo_id: str | None
     caption: str
     duration_s: float
-    image_path: Path
+    image_path: Path | None
     relative_path: str
     image_width: int
     image_height: int
+    scene_type: str = "photo"
 
     @property
     def orientation(self) -> str:
@@ -519,20 +520,27 @@ def _load_project(
         if not isinstance(scene, dict):
             raise RenderError("storyboard.json zawiera nieprawidłową scenę.")
         order = scene.get("scene_order")
+        scene_type = scene.get("scene_type", "photo")
         photo_id = scene.get("photo_id")
-        caption = scene.get("caption")
-        duration = scene.get("duration_s")
+        caption = scene.get("caption", "")
+        duration = scene.get("duration_s", 2.5 if scene_type == "title_card" else None)
         if isinstance(order, bool) or not isinstance(order, int) or order < 1 or order in seen_orders:
             raise RenderError("scene_order musi być dodatnie i unikalne.")
-        if not isinstance(photo_id, str) or photo_id not in photo_ids or photo_id in seen_scene_photos:
-            raise RenderError(f"Storyboard wskazuje nieznane lub powtórzone photo_id: {photo_id!r}.")
+        if scene_type not in {"photo", "title_card"}:
+            raise RenderError(f"Nieobsługiwany scene_type w scenie {order}.")
+        if scene_type == "title_card":
+            if photo_id is not None:
+                raise RenderError("Plansza title_card musi mieć photo_id: null.")
+        else:
+            if not isinstance(photo_id, str) or photo_id not in photo_ids or photo_id in seen_scene_photos:
+                raise RenderError(f"Storyboard wskazuje nieznane lub powtórzone photo_id: {photo_id!r}.")
+            seen_scene_photos.add(photo_id)
         if not isinstance(caption, str) or len(caption.strip()) > 500:
             raise RenderError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= 120:
             raise RenderError(f"duration_s dla sceny {order} musi być większe od 0 i nie większe niż 120.")
         seen_orders.add(order)
-        seen_scene_photos.add(photo_id)
-        checked_scenes.append({**scene, "caption": caption.strip(), "duration_s": float(duration)})
+        checked_scenes.append({**scene, "scene_type": scene_type, "caption": caption.strip(), "duration_s": float(duration)})
     if seen_orders != set(range(1, len(checked_scenes) + 1)):
         raise RenderError("scene_order w storyboard.json musi być ciągłe od 1.")
     checked_scenes.sort(key=lambda scene: scene["scene_order"])
@@ -1075,7 +1083,7 @@ def build_timeline_plan(
         ("CZARNA KŁADKA OTWARCIA", "opening_black", transition_frames, None),
     ]
     specs.extend(
-        (f"SCENA {scene.scene_order} · {scene.photo_id}", "scene", _round_frames(scene.duration_s, profile.fps), scene)
+        (f"{'PLANSZA' if scene.scene_type == 'title_card' else f'SCENA {scene.scene_order}'} · {scene.photo_id or 'pauza'}", "scene", max(_round_frames(scene.duration_s, profile.fps), transition_frames + 1) if scene.scene_type == "title_card" else _round_frames(scene.duration_s, profile.fps), scene)
         for scene in scenes
     )
     pre_credits_frames = max(_round_frames(config.pre_credits_black_s, profile.fps), transition_frames)
@@ -1260,6 +1268,8 @@ def _forced_fade_indices(plan: RenderPlan) -> set[int]:
         for index in range(len(plan.segments) - 1)
         if plan.segments[index + 1].kind in {"opening_black", "pre_credits_black"}
         or plan.segments[index].kind == "opening_black"
+        or (plan.segments[index].scene is not None and plan.segments[index].scene.scene_type == "title_card")
+        or (plan.segments[index + 1].scene is not None and plan.segments[index + 1].scene.scene_type == "title_card")
     }
 
 
@@ -1363,24 +1373,25 @@ def _inspect_scenes(
     by_id = {photo["photo_id"]: photo for photo in photos}
     checked: list[RenderScene] = []
     for scene in selected:
+        scene_type = scene.get("scene_type", "photo")
+        if scene_type == "title_card":
+            checked.append(RenderScene(
+                scene_order=scene["scene_order"], photo_id=None, caption=scene["caption"],
+                duration_s=scene["duration_s"], image_path=None, relative_path="Plansza",
+                image_width=0, image_height=0, scene_type="title_card",
+            ))
+            continue
         photo = by_id[scene["photo_id"]]
         relative_path = photo.get("relative_path")
         image_path = _resolve_original_path(source_root, relative_path)
         width, height = inspect_image(image_path)
         if width < 1 or height < 1:
             raise RenderError(f"Nieprawidłowe wymiary zdjęcia {relative_path!r}.")
-        checked.append(
-            RenderScene(
-                scene_order=scene["scene_order"],
-                photo_id=scene["photo_id"],
-                caption=scene["caption"],
-                duration_s=scene["duration_s"],
-                image_path=image_path,
-                relative_path=str(relative_path),
-                image_width=width,
-                image_height=height,
-            )
-        )
+        checked.append(RenderScene(
+            scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption=scene["caption"],
+            duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
+            image_width=width, image_height=height, scene_type="photo",
+        ))
     return checked
 
 
@@ -1443,7 +1454,9 @@ def _print_plan(
     print(f"Projekt: {project_id} | profil: {profile.name} | {profile.width}×{profile.height} @ {profile.fps} fps", file=stream)
     print(f"Tytuł: {title}", file=stream)
     print(f"Kodowanie wideo: {video_encoder}", file=stream)
-    print(f"Sceny: {plan.scene_count} | zdjęcia pionowe: {sum(scene.orientation == 'portrait' for scene in scenes)} | poziome: {sum(scene.orientation == 'landscape' for scene in scenes)}", file=stream)
+    title_cards = sum(scene.scene_type == "title_card" for scene in scenes)
+    photos_only = [scene for scene in scenes if scene.scene_type == "photo"]
+    print(f"Sceny: {plan.scene_count} | plansze: {title_cards} | zdjęcia pionowe: {sum(scene.orientation == 'portrait' for scene in photos_only)} | poziome: {sum(scene.orientation == 'landscape' for scene in photos_only)}", file=stream)
     print(f"Napisy końcowe: {plan.credits_line_count} linii.", file=stream)
     print(f"Wyjście: {output_path}", file=stream)
     if music is None:
@@ -1458,6 +1471,8 @@ def _print_plan(
         label = segment.label
         if segment.scene is not None:
             label += f" | {segment.scene.relative_path}"
+            if segment.scene.scene_type == "title_card" and segment.scene.caption.strip():
+                label += f" · {segment.scene.caption.replace(chr(10), ' / ')}"
         print(f"  {_format_time(start)}–{_format_time(end)}  {label}", file=stream)
     if plan.transitions:
         print(
@@ -1592,89 +1607,103 @@ def _build_filter_graph(
         elif segment.kind == "scene":
             scene = segment.scene
             assert scene is not None
-            motion = segment.motion_index if segment.motion_index is not None else index - 1
-            frames = max(1, render_frames - 1)
-            zoom = config.ken_burns_zoom
-            if motion % 2 == 0:
-                zoom_expr = f"1+{zoom:.6f}*on/{frames}"
-            else:
-                zoom_expr = f"1+{zoom:.6f}*({frames}-on)/{frames}"
-
-            # Supersample the moving crop by the configured factor (capped at
-            # 7680 px width), then downsample with Lanczos for stable subpixels.
-            supersample = max(1, min(config.ken_burns_supersample, 7680 // width))
-            source_width = width * supersample
-            source_height = height * supersample
-            progress = f"on/{frames}"
-            pan = config.ken_burns_pan
-            direction = motion % 4
-            if direction in {0, 1}:
-                start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
-                delta = pan if direction == 0 else -pan
-                x_expr = f"(iw-ow/zoom)*({start:.6f}+{delta:.6f}*{progress})"
-                y_expr = "(ih-oh/zoom)*0.5"
-            else:
-                start = 0.5 - pan / 2 if direction == 2 else 0.5 + pan / 2
-                delta = pan if direction == 2 else -pan
-                x_expr = "(iw-ow/zoom)*0.5"
-                y_expr = f"(ih-oh/zoom)*({start:.6f}+{delta:.6f}*{progress})"
-            zoompan = (
-                f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
-                f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
-                f"d={render_frames}:s={width}x{height}:fps={fps},"
-                f"settb=1/{fps},setsar=1,format=yuv420p"
-            )
-            scene_filters = [zoompan]
-            scene_duration_s = visual_duration_frames / fps
-            is_first_scene = motion == 0
-            is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
-            fade_out_end_s = scene_duration_s
-            if is_first_scene and is_last_scene:
-                first_fade = min(config.first_scene_fade_in_s, scene_duration_s)
-                last_fade = min(config.last_scene_fade_out_s, max(0.0, fade_out_end_s - first_fade))
-            else:
-                first_fade = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
-                last_fade = min(config.last_scene_fade_out_s, fade_out_end_s) if is_last_scene else 0.0
-            if first_fade > 0:
-                scene_filters.append(f"fade=t=in:st=0:d={first_fade:.6f}:color=black")
-            if last_fade > 0:
-                fade_out_start = max(0.0, fade_out_end_s - last_fade)
-                scene_filters.append(
-                    f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
-                )
-            graph.append(
-                f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={render_frames},"
-                f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
-            )
-            if len(indexes) > 1:
-                caption_index = indexes[1]
-                transition_s = plan.transition_frames / fps
+            if scene.scene_type == "title_card":
                 scene_duration_s = visual_duration_frames / fps
-                caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
-                caption_start_s = transition_s + caption_margin_s
-                caption_end_s = scene_duration_s - caption_margin_s
-                caption_window_s = caption_end_s - caption_start_s
-                if caption_window_s <= 0:
-                    graph.append(f"[{caption_index}:v]format=rgba,colorchannelmixer=aa=0[caption{index}]")
+                scene_filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps=fps={fps},trim=end_frame={render_frames}"]
+                is_first_scene = segment.motion_index == 0
+                is_last_scene = segment.motion_index == (plan.total_scene_count or plan.scene_count) - 1
+                fade_in = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
+                fade_out = min(config.last_scene_fade_out_s, max(0.0, scene_duration_s - fade_in)) if is_last_scene else 0.0
+                if fade_in > 0:
+                    scene_filters.append(f"fade=t=in:st=0:d={fade_in:.6f}:color=black")
+                if fade_out > 0:
+                    scene_filters.append(f"fade=t=out:st={max(0.0, scene_duration_s - fade_out):.6f}:d={fade_out:.6f}:color=black")
+                scene_filters.extend(["setsar=1", "format=yuv420p", color_metadata, f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f}", f"fps=fps={fps}", f"trim=end_frame={render_frames}", f"settb=1/{fps}"])
+                graph.append(",".join(scene_filters) + f"[{clip}]")
+            else:
+                motion = segment.motion_index if segment.motion_index is not None else index - 1
+                frames = max(1, render_frames - 1)
+                zoom = config.ken_burns_zoom
+                if motion % 2 == 0:
+                    zoom_expr = f"1+{zoom:.6f}*on/{frames}"
                 else:
-                    fade_duration = min(0.35, caption_window_s / 2)
-                    fade_out_start = caption_end_s - fade_duration
-                    graph.append(
-                        f"[{caption_index}:v]format=rgba,fade=t=in:st={caption_start_s:.6f}:d={fade_duration:.6f}:alpha=1,"
-                        f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
+                    zoom_expr = f"1+{zoom:.6f}*({frames}-on)/{frames}"
+
+                # Supersample the moving crop by the configured factor (capped at
+                # 7680 px width), then downsample with Lanczos for stable subpixels.
+                supersample = max(1, min(config.ken_burns_supersample, 7680 // width))
+                source_width = width * supersample
+                source_height = height * supersample
+                progress = f"on/{frames}"
+                pan = config.ken_burns_pan
+                direction = motion % 4
+                if direction in {0, 1}:
+                    start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
+                    delta = pan if direction == 0 else -pan
+                    x_expr = f"(iw-ow/zoom)*({start:.6f}+{delta:.6f}*{progress})"
+                    y_expr = "(ih-oh/zoom)*0.5"
+                else:
+                    start = 0.5 - pan / 2 if direction == 2 else 0.5 + pan / 2
+                    delta = pan if direction == 2 else -pan
+                    x_expr = "(iw-ow/zoom)*0.5"
+                    y_expr = f"(ih-oh/zoom)*({start:.6f}+{delta:.6f}*{progress})"
+                zoompan = (
+                    f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+                    f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+                    f"d={render_frames}:s={width}x{height}:fps={fps},"
+                    f"settb=1/{fps},setsar=1,format=yuv420p"
+                )
+                scene_filters = [zoompan]
+                scene_duration_s = visual_duration_frames / fps
+                is_first_scene = motion == 0
+                is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
+                fade_out_end_s = scene_duration_s
+                if is_first_scene and is_last_scene:
+                    first_fade = min(config.first_scene_fade_in_s, scene_duration_s)
+                    last_fade = min(config.last_scene_fade_out_s, max(0.0, fade_out_end_s - first_fade))
+                else:
+                    first_fade = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
+                    last_fade = min(config.last_scene_fade_out_s, fade_out_end_s) if is_last_scene else 0.0
+                if first_fade > 0:
+                    scene_filters.append(f"fade=t=in:st=0:d={first_fade:.6f}:color=black")
+                if last_fade > 0:
+                    fade_out_start = max(0.0, fade_out_end_s - last_fade)
+                    scene_filters.append(
+                        f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
                     )
                 graph.append(
-                    f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
-                    f"trim=end_frame={render_frames},setsar=1,format=yuv420p,{color_metadata},"
-                    f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
-                    f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps}[{clip}]"
+                    f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={render_frames},"
+                    f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
                 )
-            else:
-                # A silent visual-breath scene has no caption PNG or overlay input.
-                graph.append(
-                    f"[base{index}]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
-                    f"trim=end_frame={render_frames}[{clip}]"
-                )
+                if len(indexes) > 1:
+                    caption_index = indexes[1]
+                    transition_s = plan.transition_frames / fps
+                    scene_duration_s = visual_duration_frames / fps
+                    caption_margin_s = min(0.15, max(0.05, (scene_duration_s - transition_s) / 4))
+                    caption_start_s = transition_s + caption_margin_s
+                    caption_end_s = scene_duration_s - caption_margin_s
+                    caption_window_s = caption_end_s - caption_start_s
+                    if caption_window_s <= 0:
+                        graph.append(f"[{caption_index}:v]format=rgba,colorchannelmixer=aa=0[caption{index}]")
+                    else:
+                        fade_duration = min(0.35, caption_window_s / 2)
+                        fade_out_start = caption_end_s - fade_duration
+                        graph.append(
+                            f"[{caption_index}:v]format=rgba,fade=t=in:st={caption_start_s:.6f}:d={fade_duration:.6f}:alpha=1,"
+                            f"fade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}:alpha=1[caption{index}]"
+                        )
+                    graph.append(
+                        f"[base{index}][caption{index}]overlay=x=0:y=0:shortest=1:format=auto,"
+                        f"trim=end_frame={render_frames},setsar=1,format=yuv420p,{color_metadata},"
+                        f"fps=fps={fps},settb=1/{fps},tpad=stop_mode=clone:stop_duration={1 / fps:.9f},"
+                        f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps}[{clip}]"
+                    )
+                else:
+                    # A silent visual-breath scene has no caption PNG or overlay input.
+                    graph.append(
+                        f"[base{index}]fps=fps={fps},settb=1/{fps},setsar=1,format=yuv420p,"
+                        f"trim=end_frame={render_frames}[{clip}]"
+                    )
         elif segment.kind in {"opening_black", "pre_credits_black"}:
             graph.append(
                 f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps={fps},trim=end_frame={render_frames},"
@@ -1732,6 +1761,8 @@ def _build_filter_graph(
             "fade"
             if next_segment.kind in {"opening_black", "pre_credits_black"}
             or current_segment.kind == "opening_black"
+            or (current_segment.scene is not None and current_segment.scene.scene_type == "title_card")
+            or (next_segment.scene is not None and next_segment.scene.scene_type == "title_card")
             or (forced_fade_indices is not None and transition_cycle_index in forced_fade_indices)
             else config.transitions[transition_cycle_index % len(config.transitions)]
         )
@@ -1834,9 +1865,9 @@ def build_ffmpeg_command(
     input_index = 0
     for segment, asset in zip(plan.segments, assets):
         indexes = [input_index]
-        if asset.is_video or segment.kind == "scene":
-            # A still photo is a single source frame; zoompan creates the full
-            # scene duration, so looping the image wastes decode/scale work.
+        if asset.is_video or (segment.kind == "scene" and segment.scene is not None and segment.scene.scene_type == "photo"):
+            # zoompan can animate a single photo input frame. Static title cards
+            # must loop so their full planned duration is available to xfade.
             command.extend(["-i", str(asset.primary)])
         else:
             command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.primary)])
@@ -1947,6 +1978,28 @@ def build_ffmpeg_concat_command(
     return command
 
 
+def render_title_card_png(text: str, path: Path, *, width: int, height: int, font_path: Path) -> None:
+    """Create a pure-black chapter card with centered, safely wrapped text."""
+    image = Image.new("RGB", (width, height), (0, 0, 0))
+    if text.strip():
+        font_size = max(24, round(58 * width / 1920))
+        font = _font(font_path, font_size, bold=True)
+        lines = _wrap_for_font(text, font, round(width * 0.78), max_lines=8)
+        boxes = [_measure_text(font, line) for line in lines]
+        spacing = max(8, round(font_size * 0.35))
+        line_heights = [max(font_size, bottom - top) for _left, top, _right, bottom in boxes]
+        total_height = sum(line_heights) + spacing * max(0, len(lines) - 1)
+        y = max(round(height * 0.08), (height - total_height) // 2)
+        draw = ImageDraw.Draw(image)
+        for line, box, line_height in zip(lines, boxes, line_heights):
+            left, top, right, bottom = box
+            x = (width - (right - left)) // 2 - left
+            draw.text((x, y - top), line, font=font, fill=(245, 242, 235))
+            y += line_height + spacing
+    image.save(path, format="PNG", optimize=False)
+    image.close()
+
+
 def _prepare_assets(
     plan: RenderPlan,
     *,
@@ -1969,6 +2022,12 @@ def _prepare_assets(
             assets.append(SegmentAsset(path))
         elif segment.kind == "scene":
             assert segment.scene is not None
+            if segment.scene.scene_type == "title_card":
+                path = temporary_dir / f"segment-{index:03d}-title-card.png"
+                render_title_card_png(segment.scene.caption, path, width=width, height=height, font_path=font_path)
+                assets.append(SegmentAsset(path))
+                continue
+            assert segment.scene.image_path is not None
             frame = prepare_scene_frame(segment.scene.image_path, width, height, config.portrait_background)
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
@@ -2290,7 +2349,8 @@ def run_render(
     voice_generated_count = 0
     tts_config = None
     if config.narration_mode == "voiceover":
-        spoken_scenes = [scene for scene in scenes if scene.caption.strip()]
+        from .tts import is_spoken_scene
+        spoken_scenes = [scene for scene in scenes if is_spoken_scene(scene)]
         if spoken_scenes:
             from .tts import load_tts_config, preflight_tts_clip, prepare_tts_clip, project_cache_dir
             tts_config = load_tts_config(tts_config_path or config_path)
@@ -2371,7 +2431,7 @@ def run_render(
         narration_mode=config.narration_mode,
         voice_label=(tts_config.voices or {}).get(config.voice_id, {}).get("label", config.voice_id.title()) if tts_config else config.voice_id.title(),
         voice_speed_label=(tts_config.speeds or {}).get(config.voice_speed, {}).get("label", config.voice_speed) if tts_config else config.voice_speed,
-        voice_clip_count=len([scene for scene in scenes if scene.caption.strip()]) if config.narration_mode == "voiceover" else 0,
+        voice_clip_count=len([scene for scene in scenes if scene.scene_type == "photo" and scene.caption.strip()]) if config.narration_mode == "voiceover" else 0,
         voice_cached_count=voice_cached_count,
         voice_generated_count=voice_generated_count,
         scene_extensions=scene_extensions,

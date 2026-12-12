@@ -51,9 +51,9 @@ ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Każdy podpis MUSI być zgodny z vision_notes konkretnego photo_id oraz jego porą dnia i nie może przeczyć obrazowi: nie dodawaj ludzi do pustego krajobrazu, zachodu słońca w południe, morza w górach ani żadnych obiektów, osób czy zdarzeń niewidocznych w kadrze. Gdy brakuje faktu, pomiń go zamiast zgadywać. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Zachowaj kreatywność: szczególnie w trybie „Zaskocz mnie” unikaj sztywnego, dosłownego inwentaryzowania kadru („Na zdjęciu widać biały samochód na piasku”). Buduj klimat, humor, rytm opowieści i emocje podróży, ale bez sprzeczności z pikselami i porą dnia. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie \"\" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; nie nadużywaj mostów i nie pozwól, by most sugerował nieobecne zdarzenie. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Wybieraj wyłącznie istniejące photo_id, każde najwyżej raz. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Każdy podpis sceny photo MUSI być zgodny z vision_notes konkretnego photo_id oraz jego porą dnia i nie może przeczyć obrazowi; caption title_card jest krótką etykietą rozdziału albo pustą pauzą i nie opisuje zdjęcia: nie dodawaj ludzi do pustego krajobrazu, zachodu słońca w południe, morza w górach ani żadnych obiektów, osób czy zdarzeń niewidocznych w kadrze. Gdy brakuje faktu, pomiń go zamiast zgadywać. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Zachowaj kreatywność: szczególnie w trybie „Zaskocz mnie” unikaj sztywnego, dosłownego inwentaryzowania kadru („Na zdjęciu widać biały samochód na piasku”). Buduj klimat, humor, rytm opowieści i emocje podróży, ale bez sprzeczności z pikselami i porą dnia. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie \"\" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; nie nadużywaj mostów i nie pozwól, by most sugerował nieobecne zdarzenie. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Każda scena photo musi wskazywać istniejące photo_id, każde najwyżej raz; title_card musi mieć scene_type=title_card i photo_id=null. Plansze nie są czytane przez lektora. Zwróć wyłącznie strukturę zgodną ze schematem."""
 
-CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -733,7 +733,8 @@ def _story_prompt(
         if narration_mode == "voiceover" else ""
     )
     return (
-        action + voiceover_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; użyj każdego photo_id najwyżej raz. "
+        action + voiceover_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz. "
+        "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
@@ -988,25 +989,34 @@ def _validate_storyboard(
         if not isinstance(scene, dict):
             raise AiError("Nieprawidłowa scena storyboardu.")
         order = scene.get("scene_order")
+        scene_type = scene.get("scene_type", "photo")
         photo_id = scene.get("photo_id")
-        caption = scene.get("caption")
-        duration = scene.get("duration_s")
-        uncertain = scene.get("uncertain")
-        facts_used = scene.get("facts_used")
+        caption = scene.get("caption", "") if scene_type == "title_card" else scene.get("caption")
+        duration = scene.get("duration_s", 2.5 if scene_type == "title_card" else None)
+        uncertain = scene.get("uncertain", False if scene_type == "title_card" else None)
+        facts_used = scene.get("facts_used", [] if scene_type == "title_card" else None)
         if isinstance(order, bool) or not isinstance(order, int) or order < 1:
             raise AiError("scene_order musi być dodatnią liczbą całkowitą.")
-        if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids:
-            raise AiError(f"Storyboard wskazuje nieznane photo_id: {photo_id!r}.")
-        if photo_id in used_photo_ids:
-            raise AiError(f"Storyboard używa photo_id {photo_id} więcej niż raz.")
-        used_photo_ids.add(photo_id)
+        if scene_type not in {"photo", "title_card"}:
+            raise AiError(f"Nieobsługiwany scene_type dla sceny {order}.")
+        if scene_type == "title_card":
+            if photo_id is not None:
+                raise AiError("Scena title_card musi mieć photo_id: null.")
+            if duration is None:
+                duration = 2.5
+        else:
+            if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids:
+                raise AiError(f"Storyboard wskazuje nieznane photo_id: {photo_id!r}.")
+            if photo_id in used_photo_ids:
+                raise AiError(f"Storyboard używa photo_id {photo_id} więcej niż raz.")
+            used_photo_ids.add(photo_id)
         if not isinstance(caption, str) or len(caption.strip()) > 500:
             raise AiError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
         if (
             isinstance(duration, bool)
             or not isinstance(duration, (int, float))
             or not math.isfinite(float(duration))
-            or not 2.5 <= float(duration) <= 6.5
+            or not (0.5 <= float(duration) <= 120 if scene_type == "title_card" else 2.5 <= float(duration) <= 6.5)
         ):
             raise AiError(f"duration_s dla sceny {order} musi mieścić się w zakresie 2.5–6.5 sekund zależnie od tempa.")
         if not isinstance(uncertain, bool):
@@ -1018,6 +1028,7 @@ def _validate_storyboard(
             raise AiError(f"Storyboard odwołuje się do nieistniejących faktów: {', '.join(sorted(unknown_facts))}.")
         validated.append({
             "scene_order": order,
+            "scene_type": scene_type,
             "photo_id": photo_id,
             "caption": caption.strip(),
             "duration_s": float(duration),
@@ -1037,24 +1048,24 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
     photos_by_id = {photo["photo_id"]: photo for photo in photos}
     rows: list[str] = []
     for scene in storyboard["scenes"]:
-        photo_id = scene["photo_id"]
-        photo = photos_by_id[photo_id]
-        relative_path = photo.get("relative_path")
+        photo_id = scene.get("photo_id")
+        photo = photos_by_id.get(photo_id) if isinstance(photo_id, str) else None
+        relative_path = photo.get("relative_path") if photo else "— Plansza —"
         if not isinstance(relative_path, str):
             relative_path = ""
-        escaped_id = html.escape(photo_id, quote=True)
-        thumbnail = f"previews/{escaped_id}.jpg"
+        escaped_id = html.escape(photo_id, quote=True) if isinstance(photo_id, str) else "—"
+        thumbnail = f"previews/{escaped_id}.jpg" if photo else ""
         facts = ", ".join(html.escape(fact_id) for fact_id in scene["facts_used"]) or "—"
         caption_html = html.escape(scene["caption"]) if scene["caption"].strip() else '<span class="visual-breath">[bez napisu — oddech wizualny]</span>'
         rows.append(
             "<tr>"
             f"<td>{scene['scene_order']}</td>"
-            f'<td><img class="thumbnail" src="{thumbnail}" alt="Podgląd {escaped_id}"></td>'
-            f"<td>{html.escape(relative_path)}</td>"
+            + (f'<td><img class="thumbnail" src="{thumbnail}" alt="Podgląd {escaped_id}"></td>' if photo else '<td><span class="visual-breath">Plansza</span></td>')
+            + f"<td>{html.escape(relative_path)}</td>"
             f"<td><code>{escaped_id}</code></td>"
             f"<td>{scene['duration_s']:.1f}</td>"
             f"<td>{facts}</td>"
-            f"<td>{'tak' if scene['uncertain'] else 'nie'}</td>"
+            f"<td>{'tak' if scene.get('uncertain', False) else 'nie'}</td>"
             f"<td>{caption_html}</td>"
             "</tr>"
         )

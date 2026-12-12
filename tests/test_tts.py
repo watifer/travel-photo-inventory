@@ -22,6 +22,7 @@ from photo_inventory.tts import (
     cache_key,
     canonical_factor,
     decode_audio,
+    is_spoken_scene,
     load_tts_config,
     preflight_tts_clip,
     prepare_tts_clip,
@@ -57,6 +58,13 @@ class FakeBackend:
 
 
 class TtsTests(unittest.TestCase):
+    def test_title_cards_are_never_selected_for_speech(self):
+        self.assertFalse(is_spoken_scene({"scene_type": "title_card", "caption": "Czytaj mnie"}))
+        self.assertFalse(is_spoken_scene({"scene_type": "title_card", "caption": ""}))
+        self.assertFalse(is_spoken_scene({"caption": "  "}))
+        self.assertTrue(is_spoken_scene({"scene_type": "photo", "caption": "Czytany podpis"}))
+        self.assertTrue(is_spoken_scene(SimpleNamespace(caption="legacy photo")))
+
     def test_gemini_backend_forces_v1beta_http_api_version(self):
         with patch("google.genai.types.HttpOptions") as http_options, patch("google.genai.Client") as client:
             backend = GeminiTTSBackend("offline-test-key", timeout_ms=1234)
