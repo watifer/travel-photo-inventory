@@ -83,6 +83,16 @@ class RenderConfig:
     music_fade_out_s: float = 3.0
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
+    video_default_clip_s: float = 5.0
+    video_audio_duck_level: float = 0.45
+    video_audio_duck_fade_down_s: float = 0.45
+    video_audio_duck_fade_up_s: float = 0.60
+    video_audio_fade_s: float = 0.30
+    video_audio_volume: float = 1.0
+    video_audio_target_rms_dbfs: float = -20.0
+    video_audio_max_gain_db: float = 12.0
+    video_audio_peak_ceiling_dbfs: float = -1.5
+    video_audio_min_active_rms_dbfs: float = -50.0
     narration_mode: str = "subtitles"
     voice_id: str = "marek"
     voice_speed: str = "normal"
@@ -349,6 +359,22 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     music_fade_out_s = _config_float(section, "music_fade_out_s", outro_duration_s, 0.0, 30.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
+    video_default_clip_s = _config_float(section, "video_default_clip_s", 5.0, 0.5, 60.0)
+    video_audio_duck_level = _config_float(section, "video_audio_duck_level", 0.45, 0.0, 1.0)
+    if video_audio_duck_level == 0.0:
+        raise RenderError("render.video_audio_duck_level musi być większe od 0 i nie większe niż 1.")
+    video_audio_duck_fade_down_s = _config_float(section, "video_audio_duck_fade_down_s", 0.45, 0.0, 10.0)
+    if video_audio_duck_fade_down_s == 0.0:
+        raise RenderError("render.video_audio_duck_fade_down_s musi być większe od 0 i nie większe niż 10.")
+    video_audio_duck_fade_up_s = _config_float(section, "video_audio_duck_fade_up_s", 0.60, 0.0, 10.0)
+    if video_audio_duck_fade_up_s == 0.0:
+        raise RenderError("render.video_audio_duck_fade_up_s musi być większe od 0 i nie większe niż 10.")
+    video_audio_fade_s = _config_float(section, "video_audio_fade_s", 0.30, 0.0, 5.0)
+    video_audio_volume = _config_float(section, "video_audio_volume", 1.0, 0.0, 3.0)
+    video_audio_target_rms_dbfs = _config_float(section, "video_audio_target_rms_dbfs", -20.0, -40.0, -6.0)
+    video_audio_max_gain_db = _config_float(section, "video_audio_max_gain_db", 12.0, 0.0, 24.0)
+    video_audio_peak_ceiling_dbfs = _config_float(section, "video_audio_peak_ceiling_dbfs", -1.5, -12.0, -0.1)
+    video_audio_min_active_rms_dbfs = _config_float(section, "video_audio_min_active_rms_dbfs", -50.0, -80.0, -20.0)
     narration_mode = _config_text(section, "narration_mode", "subtitles") or "subtitles"
     voice_id = _config_text(section, "voice_id", "marek") or "marek"
     voice_speed = _config_text(section, "voice_speed", "normal") or "normal"
@@ -387,6 +413,16 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         music_fade_out_s=music_fade_out_s,
         music_volume=music_volume,
         music_crossfade_s=music_crossfade_s,
+        video_default_clip_s=video_default_clip_s,
+        video_audio_duck_level=video_audio_duck_level,
+        video_audio_duck_fade_down_s=video_audio_duck_fade_down_s,
+        video_audio_duck_fade_up_s=video_audio_duck_fade_up_s,
+        video_audio_fade_s=video_audio_fade_s,
+        video_audio_volume=video_audio_volume,
+        video_audio_target_rms_dbfs=video_audio_target_rms_dbfs,
+        video_audio_max_gain_db=video_audio_max_gain_db,
+        video_audio_peak_ceiling_dbfs=video_audio_peak_ceiling_dbfs,
+        video_audio_min_active_rms_dbfs=video_audio_min_active_rms_dbfs,
         narration_mode=narration_mode,
         voice_id=voice_id,
         voice_speed=voice_speed,

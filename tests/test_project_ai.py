@@ -161,6 +161,62 @@ class ProjectScanTests(unittest.TestCase):
             heic = next(photo for photo in manifest["photos"] if photo["relative_path"].endswith(".heic"))
             self.assertEqual(heic["preview_status"], "unsupported")
 
+    def test_mixed_media_scan_probes_video_rotation_audio_dates_and_skips_without_tools(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            _write_jpeg(source / "day" / "photo.jpg")
+            (source / "day" / "phone.MOV").parent.mkdir(parents=True, exist_ok=True)
+            (source / "day" / "phone.MOV").write_bytes(b"video-90")
+            (source / "day" / "second.mp4").write_bytes(b"video-270")
+
+            def fake_run(command, **kwargs):
+                if command[0] == "/mock/ffprobe":
+                    name = Path(command[-1]).name
+                    rotation = 90 if name.endswith("MOV") else 270
+                    payload = {
+                        "streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                                     "avg_frame_rate": "30000/1001", "side_data_list": [{"rotation": rotation}]},
+                                    *([{"codec_type": "audio"}] if rotation == 90 else [])],
+                        "format": {"duration": "12.25", "tags": {
+                            "com.apple.quicktime.creationdate": "2026-06-01T09:15:00+02:00" if rotation == 90 else "",
+                            "creation_time": "2026-06-01T10:00:00Z" if rotation == 270 else "",
+                        }},
+                    }
+                    return __import__("subprocess").CompletedProcess(command, 0, json.dumps(payload), "")
+                target = Path(command[-1])
+                image = Image.new("RGB", (32, 18), (20, 80, 130))
+                image.save(target, "JPEG")
+                image.close()
+                return __import__("subprocess").CompletedProcess(command, 0, "", "")
+
+            with patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),                  patch("photo_inventory.project_scan.subprocess.run", side_effect=fake_run):
+                manifest = scan_project(source, "mixed", project_dir=project)
+            by_path = {item["relative_path"]: item for item in manifest["photos"]}
+            first = by_path["day/phone.MOV"]
+            second = by_path["day/second.mp4"]
+            self.assertEqual(first["media_type"], "video")
+            self.assertEqual((first["width"], first["height"]), (1080, 1920))
+            self.assertTrue(first["has_audio"])
+            self.assertAlmostEqual(first["fps"], 30000 / 1001)
+            self.assertEqual(first["taken_at"], "2026-06-01T09:15:00")
+            self.assertEqual((second["width"], second["height"]), (1080, 1920))
+            self.assertFalse(second["has_audio"])
+            expected_utc = __import__("datetime").datetime.fromisoformat("2026-06-01T10:00:00+00:00").astimezone().replace(tzinfo=None)
+            self.assertEqual(second["taken_at"], expected_utc.isoformat(timespec="seconds"))
+            self.assertTrue(all(item["preview_status"] == "ready" for item in (first, second)))
+            moments = json.loads((project / "moments.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum(len(episode["photo_ids"]) for episode in moments["episodes"]), 3)
+
+            photo_only = root / "photo-only"
+            _write_jpeg(photo_only / "photo.jpg")
+            (photo_only / "skip.mp4").write_bytes(b"video")
+            with patch("photo_inventory.project_scan.shutil.which", return_value=None):
+                skipped = scan_project(photo_only, "without-ffmpeg", project_dir=root / "no-tools")
+            self.assertEqual(len(skipped["photos"]), 1)
+            self.assertTrue(any("ffmpeg i ffprobe" in warning for warning in skipped["warnings"]))
+            self.assertEqual(skipped["photos"][0].get("media_type"), "photo")
+
     def test_place_label_rejects_coordinates_and_absolute_paths(self):
         from photo_inventory.project_scan import _safe_place_label
 

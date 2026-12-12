@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ MOMENTS_SCHEMA = "photo-moments-v1"
 DEFAULT_MOMENT_GAP_MINUTES = 60
 DEFAULT_BURST_GAP_SECONDS = 90
 SUPPORTED_STORY_EXTENSIONS = frozenset({".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".heic", ".heif"})
+SUPPORTED_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".3gp"})
 HEIF_EXTENSIONS = frozenset({".heic", ".heif"})
 HASH_CHUNK_SIZE = 1024 * 1024
 PREVIEW_MAX_EDGE = 1024
@@ -153,7 +155,7 @@ def _taken_timestamp(value: str | None) -> float | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.astimezone()
     return parsed.timestamp()
 
 
@@ -413,6 +415,139 @@ def _write_preview(source: Path, target: Path, *, heif_ready: bool) -> tuple[str
             temporary_path.unlink(missing_ok=True)
 
 
+def _parse_ratio(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        numerator, denominator = value.split("/", 1)
+        result = float(numerator) / float(denominator)
+    except (ValueError, ZeroDivisionError, OverflowError):
+        try:
+            result = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return result if math.isfinite(result) and result > 0 else None
+
+
+def _video_taken_at(metadata: dict[str, Any], path: Path) -> str:
+    tags = metadata.get("format", {}).get("tags", {}) if isinstance(metadata.get("format"), dict) else {}
+    tags = {str(key).casefold(): value for key, value in tags.items()} if isinstance(tags, dict) else {}
+    quicktime = tags.get("com.apple.quicktime.creationdate")
+    if isinstance(quicktime, str) and quicktime.strip():
+        try:
+            parsed = datetime.fromisoformat(quicktime.strip().replace("Z", "+00:00"))
+            # QuickTime's namespaced creation date is a camera-local wall clock;
+            # keep its displayed hour rather than converting its UTC offset.
+            parsed = parsed.replace(tzinfo=None)
+            return parsed.isoformat(timespec="seconds")
+        except ValueError:
+            pass
+    creation = tags.get("creation_time")
+    if isinstance(creation, str) and creation.strip():
+        try:
+            parsed = datetime.fromisoformat(creation.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                parsed = parsed.astimezone().replace(tzinfo=None)
+            return parsed.isoformat(timespec="seconds")
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
+
+
+def _probe_video(path: Path, ffprobe: str) -> dict[str, Any]:
+    completed = subprocess.run(
+        [ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if completed.returncode != 0:
+        raise ValueError(completed.stderr.strip() or "ffprobe nie odczytał pliku.")
+    try:
+        document = json.loads(completed.stdout)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("ffprobe zwrócił nieprawidłowe dane JSON.") from exc
+    streams = document.get("streams") if isinstance(document, dict) else None
+    if not isinstance(streams, list):
+        raise ValueError("ffprobe nie zwrócił strumieni.")
+    video = next((stream for stream in streams if isinstance(stream, dict) and stream.get("codec_type") == "video"), None)
+    if video is None:
+        raise ValueError("Plik nie zawiera strumienia wideo.")
+    fmt = document.get("format") if isinstance(document.get("format"), dict) else {}
+    selected_tags = video.get("tags") if isinstance(video.get("tags"), dict) else {}
+    format_tags = fmt.get("tags") if isinstance(fmt.get("tags"), dict) else {}
+    fmt["tags"] = {**selected_tags, **format_tags}
+    document["format"] = fmt
+    try:
+        duration = float(fmt.get("duration", video.get("duration")))
+        width, height = int(video["width"]), int(video["height"])
+    except (TypeError, ValueError, KeyError, OverflowError) as exc:
+        raise ValueError("ffprobe nie zwrócił czasu trwania ani wymiarów wideo.") from exc
+    if not math.isfinite(duration) or duration <= 0 or width <= 0 or height <= 0:
+        raise ValueError("Nieprawidłowy czas trwania lub wymiary wideo.")
+    tags = video.get("tags") if isinstance(video.get("tags"), dict) else {}
+    rotation: Any = tags.get("rotate")
+    for item in video.get("side_data_list", []) if isinstance(video.get("side_data_list"), list) else []:
+        if isinstance(item, dict) and item.get("rotation") is not None:
+            rotation = item["rotation"]
+            break
+    try:
+        degrees = round(float(rotation)) % 360 if rotation is not None else 0
+    except (ValueError, TypeError, OverflowError):
+        degrees = 0
+    if degrees in {90, 270}:
+        width, height = height, width
+    fps = _parse_ratio(video.get("avg_frame_rate")) or _parse_ratio(video.get("r_frame_rate")) or 0.0
+    return {
+        "duration_s": duration, "width": width, "height": height, "fps": fps,
+        "has_audio": any(isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams),
+        "taken_at": _video_taken_at(document, path),
+    }
+
+
+def _write_video_preview(source: Path, target: Path, *, ffmpeg: str, duration_s: float) -> tuple[str, str | None]:
+    try:
+        if core._is_link_or_junction(source) or core._is_link_or_junction(target.parent) or core._is_link_or_junction(target):
+            return "failed", "Plik lub ścieżka miniatury wideo jest linkiem symbolicznym/junction."
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if _preview_is_valid(target):
+            return "ready", None
+        sample_time = min(duration_s * 0.15, 2.0)
+        if sample_time >= duration_s:
+            sample_time = 0.0
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.stem}.", suffix=".jpg", dir=target.parent)
+        os.close(descriptor)
+        temporary_path = Path(temporary_name)
+        try:
+            completed = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{sample_time:.9f}", "-i", str(source),
+                 "-frames:v", "1", "-vf", f"scale={PREVIEW_MAX_EDGE}:{PREVIEW_MAX_EDGE}:force_original_aspect_ratio=decrease",
+                 "-an", str(temporary_path)],
+                check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if completed.returncode != 0 and sample_time > 0:
+                completed = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "0", "-i", str(source),
+                     "-frames:v", "1", "-vf", f"scale={PREVIEW_MAX_EDGE}:{PREVIEW_MAX_EDGE}:force_original_aspect_ratio=decrease",
+                     "-an", str(temporary_path)],
+                    check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+            if completed.returncode != 0:
+                detail = completed.stderr.decode("utf-8", "replace") if isinstance(completed.stderr, bytes) else str(completed.stderr)
+                raise ValueError(detail.strip() or "ffmpeg nie utworzył miniatury.")
+            with Image.open(temporary_path) as image:
+                clean = image.convert("RGB")
+                try:
+                    clean.info.clear()
+                    clean.save(temporary_path, format="JPEG", quality=88, optimize=True, exif=b"")
+                finally:
+                    clean.close()
+            os.replace(temporary_path, target)
+            return "ready", None
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    except Exception as exc:
+        return "failed", f"Nie udało się utworzyć miniatury wideo: {type(exc).__name__}: {exc}"
+
+
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -445,18 +580,30 @@ def scan_project(
     _ensure_private_project_dir(target_dir)
 
     scan_errors: list[dict[str, str]] = []
-    discovered = core._discover_images(source_root, scan_errors)
+    discovered = core._discover_images(
+        source_root, scan_errors, extensions=SUPPORTED_STORY_EXTENSIONS | SUPPORTED_VIDEO_EXTENSIONS,
+    )
     if scan_errors:
         first = scan_errors[0]
         raise OSError(
             f"Niekompletny skan ({len(scan_errors)} błędów listowania/sprawdzania wpisów); "
             f"manifest nie został zmieniony. Pierwszy problem: {first['relative_path']}: {first['error']}"
         )
-    paths = [path for path in discovered if path.suffix.casefold() in SUPPORTED_STORY_EXTENSIONS]
-    if not paths:
-        raise ValueError("Nie znaleziono zdjęć JPG/JPEG, PNG ani HEIC/HEIF w katalogu źródłowym.")
+    image_paths = [path for path in discovered if path.suffix.casefold() in SUPPORTED_STORY_EXTENSIONS]
+    video_paths = [path for path in discovered if path.suffix.casefold() in SUPPORTED_VIDEO_EXTENSIONS]
+    ffmpeg = shutil.which("ffmpeg") if video_paths else None
+    ffprobe = shutil.which("ffprobe") if video_paths else None
+    video_warnings: list[str] = []
+    if video_paths and (not ffmpeg or not ffprobe):
+        video_warnings.append(
+            f"Pominięto {len(video_paths)} klipów wideo — do ich skanowania potrzebne są ffmpeg i ffprobe. Zdjęcia zeskanowano normalnie."
+        )
+        video_paths = []
+    paths = sorted((*image_paths, *video_paths), key=lambda path: (path.relative_to(source_root).as_posix().casefold(), path.relative_to(source_root).as_posix()))
+    if not paths and not video_warnings:
+        raise ValueError("Nie znaleziono zdjęć JPG/JPEG, PNG, HEIC/HEIF ani obsługiwanych klipów wideo w katalogu źródłowym.")
     if progress_callback is not None:
-        progress_callback(0, len(paths), f"Znaleziono {len(paths)} zdjęć; przygotowuję skan i podglądy.")
+        progress_callback(0, len(paths), f"Znaleziono {len(image_paths)} zdjęć i {len(video_paths)} klipów wideo; przygotowuję skan i podglądy.")
 
     heif_ready, heif_note = core._enable_heif()
     if gallery_state_path is not None:
@@ -470,14 +617,25 @@ def scan_project(
     duplicate_paths: list[tuple[str, str, str]] = []
     for path_index, path in enumerate(paths, start=1):
         relative_path = path.relative_to(source_root).as_posix()
+        is_video = path.suffix.casefold() in SUPPORTED_VIDEO_EXTENSIONS
         try:
             before = path.stat()
             full_sha256 = _hash_file(path)
-            metadata = core._inspect_photo(path, source_root, heif_ready, heif_note)
+            if is_video:
+                assert ffprobe and ffmpeg
+                metadata = _probe_video(path, ffprobe)
+            else:
+                metadata = core._inspect_photo(path, source_root, heif_ready, heif_note)
             after = path.stat()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            if is_video:
+                video_warnings.append(f"Pominięto klip {relative_path}: {exc}")
+                continue
             raise OSError(f"Nie udało się bezpiecznie zeskanować {relative_path}; manifest nie został zmieniony: {exc}") from exc
         if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+            if is_video:
+                video_warnings.append(f"Pominięto klip {relative_path}: plik zmienił się podczas skanowania.")
+                continue
             raise OSError(f"Plik zmienił się podczas skanowania ({relative_path}); powtórz skan. Manifest nie został zmieniony.")
 
         photo_id = full_sha256[:12]
@@ -491,36 +649,41 @@ def scan_project(
                 )
             duplicate_paths.append((photo_id, previous_path, relative_path))
             if progress_callback is not None:
-                progress_callback(path_index, len(paths), f"Skanowanie {path_index}/{len(paths)} zdjęć…")
+                progress_callback(path_index, len(paths), f"Skanowanie {path_index}/{len(paths)} elementów…")
             continue
         seen_ids[photo_id] = (full_sha256, relative_path)
 
         preview_relative = f"previews/{photo_id}.jpg"
         preview_path = target_dir / preview_relative
-        preview_status, preview_error = _write_preview(path, preview_path, heif_ready=heif_ready)
-        dimensions = metadata.get("dimensions") or {}
-        record = {
-            "photo_id": photo_id,
-            "relative_path": relative_path,
-            "folder_tags": list(Path(relative_path).parts[:-1]),
-            "taken_at": _taken_at(metadata),
-            "dimensions": {
-                "width": dimensions.get("width_px"),
-                "height": dimensions.get("height_px"),
-            },
-            "orientation": metadata.get("exif_orientation"),
-            "display_orientation": metadata.get("orientation"),
-            "gps": _gps_payload(metadata),
-            "place_label": _safe_place_label(place_labels.get(relative_path)),
-            "read_status": metadata.get("read_status", "read_error"),
-            "read_error": metadata.get("read_error"),
-            "preview_path": preview_relative,
-            "preview_status": preview_status,
-            "preview_error": preview_error,
-        }
+        if is_video:
+            preview_status, preview_error = _write_video_preview(path, preview_path, ffmpeg=ffmpeg or "ffmpeg", duration_s=metadata["duration_s"])
+            record = {
+                "photo_id": photo_id, "media_type": "video", "relative_path": relative_path,
+                "folder_tags": list(Path(relative_path).parts[:-1]), "taken_at": metadata["taken_at"],
+                "duration_s": metadata["duration_s"], "width": metadata["width"], "height": metadata["height"],
+                "fps": metadata["fps"], "has_audio": metadata["has_audio"],
+                "dimensions": {"width": metadata["width"], "height": metadata["height"]},
+                "orientation": None, "display_orientation": "portrait" if metadata["height"] > metadata["width"] else "landscape",
+                "gps": {"latitude": None, "longitude": None, "status": "brak"},
+                "place_label": _safe_place_label(place_labels.get(relative_path)),
+                "read_status": "video_metadata", "read_error": None,
+                "preview_path": preview_relative, "preview_status": preview_status, "preview_error": preview_error,
+            }
+        else:
+            preview_status, preview_error = _write_preview(path, preview_path, heif_ready=heif_ready)
+            dimensions = metadata.get("dimensions") or {}
+            record = {
+                "photo_id": photo_id, "media_type": "photo", "relative_path": relative_path,
+                "folder_tags": list(Path(relative_path).parts[:-1]), "taken_at": _taken_at(metadata),
+                "dimensions": {"width": dimensions.get("width_px"), "height": dimensions.get("height_px")},
+                "orientation": metadata.get("exif_orientation"), "display_orientation": metadata.get("orientation"),
+                "gps": _gps_payload(metadata), "place_label": _safe_place_label(place_labels.get(relative_path)),
+                "read_status": metadata.get("read_status", "read_error"), "read_error": metadata.get("read_error"),
+                "preview_path": preview_relative, "preview_status": preview_status, "preview_error": preview_error,
+            }
         records.append(record)
         if progress_callback is not None:
-            progress_callback(path_index, len(paths), f"Skanowanie i podglądy: {path_index}/{len(paths)} zdjęć.")
+            progress_callback(path_index, len(paths), f"Skanowanie i podglądy: {path_index}/{len(paths)} elementów.")
 
     if duplicate_paths:
         details = "; ".join(f"{photo_id}: {first} == {second}" for photo_id, first, second in duplicate_paths[:5])
@@ -550,7 +713,7 @@ def scan_project(
             "gallery_place_labels_loaded": len(place_labels),
             "moment_count": len(moments["episodes"]),
         },
-        "warnings": [warning for warning in (gallery_warning, heif_note if unsupported_heif else None) if warning],
+        "warnings": [warning for warning in (gallery_warning, heif_note if unsupported_heif else None, *video_warnings) if warning],
     }
     _atomic_write_json(target_dir / "moments.json", moments)
     _atomic_write_json(target_dir / "manifest.json", manifest)

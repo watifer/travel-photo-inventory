@@ -86,6 +86,8 @@ def _read_manifest(project_id: str, project_dir: Path) -> tuple[dict[str, Any], 
         if not isinstance(photo_id, str) or not PHOTO_ID_RE.fullmatch(photo_id) or photo_id in seen:
             raise AiError("manifest.json zawiera photo_id nieprawidłowe lub powtórzone.")
         seen.add(photo_id)
+        if photo.get("media_type", "photo") not in {"photo", "video"}:
+            raise AiError(f"Nieprawidłowy media_type dla elementu {photo_id}.")
         if not isinstance(photo.get("folder_tags"), list) or not all(isinstance(tag, str) for tag in photo["folder_tags"]):
             raise AiError(f"Nieprawidłowe folder_tags dla zdjęcia {photo_id}.")
         if photo.get("taken_at") is not None and not isinstance(photo.get("taken_at"), str):
@@ -145,13 +147,13 @@ def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]]) -> list[d
     moments = _load_moments(project_dir / "moments.json", photos)
     selected_ids = moments.get("vision_photo_ids")
     if not isinstance(selected_ids, list) or not selected_ids:
-        return list(photos)
+        return [photo for photo in photos if photo.get("media_type", "photo") != "video"]
     by_id = {photo["photo_id"]: photo for photo in photos}
     if any(not isinstance(photo_id, str) for photo_id in selected_ids) or len(selected_ids) != len(set(selected_ids)):
         raise AiError("moments.json zawiera powtórzone lub nieprawidłowe ID zdjęć do Vision AI.")
     if any(photo_id not in by_id for photo_id in selected_ids):
         raise AiError("moments.json zawiera nieprawidłowy wybór zdjęć do Vision AI.")
-    return [by_id[photo_id] for photo_id in selected_ids]
+    return [by_id[photo_id] for photo_id in selected_ids if by_id[photo_id].get("media_type", "photo") != "video"]
 
 
 def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dict[str, Any]:
@@ -403,13 +405,14 @@ def run_describe(
     output = stream or sys.stdout
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
-    _manifest, photos = _read_manifest(slug, folder)
+    _manifest, all_photos = _read_manifest(slug, folder)
     config = load_ai_config(config_path)
     vision_model = config.vision_model or config.model
     max_photos = config.max_vision_photos if max_vision_photos is None else max_vision_photos
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or not 0 <= max_photos <= 5000:
         raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
-    moments = _load_moments(folder / "moments.json", photos)
+    moments = _load_moments(folder / "moments.json", all_photos)
+    photos = [photo for photo in all_photos if photo.get("media_type", "photo") != "video"]
     # Optional local ONNX vectors improve the preselection. The lexical selector
     # remains the exact fallback when packages/model/index are unavailable.
     embeddings = None

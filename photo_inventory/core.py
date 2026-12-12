@@ -363,8 +363,14 @@ def _sort_key(name: str) -> tuple[str, str]:
     return name.casefold(), name
 
 
-def _discover_images(source_root: Path, scan_errors: list[dict[str, str]]) -> list[Path]:
+def _discover_images(
+    source_root: Path,
+    scan_errors: list[dict[str, str]],
+    *,
+    extensions: frozenset[str] | set[str] | None = None,
+) -> list[Path]:
     images: list[Path] = []
+    supported = extensions if extensions is not None else SUPPORTED_EXTENSIONS
 
     def record_error(target: Path | None, stage: str, exc: OSError) -> None:
         try:
@@ -396,7 +402,7 @@ def _discover_images(source_root: Path, scan_errors: list[dict[str, str]]) -> li
             path = current_path / filename
             if skip_link_or_junction(path):
                 continue
-            if path.suffix.casefold() in SUPPORTED_EXTENSIONS:
+            if path.suffix.casefold() in supported:
                 images.append(path)
 
     images.sort(key=lambda path: (path.relative_to(source_root).as_posix().casefold(), path.relative_to(source_root).as_posix()))

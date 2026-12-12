@@ -166,6 +166,21 @@ class RendererTests(unittest.TestCase):
     def _mock_binaries(self):
         return patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}")
 
+    def test_video_render_config_values_are_strictly_validated(self):
+        cases = [
+            ("video_default_clip_s", 0.49), ("video_default_clip_s", True),
+            ("video_audio_duck_level", 0.0), ("video_audio_duck_level", float("nan")),
+            ("video_audio_duck_fade_down_s", 0.0), ("video_audio_duck_fade_up_s", 11.0),
+            ("video_audio_fade_s", 5.01), ("video_audio_volume", 3.01),
+            ("video_audio_target_rms_dbfs", -41), ("video_audio_max_gain_db", 24.1),
+            ("video_audio_peak_ceiling_dbfs", 0), ("video_audio_min_active_rms_dbfs", -81),
+        ]
+        for index, (field, invalid) in enumerate(cases):
+            config_path = self.root / f"invalid-video-{index}.yaml"
+            config_path.write_text(f"render:\n  {field}: {invalid!r}\n", encoding="utf-8")
+            with self.subTest(field=field, invalid=invalid), self.assertRaises(RenderError):
+                load_render_config(config_path)
+
     def test_profile_defaults_and_configurable_final_4k_and_credits_formats(self):
         defaults, profiles, _config_dir = load_render_config(self.root / "missing.yaml")
         self.assertEqual((profiles["draft"].width, profiles["draft"].height, profiles["draft"].fps), (1920, 1080, 30))
