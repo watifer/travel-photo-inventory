@@ -21,7 +21,7 @@ DEFAULT_MAX_SCENES = 35
 DEFAULT_MAX_VISION_PHOTOS = 150
 DEFAULT_PACE = "naturalne"
 PACE_VALUES = ("spokojne", "naturalne", "dynamiczne")
-MAX_STORY_SCENES = 65
+MAX_STORY_SCENES = 1000
 MODEL_PLACEHOLDER = "SET_MODEL_FROM_LIST_MODELS"
 MODEL_NAME_RE = re.compile(r"^(?:(?:models|tunedModels)/)?[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 

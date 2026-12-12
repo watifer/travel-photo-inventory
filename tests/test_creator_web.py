@@ -1046,6 +1046,29 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(written["font_path"], "/fonts/custom.ttf")
         self.assertTrue(written["custom_option"])
 
+    def test_storyboard_save_accepts_more_than_100_scenes(self):
+        scenes = [{"scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {i}", "duration_s": 2.5} for i in range(105)]
+        saved = self.app.save_storyboard(self.project_id, {"title": "Długi film", "scenes": scenes})
+        self.assertEqual(len(saved["scenes"]), 105)
+        self.assertEqual(len(self.app.project(self.project_id)["storyboard"]["scenes"]), 105)
+
+    def test_creator_ui_keeps_advisory_and_draft_interactions_nonblocking(self):
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertIn("do 100 scen (wskazówka)", page)
+        self.assertIn("sceneCountWarning", script)
+        self.assertIn("przygotowanieirendermogąpotrwaćdłużej", script)
+        self.assertIn("sessionStorage.getItem(draftStorageKey(id))", script)
+        self.assertIn('data-draft-key="feedback"', page)
+        self.assertIn('saveDraft(input.dataset.draftKey,"")', script)
+        self.assertIn("awaitflushSave();awaitstartTask(", script)
+        self.assertIn('if(project?.project_id&&project.project_id!==id)clearProjectDraft(project.project_id)', script)
+        self.assertIn('clearProjectDraft(project?.project_id);project=null', script)
+        self.assertIn('if(opening)requestAnimationFrame(()=>$("feedbackText").focus())', script)
+        self.assertIn('Wpisz,cochceszpoprawić.', script)
+        self.assertIn('do 100 scen (wskazówka)', page)
+        self.assertIn('Maksimum scen (do 100, wskazówka)', page)
+
     def test_caption_limit_is_500_and_501_is_rejected(self):
         self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
             {"photo_id": self.ids[0], "caption": "x" * 500, "duration_s": 5},
