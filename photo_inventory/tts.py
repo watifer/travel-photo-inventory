@@ -189,7 +189,7 @@ def is_spoken_scene(scene: Any) -> bool:
     else:
         scene_type = getattr(scene, "scene_type", "photo")
         caption = getattr(scene, "caption", "")
-    return scene_type != "title_card" and isinstance(caption, str) and bool(caption.strip())
+    return scene_type == "photo" and isinstance(caption, str) and bool(caption.strip())
 
 
 def normalize_text(text: str) -> str:

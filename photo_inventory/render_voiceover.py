@@ -71,7 +71,7 @@ def fit_voiceover_timeline(
         changed = False
         windows = []
         for scene in adjusted:
-            if getattr(scene, "scene_type", "photo") == "title_card":
+            if getattr(scene, "scene_type", "photo") != "photo":
                 continue
             speech_s = speech_durations.get(scene.scene_order)
             if speech_s is None:
@@ -105,7 +105,7 @@ def fit_voiceover_timeline(
         if changed:
             continue
         for scene in adjusted:
-            if getattr(scene, "scene_type", "photo") == "title_card":
+            if getattr(scene, "scene_type", "photo") != "photo":
                 continue
             speech_s = speech_durations.get(scene.scene_order)
             if speech_s is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 import os
 import shutil
 import subprocess
@@ -58,6 +59,7 @@ from photo_inventory.render import (
     _forced_fade_indices,
     _pace_transition_seconds,
     _load_project,
+    _inspect_scenes,
     render_title_card_png,
     _split_render_plan,
     build_timeline_plan,
@@ -713,6 +715,63 @@ class RendererTests(unittest.TestCase):
                     self.assertIn("[voice]anull[aout]", graph)
                 subprocess.run(command, check=True, timeout=30, capture_output=True)
                 self.assertGreater(output.stat().st_size, 0)
+
+    def test_video_filter_graph_has_exact_trim_geometry_and_audio_mix(self):
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        config, _profiles, _config_dir = load_render_config(self.config)
+        config = replace(config, include_credits=False)
+        video = RenderScene(
+            scene_order=1, photo_id="900000000001", caption="", duration_s=2.0,
+            image_path=self.source / "sample.mp4", relative_path="sample.mp4",
+            image_width=90, image_height=160, scene_type="video", clip_start_s=0.4,
+            clip_end_s=2.4, video_audio="on", has_audio=True,
+        )
+        plan = build_timeline_plan([video], profile, config, credits_duration_s=2.0)
+        assets = [
+            SegmentAsset(Path(f"segment-{index}.bin"), is_video=(segment.scene is not None and segment.scene.scene_type == "video"))
+            for index, segment in enumerate(plan.segments)
+        ]
+        indexes = [(index,) for index in range(len(plan.segments))]
+        video_input_index = next(index for index, segment in enumerate(plan.segments) if segment.scene is video)
+        graph = _build_filter_graph(
+            plan, assets, input_indexes=indexes, audio_indexes=(), music=None,
+            config=config, credits_layout=CreditsLayout((), (), 1, 0),
+        )
+        self.assertIn("trim=start=0.400000000:end=2.400000000", graph)
+        self.assertIn("split=2[vidbgsrc][vidfgsrc]", graph)
+        self.assertIn(f"[{video_input_index}:a:0]", graph)
+        self.assertIn("amix=inputs=1", graph)
+        command, _ = build_ffmpeg_command(
+            "ffmpeg", self.root / "out.mp4", self.root / "filter.txt", plan, assets,
+            music=None, config=config, credits_layout=CreditsLayout((), (), 1, 0),
+        )
+        self.assertIn("[aout]", command)
+
+    def test_video_scenes_allow_disjoint_reuse_and_default_muted_without_captions(self):
+        photo_id = "900000000001"
+        clip = self.source / "sample.mp4"
+        clip.write_bytes(b"not decoded during project validation")
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            "photo_id": photo_id, "relative_path": clip.name, "media_type": "video",
+            "duration_s": 8.0, "width": 1920, "height": 1080, "has_audio": True,
+        })
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        storyboard["scenes"] = [
+            {"scene_order": 1, "scene_type": "video", "photo_id": photo_id,
+             "caption": "no subtitles", "clip_start_s": 0.5, "clip_end_s": 2.5},
+            {"scene_order": 2, "scene_type": "video", "photo_id": photo_id,
+             "caption": "also ignored", "clip_start_s": 5.0, "clip_end_s": 7.0},
+        ]
+        (self.project / "storyboard.json").write_text(json.dumps(storyboard), encoding="utf-8")
+        photos, scenes, source_root, _title = _load_project("render-test", self.project)
+        self.assertEqual([scene["duration_s"] for scene in scenes], [2.0, 2.0])
+        self.assertEqual([scene["caption"] for scene in scenes], ["", ""])
+        self.assertEqual([scene["video_audio"] for scene in scenes], ["muted", "muted"])
+        checked = _inspect_scenes(scenes, photos, source_root, limit=None)
+        self.assertEqual([scene.scene_type for scene in checked], ["video", "video"])
+        self.assertEqual([scene.photo_id for scene in checked], [photo_id, photo_id])
 
     def test_dry_run_with_limit_checks_timeline_without_running_ffmpeg(self):
         output = io.StringIO()
@@ -1494,6 +1553,52 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(float(stream["duration"]), result["total_frames"] / 10, delta=1e-6)
 
 
+
+    def test_disjoint_video_clips_render_with_and_without_original_audio(self):
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg/ffprobe are required for this offline integration test")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            source.mkdir(); project.mkdir()
+            clip = source / "clip.mp4"
+            generated = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "color=c=teal:s=160x90:r=10:d=3", "-f", "lavfi", "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3", "-shortest", "-c:v", "libx264",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(clip),
+            ], capture_output=True, text=True)
+            if generated.returncode:
+                self.skipTest(f"Local FFmpeg lacks test source/codec components: {generated.stderr[-500:]}")
+            photo_id = "300000000001"
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA, "project_id": "video-smoke", "source_root": str(source),
+                "photos": [{"photo_id": photo_id, "relative_path": clip.name, "media_type": "video",
+                            "duration_s": 3.0, "width": 160, "height": 90, "has_audio": True}],
+            }), encoding="utf-8")
+            scenes = [
+                {"scene_order": 1, "scene_type": "video", "photo_id": photo_id, "caption": "ignored",
+                 "clip_start_s": 0.2, "clip_end_s": 1.2, "video_audio": "muted"},
+                {"scene_order": 2, "scene_type": "video", "photo_id": photo_id, "caption": "ignored",
+                 "clip_start_s": 1.5, "clip_end_s": 2.5, "video_audio": "on"},
+            ]
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA, "title": "video test", "scenes": scenes,
+            }), encoding="utf-8")
+            config = root / "render.yaml"
+            config.write_text(
+                "render:\n  include_credits: false\n  intro_duration_s: 0.5\n  transition_s: 0.2\n  pre_credits_black_s: 0.2\n  outro_duration_s: 0.5\n  first_scene_fade_in_s: 0\n  last_scene_fade_out_s: 0\n"
+                "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 10\n      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "video.mp4"
+            result = run_render("video-smoke", project_dir=project, config_path=config, output_path=output)
+            self.assertEqual(result["voice_clip_count"], 0)
+            streams = json.loads(subprocess.run([
+                ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(output),
+            ], check=True, capture_output=True, text=True).stdout)["streams"]
+            self.assertEqual([item["codec_type"] for item in streams], ["video", "audio"])
 
     def test_mixed_title_card_voiceover_music_real_ffmpeg_smoke(self):
         with tempfile.TemporaryDirectory() as temporary:

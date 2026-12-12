@@ -114,6 +114,10 @@ class RenderScene:
     image_width: int
     image_height: int
     scene_type: str = "photo"
+    clip_start_s: float = 0.0
+    clip_end_s: float = 0.0
+    video_audio: str = "muted"
+    has_audio: bool = False
 
     @property
     def orientation(self) -> str:
@@ -538,8 +542,11 @@ def _load_project(
         photo_id = photo.get("photo_id")
         if not isinstance(photo_id, str) or not PHOTO_ID_RE.fullmatch(photo_id) or photo_id in seen_ids:
             raise RenderError("manifest.json zawiera nieprawidłowe lub powtórzone photo_id.")
+        media_type = photo.get("media_type", "photo")
+        if media_type not in {"photo", "video"}:
+            raise RenderError(f"Nieprawidłowy media_type dla elementu {photo_id}.")
         seen_ids.add(photo_id)
-        photos.append(photo)
+        photos.append({**photo, "media_type": media_type})
 
     storyboard = _load_json(project_dir / "storyboard.json", description="storyboard.json")
     if storyboard.get("schema_version") != STORYBOARD_SCHEMA:
@@ -548,10 +555,10 @@ def _load_project(
     scenes = storyboard.get("scenes")
     if not isinstance(title, str) or not title.strip() or not isinstance(scenes, list) or not scenes:
         raise RenderError("storyboard.json musi zawierać title oraz co najmniej jedną scenę.")
-    photo_ids = {photo["photo_id"] for photo in photos}
+    by_id = {photo["photo_id"]: photo for photo in photos}
     checked_scenes: list[dict[str, Any]] = []
     seen_orders: set[int] = set()
-    seen_scene_photos: set[str] = set()
+    seen_photo_scenes: set[str] = set()
     for scene in scenes:
         if not isinstance(scene, dict):
             raise RenderError("storyboard.json zawiera nieprawidłową scenę.")
@@ -562,21 +569,54 @@ def _load_project(
         duration = scene.get("duration_s", 2.5 if scene_type == "title_card" else None)
         if isinstance(order, bool) or not isinstance(order, int) or order < 1 or order in seen_orders:
             raise RenderError("scene_order musi być dodatnie i unikalne.")
-        if scene_type not in {"photo", "title_card"}:
+        if scene_type not in {"photo", "video", "title_card"}:
             raise RenderError(f"Nieobsługiwany scene_type w scenie {order}.")
+        cleaned = dict(scene)
         if scene_type == "title_card":
             if photo_id is not None:
                 raise RenderError("Plansza title_card musi mieć photo_id: null.")
+            maximum_duration = 120.0
+        elif scene_type == "video":
+            media = by_id.get(photo_id)
+            if media is None or media.get("media_type", "photo") != "video":
+                raise RenderError(f"Scena wideo {order} nie wskazuje klipu wideo z manifestu.")
+            media_duration = media.get("duration_s")
+            if isinstance(media_duration, bool) or not isinstance(media_duration, (int, float)) or not math.isfinite(float(media_duration)) or media_duration <= 0:
+                raise RenderError(f"Manifest zawiera nieprawidłowy duration_s dla wideo {photo_id}.")
+            start = scene.get("clip_start_s", 0.0)
+            end = scene.get("clip_end_s", min(float(media_duration), 5.0))
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (start, end)):
+                raise RenderError(f"Nieprawidłowe granice wycinka w scenie wideo {order}.")
+            start, end = float(start), float(end)
+            if start < 0 or end <= start or end > float(media_duration) or end - start + 1e-9 < min(1.0, float(media_duration)):
+                raise RenderError(f"Wycinek w scenie wideo {order} wykracza poza plik albo jest za krótki.")
+            duration = end - start
+            supplied_duration = scene.get("duration_s", duration)
+            if isinstance(supplied_duration, bool) or not isinstance(supplied_duration, (int, float)) or not math.isclose(float(supplied_duration), duration, rel_tol=0.0, abs_tol=1e-6):
+                raise RenderError(f"duration_s sceny wideo {order} nie odpowiada granicom wycinka.")
+            audio = scene.get("video_audio", "muted")
+            if audio not in {"muted", "on"}:
+                raise RenderError(f"video_audio sceny {order} musi mieć wartość muted albo on.")
+            has_audio = bool(media.get("has_audio", False))
+            if not has_audio:
+                audio = "muted"
+            caption = ""
+            cleaned.update({"clip_start_s": start, "clip_end_s": end, "video_audio": audio, "has_audio": has_audio})
+            maximum_duration = float(media_duration)
         else:
-            if not isinstance(photo_id, str) or photo_id not in photo_ids or photo_id in seen_scene_photos:
-                raise RenderError(f"Storyboard wskazuje nieznane lub powtórzone photo_id: {photo_id!r}.")
-            seen_scene_photos.add(photo_id)
+            media = by_id.get(photo_id)
+            if media is None or media.get("media_type", "photo") == "video":
+                raise RenderError(f"Scena zdjęciowa {order} nie wskazuje zdjęcia z manifestu.")
+            if not isinstance(photo_id, str) or photo_id in seen_photo_scenes:
+                raise RenderError(f"Storyboard zawiera powtórzone photo_id zdjęcia: {photo_id!r}.")
+            seen_photo_scenes.add(photo_id)
+            maximum_duration = 120.0
         if not isinstance(caption, str) or len(caption.strip()) > 500:
             raise RenderError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
-        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= 120:
-            raise RenderError(f"duration_s dla sceny {order} musi być większe od 0 i nie większe niż 120.")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= maximum_duration:
+            raise RenderError(f"duration_s dla sceny {order} musi być większe od 0 i mieścić się w granicy.")
         seen_orders.add(order)
-        checked_scenes.append({**scene, "scene_type": scene_type, "caption": caption.strip(), "duration_s": float(duration)})
+        checked_scenes.append({**cleaned, "scene_type": scene_type, "caption": caption.strip(), "duration_s": float(duration)})
     if seen_orders != set(range(1, len(checked_scenes) + 1)):
         raise RenderError("scene_order w storyboard.json musi być ciągłe od 1.")
     checked_scenes.sort(key=lambda scene: scene["scene_order"])
@@ -1118,7 +1158,18 @@ def build_timeline_plan(
 ) -> RenderPlan:
     if not scenes:
         raise RenderError("Po zastosowaniu --limit nie pozostały sceny do renderowania.")
-    transition_frames = _round_frames(config.transition_s, profile.fps)
+    requested_transition_frames = _round_frames(config.transition_s, profile.fps)
+    safe_scene_frames = [
+        _round_frames(scene.duration_s, profile.fps)
+        for scene in scenes if scene.scene_type != "title_card"
+    ]
+    if safe_scene_frames:
+        max_safe_transition = min(frame_count - 1 for frame_count in safe_scene_frames)
+        if max_safe_transition < 1:
+            raise RenderError("Klip lub scena jest zbyt krótka, aby połączyć ją przejściem.")
+        transition_frames = min(requested_transition_frames, max_safe_transition)
+    else:
+        transition_frames = requested_transition_frames
     specs: list[tuple[str, str, int, RenderScene | None]] = [
         ("INTRO", "intro", _round_frames(config.intro_duration_s, profile.fps), None),
         ("CZARNA KŁADKA OTWARCIA", "opening_black", transition_frames, None),
@@ -1429,14 +1480,28 @@ def _inspect_scenes(
         photo = by_id[scene["photo_id"]]
         relative_path = photo.get("relative_path")
         image_path = _resolve_original_path(source_root, relative_path)
-        width, height = inspect_image(image_path)
-        if width < 1 or height < 1:
-            raise RenderError(f"Nieprawidłowe wymiary zdjęcia {relative_path!r}.")
-        checked.append(RenderScene(
-            scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption=scene["caption"],
-            duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
-            image_width=width, image_height=height, scene_type="photo",
-        ))
+        if scene_type == "video":
+            dimensions = photo.get("dimensions") if isinstance(photo.get("dimensions"), dict) else {}
+            width = int(photo.get("width") or dimensions.get("width") or 0)
+            height = int(photo.get("height") or dimensions.get("height") or 0)
+            if width < 1 or height < 1:
+                raise RenderError(f"Nieprawidłowe wymiary klipu wideo {relative_path!r}.")
+            checked.append(RenderScene(
+                scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption="",
+                duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
+                image_width=width, image_height=height, scene_type="video",
+                clip_start_s=scene["clip_start_s"], clip_end_s=scene["clip_end_s"],
+                video_audio=scene["video_audio"], has_audio=scene["has_audio"],
+            ))
+        else:
+            width, height = inspect_image(image_path)
+            if width < 1 or height < 1:
+                raise RenderError(f"Nieprawidłowe wymiary zdjęcia {relative_path!r}.")
+            checked.append(RenderScene(
+                scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption=scene["caption"],
+                duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
+                image_width=width, image_height=height, scene_type="photo",
+            ))
     return checked
 
 
@@ -1501,7 +1566,9 @@ def _print_plan(
     print(f"Kodowanie wideo: {video_encoder}", file=stream)
     title_cards = sum(scene.scene_type == "title_card" for scene in scenes)
     photos_only = [scene for scene in scenes if scene.scene_type == "photo"]
-    print(f"Sceny: {plan.scene_count} | plansze: {title_cards} | zdjęcia pionowe: {sum(scene.orientation == 'portrait' for scene in photos_only)} | poziome: {sum(scene.orientation == 'landscape' for scene in photos_only)}", file=stream)
+    videos = [scene for scene in scenes if scene.scene_type == "video"]
+    active_video_audio = sum(scene.video_audio == "on" and scene.has_audio for scene in videos)
+    print(f"Sceny: {plan.scene_count} | plansze: {title_cards} | wideo: {len(videos)} (dźwięk włączony: {active_video_audio}) | zdjęcia pionowe: {sum(scene.orientation == 'portrait' for scene in photos_only)} | poziome: {sum(scene.orientation == 'landscape' for scene in photos_only)}", file=stream)
     print(f"Napisy końcowe: {plan.credits_line_count} linii.", file=stream)
     print(f"Wyjście: {output_path}", file=stream)
     if music is None:
@@ -1663,6 +1730,29 @@ def _build_filter_graph(
                     scene_filters.append(f"fade=t=out:st={max(0.0, scene_duration_s - fade_out):.6f}:d={fade_out:.6f}:color=black")
                 scene_filters.extend(["setsar=1", "format=yuv420p", color_metadata, f"tpad=stop_mode=clone:stop_duration={1 / fps:.9f}", f"fps=fps={fps}", f"trim=end_frame={render_frames}", f"settb=1/{fps}"])
                 graph.append(",".join(scene_filters) + f"[{clip}]")
+            elif scene.scene_type == "video":
+                clip_duration = scene.duration_s
+                clip_end = scene.clip_end_s
+                visual = (
+                    f"[{primary}:v]trim=start={scene.clip_start_s:.9f}:end={clip_end:.9f},"
+                    f"setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},"
+                )
+                if scene.image_height > scene.image_width:
+                    visual += (
+                        "split=2[vidbgsrc][vidfgsrc];"
+                        f"[vidbgsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                        f"crop={width}:{height},boxblur=20:10,setsar=1[vidbg];"
+                        f"[vidfgsrc]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                        "setsar=1[vidfg];"
+                        f"[vidbg][vidfg]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                    )
+                else:
+                    visual += f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},"
+                visual += (
+                    f"trim=duration={clip_duration:.9f},tpad=stop_mode=clone:stop_duration={max(0, render_frames - _round_frames(clip_duration, fps)) / fps:.9f},"
+                    f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv420p,{color_metadata}[{clip}]"
+                )
+                graph.append(visual)
             else:
                 motion = segment.motion_index if segment.motion_index is not None else index - 1
                 frames = max(1, render_frames - 1)
@@ -1792,15 +1882,26 @@ def _build_filter_graph(
     for transition_index, (next_clip, transition) in enumerate(zip(clip_labels[1:], plan.transitions), start=1):
         output_label = f"xf{transition_index}"
         offset_s = transition.offset_frame / fps
-        duration_s = transition.duration_frames / fps
+        current_segment = plan.segments[transition_index - 1]
         next_segment = plan.segments[transition_index]
+        safe_transition_frames = min(
+            transition.duration_frames,
+            max(1, current_segment.duration_frames - 1),
+            max(1, next_segment.duration_frames - 1),
+        )
+        duration_s = safe_transition_frames / fps
         transition_cycle_index = (
             transition_indices[transition_index - 1]
             if transition_indices is not None
             else transition_index - 1
         )
-        current_segment = plan.segments[transition_index - 1]
+        same_video_source = (
+            current_segment.scene is not None and next_segment.scene is not None
+            and current_segment.scene.scene_type == next_segment.scene.scene_type == "video"
+            and current_segment.scene.photo_id == next_segment.scene.photo_id
+        )
         transition_name = (
+            "fadeblack" if same_video_source else
             "fade"
             if next_segment.kind in {"opening_black", "pre_credits_black"}
             or current_segment.kind == "opening_black"
@@ -1820,8 +1921,57 @@ def _build_filter_graph(
         f"format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[vout]"
     )
 
+    active_video_segments = [
+        (index, segment, indexes[0])
+        for index, (segment, indexes) in enumerate(zip(plan.segments, input_indexes))
+        if segment.kind == "scene" and segment.scene is not None
+        and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
+        and segment.scene.has_audio
+    ]
     if music is not None:
-        graph.extend(_build_music_filter_graph(music, audio_indexes, config, plan.duration_s))
+        music_graph = _build_music_filter_graph(music, audio_indexes, config, plan.duration_s)
+        if active_video_segments:
+            music_graph = [line.replace("[aout]", "[musicout]") for line in music_graph]
+        graph.extend(music_graph)
+    audio_labels: list[str] = ["musicout"] if music is not None and active_video_segments else []
+    for audio_index, (segment_index, segment, source_index) in enumerate(active_video_segments):
+        scene = segment.scene
+        assert scene is not None
+        label = f"videovoice{audio_index}"
+        delay_ms = max(0, round(segment.start_frame / fps * 1000))
+        fade = min(config.video_audio_fade_s, scene.duration_s / 2)
+        graph.append(
+            f"[{source_index}:a:0]atrim=start={scene.clip_start_s:.9f}:end={scene.clip_end_s:.9f},"
+            f"asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"loudnorm=I={config.video_audio_target_rms_dbfs:.3f}:TP={config.video_audio_peak_ceiling_dbfs:.3f}:LRA=11,"
+            f"volume={config.video_audio_volume:.6f},afade=t=in:st=0:d={fade:.6f},"
+            f"afade=t=out:st={max(0.0, scene.duration_s-fade):.9f}:d={fade:.6f},"
+            f"adelay={delay_ms}|{delay_ms},apad=whole_dur={plan.duration_s:.9f},"
+            f"atrim=duration={plan.duration_s:.9f},asetpts=PTS-STARTPTS[{label}]"
+        )
+        audio_labels.append(label)
+    if audio_labels and active_video_segments:
+        video_labels = audio_labels[1:] if music is not None else audio_labels
+        if music is not None:
+            graph.append(
+                "".join(f"[{label}]" for label in video_labels)
+                + f"amix=inputs={len(video_labels)}:duration=longest:normalize=0[sidechain]"
+            )
+            graph.append(
+                f"[musicout][sidechain]sidechaincompress=threshold=0.020:ratio={1 / config.video_audio_duck_level:.6f}:"
+                f"attack={config.video_audio_duck_fade_down_s * 1000:.3f}:"
+                f"release={config.video_audio_duck_fade_up_s * 1000:.3f}[musicduck]"
+            )
+            audio_labels = ["musicduck", *video_labels]
+        graph.append(
+            "".join(f"[{label}]" for label in audio_labels)
+            + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0,"
+            f"alimiter=limit={10 ** (config.video_audio_peak_ceiling_dbfs / 20):.6f}[aout]"
+        )
+    elif active_video_segments:
+        graph.append(
+            f"[{audio_labels[0]}]alimiter=limit={10 ** (config.video_audio_peak_ceiling_dbfs / 20):.6f}[aout]"
+        )
     return ";\n".join(graph)
 
 
@@ -1944,14 +2094,20 @@ def build_ffmpeg_command(
     # FFmpeg's file-backed option syntax avoids Windows command-line length
     # limits for larger storyboards; run_render falls back for older releases.
     command.extend(["-/filter_complex", str(filter_script), "-map", "[vout]"])
-    if music is not None:
+    has_video_audio = any(
+        segment.kind == "scene" and segment.scene is not None
+        and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
+        and segment.scene.has_audio
+        for segment in plan.segments
+    )
+    if music is not None or has_video_audio:
         command.extend(["-map", "[aout]"])
     else:
         command.append("-an")
     profile = plan.profile
     command.extend(["-frames:v", str(plan.total_frames)])
     _append_h264_options(command, profile, config, intermediate=intermediate)
-    if music is not None and not intermediate:
+    if (music is not None or has_video_audio) and not intermediate:
         command.extend(
             [
                 "-c:a", "aac",
@@ -2071,6 +2227,9 @@ def _prepare_assets(
                 assets.append(SegmentAsset(path))
                 continue
             assert segment.scene.image_path is not None
+            if segment.scene.scene_type == "video":
+                assets.append(SegmentAsset(segment.scene.image_path, is_video=True))
+                continue
             frame = prepare_scene_frame(segment.scene.image_path, width, height, config.portrait_background)
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
