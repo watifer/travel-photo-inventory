@@ -1585,7 +1585,14 @@ def run_storyboard(
         raise AiError("--min-scenes nie może być większe niż --max-scenes.")
     target_min_scenes = min(requested_min, len(photos))
     feedback_video_count = len(existing_video_refs) if feedback_text else 0
-    target_max_scenes = min(requested_max, len(photos) + feedback_video_count)
+    existing_scene_count = 0
+    if feedback_text and (folder / "storyboard.json").exists():
+        try:
+            existing_doc = json.loads((folder / "storyboard.json").read_text(encoding="utf-8"))
+            existing_scene_count = len(existing_doc.get("scenes", [])) if isinstance(existing_doc, dict) and isinstance(existing_doc.get("scenes"), list) else 0
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            existing_scene_count = 0
+    target_max_scenes = min(MAX_STORY_SCENES, max(requested_max, existing_scene_count) if feedback_text else min(requested_max, len(photos) + feedback_video_count))
     target = folder / "storyboard.json"
     target_exists = target.exists()
     _print_storyboard_plan(

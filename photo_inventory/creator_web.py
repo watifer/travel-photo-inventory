@@ -177,8 +177,8 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     for key in ("min_scenes", "max_scenes"):
         if key in state:
             value = state[key]
-            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65:
-                raise ValueError("Liczba scen musi mieścić się w zakresie 1–65.")
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 1000:
+                raise ValueError("Liczba scen musi mieścić się w zakresie 1–1000.")
             previous[key] = value
     if "music_volume" in state:
         value = state["music_volume"]
@@ -1064,8 +1064,8 @@ class CreatorApp:
         photos = manifest["photos"]
         by_id = {photo["photo_id"]: photo for photo in photos}
         scenes = storyboard.get("scenes")
-        if not isinstance(scenes, list) or not 1 <= len(scenes) <= 65:
-            raise ValueError("Scenariusz musi zawierać od 1 do 65 scen.")
+        if not isinstance(scenes, list) or not 1 <= len(scenes) <= 1000:
+            raise ValueError("Scenariusz musi zawierać od 1 do 1000 scen.")
         old = None
         try:
             old = self._read_json(folder / "storyboard.json", "scenariusza")

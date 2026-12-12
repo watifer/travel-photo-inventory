@@ -862,7 +862,7 @@
                     >~45–55 zdjęć / ~5 min</span
                   ></button
                 ><button class="choice" data-length="custom">
-                  Własny<br /><span class="muted">do 65 scen</span>
+                  Własny<br /><span class="muted">do 100 scen (wskazówka)</span>
                 </button>
               </div>
               <div id="customScenes" class="grid hidden">
@@ -872,17 +872,17 @@
                     id="minScenes"
                     type="number"
                     min="1"
-                    max="65"
+                    max="1000"
                     value="25"
                   />
                 </div>
                 <div class="field">
-                  <label for="maxScenes">Maksimum scen (do 65)</label
+                  <label for="maxScenes">Maksimum scen (do 100, wskazówka)</label
                   ><input
                     id="maxScenes"
                     type="number"
                     min="1"
-                    max="65"
+                    max="1000"
                     value="35"
                   />
                 </div>
@@ -1151,6 +1151,7 @@
               </p>
               <textarea
                 id="feedbackText"
+                data-draft-key="feedback"
                 class="feedback-prompt"
                 rows="5"
                 placeholder="Przykłady: Zachowaj zdjęcia, popraw tylko podpisy. · Dodaj więcej humoru i skróć teksty. · Dopisz fakt: nocowaliśmy w Sur."
@@ -1402,6 +1403,21 @@
         voicePreviewDataUrl = null,
         pendingDeleteProject = null;
       const $ = (id) => document.getElementById(id);
+      function draftStorageKey(id = project?.project_id) { return id ? `creator-drafts:${id}` : null; }
+      function readDrafts(id = project?.project_id) {
+        try { return JSON.parse(sessionStorage.getItem(draftStorageKey(id)) || "{}"); } catch { return {}; }
+      }
+      function saveDraft(key, value) {
+        if (!project?.project_id || !key) return;
+        const drafts = readDrafts(); drafts[key] = value;
+        try { sessionStorage.setItem(draftStorageKey(), JSON.stringify(drafts)); } catch {}
+      }
+      function restoreDraft(key) { return readDrafts()[key] || ""; }
+      function clearProjectDraft(id) { if (id) try { sessionStorage.removeItem(draftStorageKey(id)); } catch {} }
+      document.addEventListener("input", (event) => {
+        const el = event.target;
+        if (el?.dataset?.draftKey) saveDraft(el.dataset.draftKey, el.value);
+      });
       let toastTimer;
       async function api(path, body = null, method = null) {
         const response = await fetch(path, {
@@ -2053,6 +2069,7 @@
         updateCustomScenes();
       }
       async function openProject(id) {
+        if (project?.project_id && project.project_id !== id) clearProjectDraft(project.project_id);
         clearTransientMessages();
         resetTransientProjectUi();
         try {
@@ -2063,6 +2080,7 @@
           );
           const mediaList = await api(`/api/project/${encodeURIComponent(id)}/photos`, null, "GET");
           allPhotos = mediaList.photos || [];
+          $("feedbackText").value = restoreDraft("feedback");
           $("landing").classList.add("hidden");
           $("workspace").classList.remove("hidden");
           $("workspace").insertBefore($("newForm"), $("step2"));
@@ -2142,6 +2160,7 @@
         return () => (stopped = true);
       }
       $("newBtn").onclick = () => {
+        clearProjectDraft(project?.project_id); project = null;
         allPhotos = [];
         $("aiVideoOptionField").classList.add("hidden");
         clearTransientMessages();
@@ -2239,10 +2258,10 @@
           }),
       );
       $("minScenes").onchange = () => {
-        if (Number($("minScenes").value) > 65) $("minScenes").value = 65;
+        if (Number($("minScenes").value) > 1000) $("minScenes").value = 1000;
       };
       $("maxScenes").onchange = () => {
-        if (Number($("maxScenes").value) > 65) $("maxScenes").value = 65;
+        if (Number($("maxScenes").value) > 1000) $("maxScenes").value = 1000;
       };
       async function saveState() {
         if (!project) return;
@@ -2258,6 +2277,7 @@
           throw e;
         }
       }
+      async function flushSave() { return saveState(); }
       function refreshNarrationControls() {
         const voiceMode = $("narrationMode").value === "voiceover";
         $("voiceoverOptions").classList.toggle("hidden", !voiceMode);
@@ -2344,9 +2364,9 @@
             "Wybierz folder ze zdjęciami lub wpisz jego ścieżkę.";
           return;
         }
-        if (state.min_scenes > state.max_scenes || state.max_scenes > 65) {
+        if (state.min_scenes < 1 || state.min_scenes > 1000 || state.max_scenes < 1 || state.max_scenes > 1000 || state.min_scenes > state.max_scenes) {
           $("createStatus").textContent =
-            "Zakres scen musi mieścić się w limicie 65.";
+            "Podaj poprawny zakres scen (1–1000).";
           return;
         }
         try {
@@ -2451,7 +2471,6 @@
               status.textContent =
                 "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
             } else if (isFeedback) {
-              $("feedbackText").value = "";
               status.textContent =
                 "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
             }
@@ -2698,6 +2717,13 @@
         $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         $("filmDuration").textContent = fmt(estimated);
         $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}, dźwięk w ${activeVideoAudioCount}` : ""} · ok. ${fmt(estimated)} · muzyka ${project?.state?.music_path ? "dodana" : "brak"} · napisy końcowe ${project?.state?.include_credits ? "włączone" : "wyłączone"}`;
+        const longStoryWarning = count > 100 ? ` Uwaga: ${count} scen — przygotowanie i render mogą potrwać dłużej.` : "";
+        $("renderSummary").textContent += longStoryWarning;
+        $("sceneCount").title = longStoryWarning.trim();
+        let warning = $("sceneCountWarning");
+        if (!warning) { warning = document.createElement("p"); warning.id = "sceneCountWarning"; warning.className = "storyboard-warning"; warning.setAttribute("role", "status"); warning.setAttribute("aria-live", "polite"); $("editor").prepend(warning); }
+        warning.textContent = longStoryWarning.trim();
+        warning.classList.toggle("hidden", count <= 100);
       }
       function updateVideoSceneCard(index) {
         const scene = project?.storyboard?.scenes?.[index];
@@ -3197,6 +3223,8 @@
         const input = document.createElement("input");
         input.type = "search";
         input.maxLength = 200;
+        input.dataset.draftKey = `alternative-search-${index}`;
+        input.value = restoreDraft(input.dataset.draftKey);
         input.placeholder =
           "Słowo lub hasło, np. wielbłąd, plaża, kawa, różowe auto";
         input.setAttribute(
@@ -3282,6 +3310,7 @@
         };
         clearButton.onclick = () => {
           input.value = "";
+          saveDraft(input.dataset.draftKey, "");
           runSearch("");
         };
         renderResults(items);
@@ -3530,7 +3559,7 @@
           let r = await api(endpoint, null, "GET");
           allPhotos = r.photos || [];
           let includeUsed = false;
-          let activeQuery = "";
+          let activeQuery = restoreDraft("gallery-search");
           let mediaFilter = "all";
           const picker = $("photoPicker");
           picker.replaceChildren();
@@ -3540,6 +3569,8 @@
           const input = document.createElement("input");
           input.type = "search";
           input.maxLength = 200;
+          input.dataset.draftKey = "gallery-search";
+          input.value = restoreDraft("gallery-search");
           input.placeholder = "Szukaj po treści zdjęcia, np. wielbłąd, plaża, kawa, różowe auto";
           input.setAttribute("aria-label", "Szukaj zdjęć w całym projekcie po treści obrazu");
           const buttons = document.createElement("div");
@@ -3701,6 +3732,7 @@
           };
           clearButton.onclick = () => {
             input.value = "";
+            saveDraft(input.dataset.draftKey, "");
             activeQuery = "";
             hint.textContent = "Widok chronologiczny · użyj Szukaj, aby znaleźć kadry po treści obrazu.";
             renderChronology();
@@ -3863,12 +3895,25 @@
           humanError(e);
         }
       };
-      $("aiFeedback").onclick = () =>
-        $("feedbackBox").classList.toggle("hidden");
-      $("sendFeedback").onclick = () => {
+      $("aiFeedback").onclick = () => {
+        const box = $("feedbackBox");
+        const opening = box.classList.contains("hidden");
+        box.classList.toggle("hidden", !opening);
+        if (opening) requestAnimationFrame(() => $("feedbackText").focus());
+      };
+      let feedbackSubmitting = false;
+      $("sendFeedback").onclick = async () => {
+        if (feedbackSubmitting) return;
+        if (!project?.storyboard) { $("feedbackStatus").textContent = "Najpierw utwórz scenariusz."; return; }
+        if (project.busy || sceneEditInFlight) { $("feedbackStatus").textContent = "Poczekaj na zakończenie bieżącego zadania."; return; }
         const text = $("feedbackText").value.trim();
-        if (!text) return;
-        startTask("/storyboard", $("sendFeedback"), "Poprawiam scenariusz…", {
+        if (!text) { $("feedbackStatus").textContent = "Wpisz, co chcesz poprawić."; $("feedbackText").focus(); return; }
+        feedbackSubmitting = true;
+        $("sendFeedback").disabled = true;
+        $("feedbackStatus").textContent = "Zapisuję bieżące zmiany przed wysłaniem…";
+        try {
+          await flushSave();
+          await startTask("/storyboard", $("sendFeedback"), "Poprawiam scenariusz…", {
           feedback: text,
           photo_ids: [...new Set((project.storyboard.scenes || []).map((scene) => scene.photo_id).filter(Boolean))],
           pace: project.storyboard.pace,
@@ -3883,7 +3928,10 @@
           max_scenes: Number($("maxScenes").value),
           title: $("storyboardTitle").value.trim(),
           force: true,
-        });
+          });
+        } catch (error) {
+          $("feedbackStatus").textContent = error.message || "Nie udało się zapisać zmian przed poprawą.";
+        } finally { feedbackSubmitting = false; $("sendFeedback").disabled = !!project?.busy; }
       };
       document.querySelectorAll("[data-profile]").forEach(
         (b) =>
@@ -3921,6 +3969,7 @@
         ).catch(humanError);
       $("homeBtn").onclick = async () => {
         clearTransientMessages();
+        clearProjectDraft(project?.project_id);
         project = null;
         allPhotos = [];
         $("aiVideoOptionField").classList.add("hidden");

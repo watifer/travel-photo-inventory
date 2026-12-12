@@ -598,6 +598,19 @@ class RendererTests(unittest.TestCase):
             self.assertIsNone(voice_assets[2].secondary)
             caption.assert_not_called()
 
+    def test_dry_run_accepts_storyboard_with_105_scenes(self):
+        storyboard_path = self.project / "storyboard.json"
+        storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        storyboard["scenes"] = [
+            {"scene_order": index, "scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {index}", "duration_s": 2.5}
+            for index in range(1, 106)
+        ]
+        storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        with self._mock_binaries():
+            result = run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True, stream=io.StringIO())
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["scene_count"], 105)
+
     def test_default_subtitles_dry_run_never_invokes_tts(self):
         with self._mock_binaries(), patch("photo_inventory.tts.prepare_tts_clip") as synth:
             result = run_render("render-test", project_dir=self.project, config_path=self.config, dry_run=True, stream=io.StringIO())

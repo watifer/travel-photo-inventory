@@ -90,6 +90,14 @@ def _photo(photo_id: str, *, index: int = 1) -> dict:
 
 
 class ProjectScanTests(unittest.TestCase):
+    def test_storyboard_validator_accepts_105_scenes_above_preset(self):
+        response = {"title": "Długa opowieść", "scenes": [
+            {"scene_order": index, "scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {index}", "duration_s": 2.5}
+            for index in range(1, 106)
+        ]}
+        result = _validate_storyboard(response, allowed_photo_ids=set(), allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=105)
+        self.assertEqual(len(result["scenes"]), 105)
+
     def test_manifest_hash_tags_private_gps_and_exif_oriented_preview(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -442,8 +450,8 @@ class AiPipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(AiError, "min_scenes.*max_scenes"):
             load_ai_config(invalid)
         unsafe = self.root / "unsafe-scene-config.yaml"
-        unsafe.write_text("model: models/mock-model\nmax_scenes: 66\n", encoding="utf-8")
-        with self.assertRaisesRegex(AiError, "max_scenes.*65"):
+        unsafe.write_text("model: models/mock-model\nmax_scenes: 1001\n", encoding="utf-8")
+        with self.assertRaisesRegex(AiError, "max_scenes.*1000"):
             load_ai_config(unsafe)
 
     def write_project(self, count: int = 1, *, with_vision_notes: bool = False) -> list[str]:
@@ -885,6 +893,27 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("http://", preview)
         self.assertNotIn("https://", preview)
         self.assertNotIn("<script", preview.lower())
+
+    def test_feedback_keeps_existing_storyboard_above_previous_preset(self):
+        self.write_project(1, with_vision_notes=True)
+        previous = {"schema_version": STORYBOARD_SCHEMA, "title": "Długi film", "scenes": [
+            {"scene_order": i, "scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {i}", "duration_s": 2.5}
+            for i in range(1, 106)
+        ]}
+        (self.project / "storyboard.json").write_text(json.dumps(previous), encoding="utf-8")
+        response = {"title": "Długi film poprawiony", "scenes": previous["scenes"]}
+        fake = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=json.dumps(response)))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=self.config, facts_path=self.facts,
+                project_dir=self.project, feedback="Zachowaj wszystkie sceny i popraw podpisy.",
+                min_scenes=25, max_scenes=35, force=True, execute=True,
+                client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(result["scene_count"], 105)
+        self.assertEqual(len(fake.models.calls), 1)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["scenes"]), 105)
 
     def test_concepts_storyboard_answers_feedback_and_visual_breath_round_trip(self):
         ids = self.write_project(1, with_vision_notes=True)
