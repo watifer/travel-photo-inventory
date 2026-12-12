@@ -1132,7 +1132,7 @@
             <div id="scenes"></div>
             <div class="row">
               <button class="btn secondary" id="addPhoto">
-                ＋ Dodaj dowolne zdjęcie z folderu</button
+                ＋ Dodaj zdjęcie lub wideo z folderu</button
               ><button class="btn secondary" id="aiFeedback">
                 Popraw przez AI
               </button>
@@ -2055,9 +2055,9 @@
           applyState(project.state || {});
           $("projectHeading").textContent = project.title;
           $("projectMeta").textContent =
-            `${project.photo_count} zdjęć · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
+            `${project.photo_count - (project.video_count || 0)} zdjęć · ${project.video_count || 0} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
           $("scanSummary").textContent =
-            `Znaleziono ${project.photo_count} zdjęć; wybrano ${project.selected_count} reprezentacji do analizy AI.`;
+            `Znaleziono ${project.photo_count - (project.video_count || 0)} zdjęć i ${project.video_count || 0} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
           syncActions();
           if (project.photo_count > 150) {
             $("selectionInfo").textContent =
@@ -3409,7 +3409,7 @@
         }
         try {
           const endpoint = "/api/project/" + encodeURIComponent(project.project_id) + "/photos";
-          const r = await api(endpoint, null, "GET");
+          let r = await api(endpoint, null, "GET");
           allPhotos = r.photos || [];
           let includeUsed = false;
           let activeQuery = "";
@@ -3441,10 +3441,16 @@
           showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
           const mediaTypeFilters = document.createElement("div");
           mediaTypeFilters.className = "media-type-filters";
+          const rescanButton = document.createElement("button");
+          rescanButton.type = "button";
+          rescanButton.className = "btn secondary";
+          rescanButton.textContent = "↻ Odśwież folder";
+          rescanButton.setAttribute("aria-label", "Odśwież folder źródłowy projektu");
           const hint = document.createElement("div");
           hint.className = "muted alt-search-hint";
           hint.textContent = "Wpisz hasło, aby przeszukać treść wszystkich zdjęć, albo wybierz kadr chronologicznie.";
           buttons.append(searchButton, clearButton);
+          mediaTypeFilters.append(rescanButton);
           for (const [value, labelText] of [["all", "Wszystkie"], ["photo", "Zdjęcia"], ["video", "Wideo"]]) {
             const filter = document.createElement("button");
             filter.type = "button";
@@ -3486,6 +3492,42 @@
               results.append(heading);
               renderGrid(photos);
             });
+          };
+          rescanButton.onclick = async () => {
+            if (rescanButton.disabled) return;
+            rescanButton.disabled = true;
+            rescanButton.textContent = "Odświeżanie…";
+            hint.textContent = "Skanuję folder źródłowy. Możesz dalej pracować nad scenariuszem.";
+            try {
+              const started = await api(`/api/project/${encodeURIComponent(project.project_id)}/rescan`, {});
+              let job;
+              do {
+                await new Promise((resolve) => setTimeout(resolve, 700));
+                job = await api(`/api/jobs/${encodeURIComponent(started.job_id)}`, null, "GET");
+              } while (job.status !== "done" && job.status !== "error");
+              if (job.status === "error") throw new Error(job.error || job.message || "Nie udało się odświeżyć folderu.");
+              const stats = job.result || {};
+              const refreshedProject = await api(`/api/project/${encodeURIComponent(project.project_id)}`, null, "GET");
+              project.photo_count = refreshedProject.photo_count;
+              project.episode_count = refreshedProject.episode_count;
+              project.selected_count = refreshedProject.selected_count;
+              project.video_count = refreshedProject.video_count || 0;
+              $("projectMeta").textContent = `${project.photo_count - project.video_count} zdjęć · ${project.video_count} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
+              $("scanSummary").textContent = `Znaleziono ${project.photo_count - project.video_count} zdjęć i ${project.video_count} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
+              r = await api(endpoint, null, "GET");
+              allPhotos = r.photos || [];
+              if (activeQuery) await search();
+              else renderChronology();
+              hint.textContent = stats.summary || "Folder został odświeżony.";
+              toast(stats.summary || "Folder został odświeżony.");
+            } catch (error) {
+              humanError(error);
+              hint.textContent = error.message || "Nie udało się odświeżyć folderu.";
+              toast(`Nie udało się odświeżyć folderu: ${error.message || "błąd serwera"}`);
+            } finally {
+              rescanButton.disabled = false;
+              rescanButton.textContent = "↻ Odśwież folder";
+            }
           };
           const search = async () => {
             const value = input.value.trim();

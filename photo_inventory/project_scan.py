@@ -561,6 +561,12 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+def _normalized_relative_path(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return os.path.normcase(os.path.normpath(value.replace("\\", "/"))).casefold()
+
+
 def scan_project(
     source_dir: str | os.PathLike[str],
     project_id: str,
@@ -568,7 +574,13 @@ def scan_project(
     project_dir: str | os.PathLike[str] | None = None,
     gallery_state_path: str | os.PathLike[str] | None = None,
     moment_gap_minutes: int = DEFAULT_MOMENT_GAP_MINUTES,
+    burst_gap_seconds: int = DEFAULT_BURST_GAP_SECONDS,
+    vision_photo_ids: list[str] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    existing_manifest: dict[str, Any] | None = None,
+    preserve_missing_ids: set[str] | None = None,
+    allow_empty: bool = False,
+    strict_video_tools: bool = False,
 ) -> dict[str, Any]:
     slug = safe_project_id(project_id)
     source_root = Path(source_dir).expanduser().resolve(strict=True)
@@ -578,6 +590,16 @@ def scan_project(
     if _is_within(target_dir, source_root) or _is_within(source_root, target_dir):
         raise ValueError("Katalog projektu i źródło muszą być od siebie niezależne; nie zapisuj manifestu ani podglądów wśród zdjęć.")
     _ensure_private_project_dir(target_dir)
+    old_records = [
+        item for item in (existing_manifest or {}).get("photos", [])
+        if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+        and re.fullmatch(r"[0-9a-f]{12}", item["photo_id"])
+    ]
+    old_by_path = {
+        normalized: item for item in old_records
+        if (normalized := _normalized_relative_path(item.get("relative_path"))) is not None
+    }
+    old_by_id = {item["photo_id"]: item for item in old_records}
 
     scan_errors: list[dict[str, str]] = []
     discovered = core._discover_images(
@@ -595,12 +617,14 @@ def scan_project(
     ffprobe = shutil.which("ffprobe") if video_paths else None
     video_warnings: list[str] = []
     if video_paths and (not ffmpeg or not ffprobe):
+        if strict_video_tools:
+            raise OSError("Do odświeżenia plików wideo potrzebne są ffmpeg i ffprobe; manifest nie został zmieniony.")
         video_warnings.append(
             f"Pominięto {len(video_paths)} klipów wideo — do ich skanowania potrzebne są ffmpeg i ffprobe. Zdjęcia zeskanowano normalnie."
         )
         video_paths = []
     paths = sorted((*image_paths, *video_paths), key=lambda path: (path.relative_to(source_root).as_posix().casefold(), path.relative_to(source_root).as_posix()))
-    if not paths and not video_warnings:
+    if not paths and not video_warnings and not allow_empty:
         raise ValueError("Nie znaleziono zdjęć JPG/JPEG, PNG, HEIC/HEIF ani obsługiwanych klipów wideo w katalogu źródłowym.")
     if progress_callback is not None:
         progress_callback(0, len(paths), f"Znaleziono {len(image_paths)} zdjęć i {len(video_paths)} klipów wideo; przygotowuję skan i podglądy.")
@@ -628,6 +652,8 @@ def scan_project(
                 metadata = core._inspect_photo(path, source_root, heif_ready, heif_note)
             after = path.stat()
         except (OSError, ValueError) as exc:
+            if is_video and strict_video_tools:
+                raise OSError(f"Nie udało się bezpiecznie zeskanować klipu {relative_path}; manifest nie został zmieniony: {exc}") from exc
             if is_video:
                 video_warnings.append(f"Pominięto klip {relative_path}: {exc}")
                 continue
@@ -638,7 +664,12 @@ def scan_project(
                 continue
             raise OSError(f"Plik zmienił się podczas skanowania ({relative_path}); powtórz skan. Manifest nie został zmieniony.")
 
-        photo_id = full_sha256[:12]
+        deterministic_id = full_sha256[:12]
+        normalized_path = _normalized_relative_path(relative_path)
+        prior = old_by_path.get(normalized_path) if normalized_path is not None else None
+        if prior is None:
+            prior = old_by_id.get(deterministic_id)
+        photo_id = prior["photo_id"] if prior is not None else deterministic_id
         previous = seen_ids.get(photo_id)
         if previous is not None:
             previous_hash, previous_path = previous
@@ -692,13 +723,25 @@ def scan_project(
             f"bo photo_id opiera się na treści pliku: {details}. Manifest nie został zmieniony."
         )
 
+    present_ids = {record["photo_id"] for record in records}
+    for photo_id in sorted(preserve_missing_ids or set()):
+        old_record = old_by_id.get(photo_id)
+        if old_record is not None and photo_id not in present_ids:
+            records.append(dict(old_record))
+            present_ids.add(photo_id)
+
     heif_count = sum(Path(record["relative_path"]).suffix.casefold() in HEIF_EXTENSIONS for record in records)
     unsupported_heif = sum(
-        Path(record["relative_path"]).suffix.casefold() in HEIF_EXTENSIONS and record["preview_status"] == "unsupported"
+        Path(record["relative_path"]).suffix.casefold() in HEIF_EXTENSIONS and record.get("preview_status") == "unsupported"
         for record in records
     )
-    failed_previews = sum(record["preview_status"] == "failed" for record in records)
-    moments = build_moments(records, gap_minutes=moment_gap_minutes)
+    failed_previews = sum(record.get("preview_status") == "failed" for record in records)
+    moments = build_moments(records, gap_minutes=moment_gap_minutes, burst_gap_seconds=burst_gap_seconds)
+    valid_photo_ids = {record["photo_id"] for record in records if record.get("media_type", "photo") != "video"}
+    moments["vision_photo_ids"] = [
+        photo_id for photo_id in (vision_photo_ids or [])
+        if isinstance(photo_id, str) and photo_id in valid_photo_ids
+    ]
     manifest = {
         "schema_version": MANIFEST_SCHEMA,
         "project_id": slug,
@@ -706,7 +749,7 @@ def scan_project(
         "photos": records,
         "summary": {
             "photo_count": len(records),
-            "preview_ready_count": sum(record["preview_status"] == "ready" for record in records),
+            "preview_ready_count": sum(record.get("preview_status") == "ready" for record in records),
             "heic_count": heif_count,
             "unsupported_heic_count": unsupported_heif,
             "failed_preview_count": failed_previews,

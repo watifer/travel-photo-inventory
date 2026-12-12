@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1431,6 +1432,123 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("+ Plansza poniżej", page)
         self.assertIn('buttons.push(["Inne ujęcia z tego momentu", "alternatives"])', page)
         self.assertIn('scene_type || "photo"', page)
+
+
+    def _start_rescan_http(self):
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/rescan", data={},
+        )
+        self.assertEqual(status, 200, body.decode("utf-8", "replace"))
+        result = json.loads(body)
+        self.assertIn("job_id", result)
+        return self.wait_job(result["job_id"])
+
+    def test_rescan_adds_photo_and_video_without_touching_existing_project_assets(self):
+        new_photo = self.root / "photos" / "day" / "new.jpg"
+        Image.new("RGB", (90, 60), (150, 70, 40)).save(new_photo)
+        new_video = self.root / "photos" / "day" / "new.mp4"
+        new_video.write_bytes(b"offline fake video")
+        preview_before = (self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes()
+        storyboard_before = (self.project / "storyboard.json").read_bytes()
+        moments_before = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        moments_before["vision_photo_ids"] = [self.ids[0], self.ids[1]]
+        moments_before["moment_gap_minutes"] = 75
+        (self.project / "moments.json").write_text(json.dumps(moments_before), encoding="utf-8")
+        vision_notes = self.project / "vision_notes.json"
+        vision_notes.write_text('{"photos":{"kept":{"caption":"zachowaj"}}}', encoding="utf-8")
+        notes_before = vision_notes.read_bytes()
+        video_id = hashlib.sha256(new_video.read_bytes()).hexdigest()[:12]
+
+        def mock_video_preview(_source, target, **_kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (40, 30), (40, 80, 120)).save(target, format="JPEG")
+            return "ready", None
+
+        with (
+            patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+            patch("photo_inventory.project_scan._probe_video", return_value={
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": True, "taken_at": "2024-01-02T10:00:00",
+            }) as probe,
+            patch("photo_inventory.project_scan._write_video_preview", side_effect=mock_video_preview) as preview,
+        ):
+            job = self._start_rescan_http()
+        self.assertEqual(job["status"], "done", job)
+        stats = job["result"]
+        self.assertEqual(stats["added_videos"], 1)
+        self.assertEqual(stats["added_photos"], 1)
+        self.assertEqual(stats["total_count"], 4)
+        self.assertIn("dodano 1 klip wideo i 1 zdjęcie", stats["summary"])
+        probe.assert_called_once()
+        preview.assert_called_once()
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        records = {item["relative_path"]: item for item in manifest["photos"]}
+        self.assertEqual(records["day/0.jpg"]["photo_id"], self.ids[0])
+        self.assertEqual(records["day/1.jpg"]["photo_id"], self.ids[1])
+        self.assertEqual(records["day/new.mp4"]["photo_id"], video_id)
+        self.assertEqual((self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes(), preview_before)
+        self.assertEqual((self.project / "storyboard.json").read_bytes(), storyboard_before)
+        self.assertEqual(vision_notes.read_bytes(), notes_before)
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertIn(video_id, moments["photo_to_moment"])
+        self.assertEqual(moments["moment_gap_minutes"], 75)
+        self.assertEqual(moments["vision_photo_ids"], self.ids)
+        groups = self.app.photo_groups(self.project_id)
+        self.assertIn(video_id, {photo["photo_id"] for photo in groups["photos"]})
+        self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [{
+            "scene_type": "video", "photo_id": video_id, "caption": "Nowy klip",
+            "clip_start_s": 0, "clip_end_s": 2, "duration_s": 2, "video_audio": "on",
+        }]})
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["scenes"][0]["photo_id"], video_id)
+
+    def test_rescan_preserves_missing_storyboard_media_and_reports_warning(self):
+        source_photo = self.root / "photos" / "day" / "0.jpg"
+        source_photo.unlink()
+        (self.root / "photos" / "day" / "1.jpg").unlink()
+        job = self._start_rescan_http()
+        self.assertEqual(job["status"], "done", job)
+        self.assertGreater(job["result"]["missing_referenced_count"], 0)
+        self.assertEqual(job["result"]["removed_count"], 1)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn(self.ids[0], {item["photo_id"] for item in manifest["photos"]})
+        self.assertIn("zachowano je w projekcie", job["result"]["summary"])
+        project = self.app.project(self.project_id)
+        self.assertEqual(project["photo_count"], 1)
+
+    def test_rescan_missing_source_and_oserror_leave_manifest_unchanged(self):
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_root"] = str(self.root / "unavailable-drive")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = manifest_path.read_bytes()
+        job = self._start_rescan_http()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("dysk", job["message"].lower())
+        self.assertEqual(manifest_path.read_bytes(), before)
+
+        manifest["source_root"] = str(self.root / "photos")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before_oserror = manifest_path.read_bytes()
+        with patch("photo_inventory.creator_web._path_has_link_component", side_effect=OSError("offline")):
+            job = self._start_rescan_http()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("dysk", job["message"].lower())
+        self.assertEqual(manifest_path.read_bytes(), before_oserror)
+
+    def test_rescan_rejects_busy_project_and_page_exposes_control(self):
+        with self.app._jobs_lock:
+            self.app.active_project_jobs[self.project_id] = "existing-job"
+        try:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/rescan", data={})
+        finally:
+            with self.app._jobs_lock:
+                self.app.active_project_jobs.pop(self.project_id, None)
+        self.assertEqual(status, 409)
+        self.assertIn("Trwa", json.loads(body)["error"])
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn("↻ Odśwież folder", page)
+        self.assertIn("/rescan", page)
+        self.assertIn("Dodaj zdjęcie lub wideo z folderu", page)
 
 
 if __name__ == "__main__":

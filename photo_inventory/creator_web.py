@@ -869,6 +869,138 @@ class CreatorApp:
             "media_url": f"/api/projects/{project_id}/original/{photo['photo_id']}",
         }
 
+    def start_rescan(self, project_id: str) -> str:
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+
+            def rescan(update: Callable[[int, int, str], None]) -> dict[str, Any]:
+                from .project_scan import _normalized_relative_path, scan_project
+
+                manifest = self._manifest(folder)
+                source_value = manifest.get("source_root")
+                unavailable = (
+                    "Nie można odświeżyć folderu źródłowego — folder nie istnieje lub dysk "
+                    f"(np. dysk sieciowy / Dysk Google) jest niedostępny: {source_value or '(brak ścieżki)'}"
+                )
+                if not isinstance(source_value, str) or not source_value.strip():
+                    raise ValueError(unavailable)
+                try:
+                    source = Path(source_value).expanduser()
+                    if _path_has_link_component(source) or not source.exists() or not source.is_dir():
+                        raise ValueError(unavailable)
+                    source = source.resolve(strict=True)
+                    if not source.is_dir():
+                        raise ValueError(unavailable)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if isinstance(exc, ValueError) and str(exc) == unavailable:
+                        raise
+                    raise ValueError(unavailable) from exc
+
+                storyboard_path = folder / "storyboard.json"
+                referenced_ids: set[str] = set()
+                if storyboard_path.exists() or storyboard_path.is_symlink():
+                    storyboard = self._read_json(storyboard_path, "scenariusza")
+                    scenes = storyboard.get("scenes", [])
+                    if not isinstance(scenes, list):
+                        raise ValueError("Nie można odświeżyć folderu: scenariusz ma nieprawidłowy format.")
+                    referenced_ids = {
+                        scene["photo_id"] for scene in scenes
+                        if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)
+                    }
+
+                old_records = [item for item in manifest["photos"] if isinstance(item, dict)]
+                old_ids = {
+                    item["photo_id"] for item in old_records
+                    if isinstance(item.get("photo_id"), str) and PHOTO_ID_RE.fullmatch(item["photo_id"])
+                }
+                old_paths = {
+                    normalized for item in old_records
+                    if (normalized := _normalized_relative_path(item.get("relative_path"))) is not None
+                }
+                old_moments = {}
+                moments_path = folder / "moments.json"
+                if moments_path.is_file() and not moments_path.is_symlink():
+                    try:
+                        old_moments = self._read_json(moments_path, "chwil")
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        old_moments = {}
+                gap = old_moments.get("moment_gap_minutes", 60)
+                if isinstance(gap, bool) or not isinstance(gap, int) or not 5 <= gap <= 360:
+                    gap = 60
+                burst_gap = old_moments.get("burst_gap_seconds", 90)
+                if isinstance(burst_gap, bool) or not isinstance(burst_gap, int) or not 1 <= burst_gap <= 600:
+                    burst_gap = 90
+                selected_ids = old_moments.get("vision_photo_ids", [])
+                if not isinstance(selected_ids, list):
+                    selected_ids = []
+
+                updated = scan_project(
+                    source, slug, project_dir=folder,
+                    moment_gap_minutes=gap,
+                    burst_gap_seconds=burst_gap,
+                    vision_photo_ids=selected_ids,
+                    progress_callback=update,
+                    existing_manifest=manifest,
+                    preserve_missing_ids=referenced_ids & old_ids,
+                    allow_empty=True,
+                    strict_video_tools=True,
+                )
+                current_paths = set()
+                for item in updated["photos"]:
+                    relative = item.get("relative_path")
+                    if not isinstance(relative, str):
+                        continue
+                    try:
+                        candidate = source / relative
+                        if not _path_has_link_component(candidate) and candidate.is_file():
+                            current_paths.add(_normalized_relative_path(relative))
+                    except OSError:
+                        continue
+                new_records = [
+                    item for item in updated["photos"]
+                    if _normalized_relative_path(item.get("relative_path")) not in old_paths
+                    and item.get("photo_id") not in old_ids
+                ]
+                missing_referenced = sum(
+                    1 for item in updated["photos"]
+                    if item.get("photo_id") in (referenced_ids & old_ids)
+                    and _normalized_relative_path(item.get("relative_path")) not in current_paths
+                )
+                removed_count = sum(
+                    1 for item in old_records
+                    if item.get("photo_id") not in {record.get("photo_id") for record in updated["photos"]}
+                )
+                added_videos = sum(item.get("media_type") == "video" for item in new_records)
+                added_photos = len(new_records) - added_videos
+                def counted(value: int, forms: tuple[str, str, str]) -> str:
+                    last_two, last = value % 100, value % 10
+                    form = forms[0] if value == 1 else forms[1] if 2 <= last <= 4 and not 12 <= last_two <= 14 else forms[2]
+                    return f"{value} {form}"
+
+                if added_videos or added_photos:
+                    additions = []
+                    if added_videos:
+                        additions.append(counted(added_videos, ("klip wideo", "klipy wideo", "klipów wideo")))
+                    if added_photos:
+                        additions.append(counted(added_photos, ("zdjęcie", "zdjęcia", "zdjęć")))
+                    summary = "Odświeżono folder: dodano " + " i ".join(additions) + "."
+                else:
+                    summary = "Folder jest aktualny — nie znaleziono nowych plików."
+                if missing_referenced:
+                    summary += f" Uwaga: {missing_referenced} plików użytych w scenariuszu nie ma już na dysku; zachowano je w projekcie."
+                return {
+                    "added_videos": added_videos,
+                    "added_photos": added_photos,
+                    "removed_count": removed_count,
+                    "missing_referenced_count": missing_referenced,
+                    "total_count": len(updated["photos"]),
+                    "summary": summary,
+                }
+
+            return self._start_job("Odświeżanie folderu źródłowego…", rescan, project_id=slug, job_type="rescan")
+
     def photo_groups(self, project_id: str) -> dict[str, Any]:
         _folder, manifest, moments = self._project_photos(project_id)
         by_id = {photo["photo_id"]: photo for photo in manifest["photos"]}
@@ -1838,6 +1970,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = {"job_id": app.start_models_job()}
                 elif path == "/api/vision/download":
                     result = {"job_id": app.start_vision_download()}
+                elif re.fullmatch(r"/api/project/[^/]+/rescan", path):
+                    project_id = path.split("/")[3]
+                    result = {"job_id": app.start_rescan(project_id)}
                 elif re.fullmatch(r"/api/project/[^/]+/vision/index", path):
                     project_id = path.split("/")[3]
                     result = {"job_id": app.start_vision_index(project_id)}
