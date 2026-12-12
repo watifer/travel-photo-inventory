@@ -5,11 +5,15 @@ Model downloads are only performed by :func:`download_vision_model`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import re
 import tempfile
 import threading
+import warnings
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol, Sequence
 
@@ -604,11 +608,14 @@ def load_embedding_index(path: str | os.PathLike[str], *, model_id: str | None =
             stored_model = str(np.asarray(archive["model_id"]).reshape(()).item())
             photo_ids = np.asarray(archive["photo_ids"]).astype(str)
             vectors = _normalize_rows(archive["vectors"])
+            fingerprints = np.asarray(archive["fingerprints"]).astype(str) if "fingerprints" in archive.files else np.asarray([], dtype=str)
         if schema != INDEX_SCHEMA or (model_id is not None and stored_model != model_id) or len(photo_ids) != len(vectors):
             return None
         if len(set(photo_ids.tolist())) != len(photo_ids):
             return None
-        return {"schema_version": schema, "model_id": stored_model, "photo_ids": photo_ids, "vectors": vectors}
+        if len(fingerprints) not in (0, len(photo_ids)):
+            return None
+        return {"schema_version": schema, "model_id": stored_model, "photo_ids": photo_ids, "vectors": vectors, "fingerprints": fingerprints}
     except (OSError, ValueError, KeyError, EOFError):
         return None
 
@@ -643,7 +650,16 @@ def embedding_map(index: dict[str, Any] | None) -> dict[str, Any]:
     return {str(photo_id): vector for photo_id, vector in zip(index.get("photo_ids", []), index.get("vectors", []))}
 
 
-def save_embedding_index(path: str | os.PathLike[str], model_id: str, values: dict[str, Any]) -> Path:
+def _fingerprint(path: Path, *, extra: str = "") -> str:
+    try:
+        stat = path.stat()
+        material = f"{stat.st_size}:{stat.st_mtime_ns}:{extra}"
+    except OSError:
+        material = f"missing:{extra}"
+    return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()
+
+
+def save_embedding_index(path: str | os.PathLike[str], model_id: str, values: dict[str, Any], fingerprints: dict[str, str] | None = None) -> Path:
     np = _numpy()
     target = Path(path)
     if target.is_symlink():
@@ -661,6 +677,7 @@ def save_embedding_index(path: str | os.PathLike[str], model_id: str, values: di
                 model_id=np.asarray(model_id, dtype=str),
                 photo_ids=np.asarray(photo_ids, dtype=str),
                 vectors=vectors.astype(np.float16),
+                fingerprints=np.asarray([(fingerprints or {}).get(photo_id, "") for photo_id in photo_ids], dtype=str),
             )
         os.replace(temp, target)
     finally:
@@ -722,48 +739,112 @@ def build_project_index(
     manifest_photos = [
         photo for photo in photos
         if isinstance(photo, dict)
-        and photo.get("media_type", "photo") != "video"
         and isinstance(photo.get("photo_id"), str)
         and re.fullmatch(r"[0-9a-f]{12}", photo["photo_id"])
+        and photo.get("media_type", "photo") in {"photo", "video"}
     ]
     previews = folder / "previews"
+    source_root_value = manifest.get("source_root") if isinstance(manifest, dict) else None
+    source_root = Path(source_root_value).expanduser() if isinstance(source_root_value, str) and source_root_value else None
+    ffmpeg = shutil.which("ffmpeg")
     valid_photos: list[dict[str, Any]] = []
+    fingerprints: dict[str, str] = {}
+    media_paths: dict[str, Path | None] = {}
     for photo in manifest_photos:
         photo_id = photo["photo_id"]
-        if _preview_is_valid(previews / f"{photo_id}.jpg"):
+        thumb = previews / f"{photo_id}.jpg"
+        is_video = photo.get("media_type") == "video"
+        original: Path | None = None
+        if source_root is not None and isinstance(photo.get("relative_path"), str):
+            try:
+                rel = PurePosixPath(photo["relative_path"].replace("\\", "/"))
+                candidate = source_root.joinpath(*rel.parts)
+                resolved_root, resolved = source_root.resolve(strict=True), candidate.resolve(strict=True)
+                if not rel.is_absolute() and not any(part in {"", ".", ".."} for part in rel.parts) and resolved.is_file() and resolved.is_relative_to(resolved_root) and not any(part.is_symlink() for part in (candidate, *candidate.parents) if part != resolved_root.parent):
+                    original = resolved
+            except (OSError, ValueError, RuntimeError):
+                original = None
+        if is_video:
+            usable = original is not None or _preview_is_valid(thumb)
+            media_paths[photo_id] = original
+            fingerprint = _fingerprint(original, extra=f"video:{photo.get('duration_s')}:{_fingerprint(thumb)}") if original else _fingerprint(thumb, extra=f"video:{photo.get('duration_s')}:fallback")
+        else:
+            usable = _preview_is_valid(thumb)
+            media_paths[photo_id] = thumb
+            fingerprint = _fingerprint(thumb, extra="photo")
+        if usable:
             valid_photos.append(photo)
+            fingerprints[photo_id] = fingerprint
         elif progress_callback:
-            progress_callback(0, max(1, len(manifest_photos)), f"Ostrzeżenie: pomijam brakujący lub uszkodzony podgląd {photo_id}.")
+            progress_callback(0, max(1, len(manifest_photos)), f"Ostrzeżenie: pomijam niedostępny podgląd lub klip {photo_id}.")
     current_ids = {photo["photo_id"] for photo in valid_photos}
-    values = {photo_id: vector for photo_id, vector in old_map.items() if photo_id in current_ids}
+    old_fingerprints = {str(pid): str(value) for pid, value in zip(previous.get("photo_ids", []), previous.get("fingerprints", []))} if same_model and previous is not None else {}
+    values = {photo_id: vector for photo_id, vector in old_map.items() if photo_id in current_ids and old_fingerprints.get(photo_id) == fingerprints.get(photo_id)}
     previous_ids = set(values)
     pending = [photo for photo in valid_photos if photo["photo_id"] not in values]
-    changed = not same_model or len(values) != len(old_map)
+    changed = not same_model or len(values) != len(old_map) or len(old_fingerprints) != len(old_map)
     total = len(pending)
     batch_size = int(load_vision_config(config_path).get("batch_size", 16))
     done = 0
+    from .video_frames import extract_video_keyframes
     for start in range(0, total, batch_size):
         batch = pending[start:start + batch_size]
-        paths = []
-        available = []
-        for photo in batch:
-            photo_id = photo["photo_id"]
-            path = previews / f"{photo_id}.jpg"
-            available.append(photo_id)
-            paths.append(path)
-        if paths:
-            vectors = _normalize_rows(embedder.encode_images(paths))
-            if len(vectors) != len(available):
-                raise VisionIndexError("Liczba wektorów nie zgadza się z liczbą podglądów.")
-            for photo_id, vector in zip(available, vectors):
-                values[photo_id] = vector
-                done += 1
-            save_embedding_index(target, model_id, values)
+        image_paths: list[Path] = []
+        available: list[str] = []
+        frame_temp = tempfile.TemporaryDirectory(prefix="photo-inventory-index-")
+        try:
+            frame_root = Path(frame_temp.name)
+            for photo in batch:
+                photo_id = photo["photo_id"]
+                if photo.get("media_type") != "video":
+                    image_paths.append(previews / f"{photo_id}.jpg")
+                    available.append(photo_id)
+                    continue
+                fallback = previews / f"{photo_id}.jpg"
+                frames, warning = extract_video_keyframes(
+                    media_paths.get(photo_id), float(photo.get("duration_s") or 0), ffmpeg,
+                    fallback_thumb_path=fallback,
+                )
+                if warning and progress_callback:
+                    progress_callback(done, total, warning)
+                if not frames:
+                    continue
+                paths = []
+                try:
+                    for frame_index, frame in enumerate(frames):
+                        frame_path = frame_root / f"{photo_id}-{frame_index}.jpg"
+                        frame.save(frame_path, format="JPEG", quality=92)
+                        paths.append(frame_path)
+                    vectors = _normalize_rows(embedder.encode_images(paths))
+                    if len(vectors) != len(paths):
+                        raise VisionIndexError("Liczba wektorów klatek nie zgadza się z liczbą klatek.")
+                    # Normalize the mean so each clip contributes one unit vector;
+                    # never embed a contact sheet in the ONNX/SigLIP path.
+                    vector = _normalize_rows(np.mean(vectors, axis=0, keepdims=True))[0]
+                    values[photo_id] = vector
+                    available.append(photo_id)
+                finally:
+                    for frame in frames:
+                        frame.close()
+            # Encode photos together; clip vectors were aggregated frame by frame above.
+            photo_paths = [path for path in image_paths if path.is_file()]
+            if photo_paths:
+                photo_ids = [path.stem for path in photo_paths]
+                vectors = _normalize_rows(embedder.encode_images(photo_paths))
+                if len(vectors) != len(photo_paths):
+                    raise VisionIndexError("Liczba wektorów nie zgadza się z liczbą podglądów.")
+                for photo_id, vector in zip(photo_ids, vectors):
+                    values[photo_id] = vector
+                    available.append(photo_id)
+            done += len(set(available))
+            save_embedding_index(target, model_id, values, fingerprints)
             changed = True
             if progress_callback:
                 progress_callback(done, total, f"Indeksowanie wizualne: {done}/{total}")
+        finally:
+            frame_temp.cleanup()
     if changed or not target.is_file():
-        save_embedding_index(target, model_id, values)
+        save_embedding_index(target, model_id, values, fingerprints)
     if total == 0 and progress_callback:
         progress_callback(0, 0, "Indeks wizualny jest aktualny.")
     return {"path": str(target), "model_id": model_id, "indexed_count": len(values), "added_count": len(set(values) - previous_ids), "photo_count": len(valid_photos)}
