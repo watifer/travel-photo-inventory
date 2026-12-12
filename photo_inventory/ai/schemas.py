@@ -57,6 +57,18 @@ STORYBOARD_RESPONSE_SCHEMA = {
                     "caption": {"type": "string", "minLength": 0},
                     "duration_s": {"type": "number"},
                     "uncertain": {"type": "boolean"},
+                    "warnings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "field": {"type": "string", "enum": ["caption", "facts_used", "photo_id", "duration_s", "scene_order"]},
+                                "message": {"type": "string", "maxLength": 240},
+                            },
+                            "required": ["field", "message"],
+                            "additionalProperties": False,
+                        },
+                    },
                     "facts_used": {
                         "type": "array",
                         "items": {"type": "string"},

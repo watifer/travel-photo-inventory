@@ -621,6 +621,7 @@ class CreatorWebTests(unittest.TestCase):
             "Wszystkie", "Zdjęcia", "Wideo", "WIDEO ·",
             "Ustaw początek z podglądu", "Ustaw koniec z podglądu",
             "+ Kolejny fragment", "Dźwięk z wideo", "Plik nie ma ścieżki dźwiękowej",
+            "storyboard-warning", "Film można renderować mimo tej uwagi.",
         ):
             self.assertIn(marker, html)
         script = compact_script(html)
@@ -1135,6 +1136,17 @@ class CreatorWebTests(unittest.TestCase):
                 {"scene_type": "video", "photo_id": video_id, "clip_start_s": 239.5, "clip_end_s": 240,
                  "duration_s": 0.5},
             ]})
+
+    def test_storyboard_field_warnings_are_preserved_and_nonblocking(self):
+        warning = {"field": "caption", "message": "Lokalizacji Oman nie da się potwierdzić wyłącznie z pikseli."}
+        saved = self.app.save_storyboard(self.project_id, {"title": "Oman", "scenes": [
+            {"scene_type": "photo", "photo_id": self.ids[0], "caption": "Oman", "duration_s": 4,
+             "uncertain": True, "warnings": [warning]},
+        ]})
+        self.assertEqual(saved["scenes"][0]["warnings"], [warning])
+        persisted = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["scenes"][0]["warnings"][0]["field"], "caption")
+        self.assertEqual(self.app.project(self.project_id)["storyboard"]["scenes"][0]["warnings"], [warning])
 
     def test_project_list_counts_unique_photo_and_video_ids(self):
         video_id, _path = self._add_video_media()

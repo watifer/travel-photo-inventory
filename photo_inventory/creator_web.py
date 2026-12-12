@@ -968,7 +968,19 @@ class CreatorApp:
                 raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
             if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
-            cleaned.append({"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []})
+            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            raw_warnings = scene.get("warnings", [])
+            clean_warnings = []
+            if isinstance(raw_warnings, list):
+                for warning in raw_warnings[:5]:
+                    if not isinstance(warning, dict):
+                        continue
+                    field, message = warning.get("field"), warning.get("message")
+                    if field in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(message, str) and message.strip():
+                        clean_warnings.append({"field": field, "message": message.strip()[:240]})
+            if clean_warnings:
+                cleaned_scene["warnings"] = clean_warnings
+            cleaned.append(cleaned_scene)
         saved_state = self._state(folder)
         title = storyboard.get("title") or saved_state.get("title") or saved_state.get("project_name") or project_id
         if not isinstance(title, str) or len(title) > 140:

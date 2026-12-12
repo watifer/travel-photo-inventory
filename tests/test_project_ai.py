@@ -801,8 +801,8 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
-            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
-            self.assertIn("nie przenoś detali między zdjęciami", prompt)
+            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+            self.assertIn("Nie przenoś detali między zdjęciami", prompt)
             self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
             self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
             self.assertIn("25–35% caption równych pustemu stringowi", prompt)
@@ -912,7 +912,8 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertEqual(payload["narrator_voice"], "we")
                 self.assertEqual(payload["people_present"], "Ania i Tomek")
                 self.assertIn("nigdy nie przeskakuj na ja", prompt)
-                self.assertIn("wolno używać ich w podpisach nawet bez facts_md", prompt)
+                self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+                self.assertIn("Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością", prompt)
                 caption, duration = "", 2.8
             else:
                 self.assertEqual(payload["user_feedback"], "mniej patosu, scena w Gdańsku")
@@ -1010,7 +1011,7 @@ class AiPipelineTests(unittest.TestCase):
             prompt = kwargs["contents"]
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             self.assertEqual(payload["facts_md"], notes_text)
-            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
+            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
             return SimpleNamespace(text=json.dumps({
                 "title": "Wiatr w górach",
                 "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],
@@ -1269,6 +1270,33 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertIn("vision_model", message)
                 self.assertIn("HTTP 429", message)
                 self.assertNotIn("TOPSECRET", message)
+
+    def test_storyboard_fact_mismatches_are_field_specific_nonblocking_warnings(self):
+        photo_id = "0123456789ab"
+        response = {"title": "Oman", "scenes": [{
+            "scene_order": 1, "photo_id": photo_id,
+            "caption": "Nadmorska droga w Omanie.", "duration_s": 4.0,
+            "uncertain": False, "facts_used": ["F404"],
+            "warnings": [{"field": "caption", "message": "Lokalizacja nie wynika z samych pikseli."}],
+        }]}
+        result = _validate_storyboard(
+            response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset({"F1"}),
+            min_scenes=1, max_scenes=5,
+        )
+        self.assertEqual(result["scenes"][0]["caption"], "Nadmorska droga w Omanie.")
+        self.assertEqual(result["scenes"][0]["facts_used"], [])
+        self.assertEqual(
+            [warning["field"] for warning in result["scenes"][0]["warnings"]],
+            ["caption", "facts_used"],
+        )
+        prompt = _story_prompt(
+            "wyjazd", "ciepły", FilmFacts("Byliśmy w Omanie.", frozenset(), None, None),
+            [{"photo_id": photo_id, "vision_notes": "jasna plaża i skały"}],
+            min_scenes=1, max_scenes=1,
+        )
+        self.assertIn("nie wnioskuj, że Oman", prompt)
+        self.assertIn("ostrzeżenie", prompt)
+        self.assertIn("nie blokuj storyboardu", prompt)
 
     def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
         photo_id = "0123456789ab"
