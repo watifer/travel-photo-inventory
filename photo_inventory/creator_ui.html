@@ -308,6 +308,15 @@
       .notice-message {
         min-width: 0;
       }
+      .storyboard-warning {
+        margin: 0 0 10px;
+        padding: 8px 10px;
+        border-left: 3px solid #c68a23;
+        border-radius: 4px;
+        color: #674611;
+        background: #fff7e7;
+        font-size: .9rem;
+      }
       .notice-close {
         flex: 0 0 auto;
         padding: 0 4px;
@@ -423,6 +432,75 @@
         margin: 10px 0;
         background: #fff;
         scroll-margin-top: 92px;
+      }
+      .scene-video-preview {
+        width: 100%;
+        max-width: 260px;
+        max-height: 170px;
+        aspect-ratio: 16 / 9;
+        object-fit: contain;
+        background: #111;
+        border-radius: 8px;
+      }
+      .video-clip-range {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(100px, 1fr));
+        gap: 8px;
+        margin: 9px 0;
+      }
+      .video-clip-range label {
+        display: grid;
+        gap: 4px;
+        color: var(--muted);
+        font-size: 0.84rem;
+      }
+      .video-clip-range input {
+        min-width: 0;
+        width: 100%;
+        padding: 8px;
+        border: 1px solid #b9c6d2;
+        border-radius: 8px;
+        font: inherit;
+      }
+      .video-preview-actions {
+        margin: 6px 0;
+      }
+      .video-preview-actions .btn {
+        font-size: 0.82rem;
+      }
+      .video-selected-span {
+        margin: 5px 0;
+      }
+      .video-audio-toggle {
+        display: grid;
+        gap: 4px;
+        margin: 8px 0;
+        font-weight: 700;
+      }
+      .video-no-caption {
+        margin: 6px 0;
+        font-style: italic;
+      }
+      .video-media-badge {
+        display: inline-block;
+        width: fit-content;
+        padding: 3px 7px;
+        border-radius: 999px;
+        background: #e8f0ff;
+        color: #334e7a;
+        font-size: 0.74rem;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+      }
+      .media-type-filters {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .media-filter[aria-pressed="true"] {
+        border-color: var(--accent);
+        background: #e7f3f0;
+        color: #14544f;
       }
       .scene-thumb {
         width: 155px;
@@ -688,7 +766,8 @@
           grid-template-columns: 1fr;
         }
         .scene-thumb,
-        .title-card-thumb {
+        .title-card-thumb,
+        .scene-video-preview {
           width: 100%;
           height: 190px;
         }
@@ -1053,7 +1132,7 @@
             <div id="scenes"></div>
             <div class="row">
               <button class="btn secondary" id="addPhoto">
-                ＋ Dodaj dowolne zdjęcie z folderu</button
+                ＋ Dodaj zdjęcie lub wideo z folderu</button
               ><button class="btn secondary" id="aiFeedback">
                 Popraw przez AI
               </button>
@@ -1964,6 +2043,8 @@
             null,
             "GET",
           );
+          const mediaList = await api(`/api/project/${encodeURIComponent(id)}/photos`, null, "GET");
+          allPhotos = mediaList.photos || [];
           $("landing").classList.add("hidden");
           $("workspace").classList.remove("hidden");
           $("workspace").insertBefore($("newForm"), $("step2"));
@@ -1974,9 +2055,9 @@
           applyState(project.state || {});
           $("projectHeading").textContent = project.title;
           $("projectMeta").textContent =
-            `${project.photo_count} zdjęć · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
+            `${project.photo_count - (project.video_count || 0)} zdjęć · ${project.video_count || 0} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
           $("scanSummary").textContent =
-            `Znaleziono ${project.photo_count} zdjęć; wybrano ${project.selected_count} reprezentacji do analizy AI.`;
+            `Znaleziono ${project.photo_count - (project.video_count || 0)} zdjęć i ${project.video_count || 0} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
           syncActions();
           if (project.photo_count > 150) {
             $("selectionInfo").textContent =
@@ -2565,6 +2646,32 @@
           title: $("storyboardTitle").value.trim(),
         });
 
+      function formatVideoTime(seconds) {
+        const tenths = Math.max(0, Math.round((Number(seconds) || 0) * 10));
+        const hours = Math.floor(tenths / 36000);
+        const minutes = Math.floor((tenths % 36000) / 600);
+        const wholeSeconds = Math.floor((tenths % 600) / 10);
+        const tenth = tenths % 10;
+        const secondsText = String(wholeSeconds).padStart(2, "0") + (tenth ? `.${tenth}` : "");
+        return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${secondsText}` : `${String(minutes).padStart(2, "0")}:${secondsText}`;
+      }
+      function parseVideoTime(input) {
+        const text = String(input ?? "").trim();
+        if (!text) return NaN;
+        if (!text.includes(":")) {
+          const value = Number(text);
+          return Number.isFinite(value) ? value : NaN;
+        }
+        const parts = text.split(":");
+        if (parts.length < 2 || parts.length > 3 || parts.some((part) => !/^\d+(?:\.\d+)?$/.test(part))) return NaN;
+        const values = parts.map(Number);
+        if (parts.length === 2) {
+          if (values[1] >= 60) return NaN;
+          return values[0] * 60 + values[1];
+        }
+        if (values[1] >= 60 || values[2] >= 60) return NaN;
+        return values[0] * 3600 + values[1] * 60 + values[2];
+      }
       function renderEditor(storyboard) {
         if (!storyboard?.scenes) return;
         if (step2Mode === "editor") $("editor").classList.remove("hidden");
@@ -2572,12 +2679,21 @@
         $("scenes").replaceChildren();
         let total = 0;
         let titleCards = 0;
+        let videoCount = 0;
+        let activeVideoAudioCount = 0;
         storyboard.scenes.forEach((scene, i) => {
-          const isTitleCard = (scene.scene_type || "photo") === "title_card";
+          const sceneType = scene.scene_type || "photo";
+          const isTitleCard = sceneType === "title_card";
+          const isVideo = sceneType === "video";
+          const media = allPhotos.find((p) => p.photo_id === scene.photo_id) || {};
           if (isTitleCard) titleCards += 1;
+          if (isVideo) {
+            videoCount += 1;
+            if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
+          }
           total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
           const card = document.createElement("article");
-          card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "");
+          card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "") + (isVideo ? " video-scene-card" : "");
           card.dataset.sceneIndex = String(i);
           let visual;
           if (isTitleCard) {
@@ -2585,6 +2701,20 @@
             visual.className = "title-card-thumb";
             visual.textContent = scene.caption?.trim() ? "Plansza" : "Pauza";
             visual.setAttribute("aria-label", scene.caption?.trim() ? "Czarna plansza rozdziałowa" : "Czarna pauza muzyczna");
+          } else if (isVideo) {
+            visual = document.createElement("video");
+            visual.className = "scene-video-preview";
+            visual.controls = true;
+            visual.preload = "metadata";
+            visual.poster = media.thumb_url || `/api/projects/${encodeURIComponent(project.project_id)}/preview/${encodeURIComponent(scene.photo_id)}`;
+            visual.src = `/api/projects/${encodeURIComponent(project.project_id)}/original/${encodeURIComponent(scene.photo_id)}`;
+            visual.setAttribute("aria-label", `Podgląd klipu wideo Sceny ${i + 1}`);
+            visual.addEventListener("loadedmetadata", () => {
+              visual.currentTime = Math.min(Number(scene.clip_start_s) || 0, Math.max(0, visual.duration - 0.05));
+            }, { once: true });
+            visual.addEventListener("timeupdate", () => {
+              if (visual.currentTime >= Number(scene.clip_end_s) - 0.02) visual.pause();
+            });
           } else {
             visual = document.createElement("img");
             visual.className = "scene-thumb";
@@ -2599,7 +2729,124 @@
           title.textContent = `Scena ${i + 1}`;
           const label = document.createElement("div");
           label.className = "muted";
-          label.textContent = isTitleCard ? "Plansza rozdziałowa / pauza muzyczna" : (allPhotos.find((p) => p.photo_id === scene.photo_id)?.relative_path || scene.photo_id);
+          label.textContent = isTitleCard ? "Plansza rozdziałowa / pauza muzyczna" : (media.relative_path || scene.photo_id);
+          const actions = document.createElement("div");
+          actions.className = "scene-actions";
+          const advisoryWarnings = Array.isArray(scene.warnings) ? scene.warnings.slice(0, 5) : [];
+          if (scene.uncertain && !advisoryWarnings.length) {
+            advisoryWarnings.push({
+              field: "caption",
+              message: "Model nie potwierdził kontekstu na podstawie samych pikseli; to nie dowodzi, że informacja użytkownika jest błędna.",
+            });
+          }
+          advisoryWarnings.forEach((warning) => {
+            if (!warning || typeof warning.message !== "string") return;
+            const note = document.createElement("div");
+            note.className = "storyboard-warning";
+            note.setAttribute("role", "note");
+            const field = typeof warning.field === "string" ? warning.field : "storyboard";
+            note.textContent = `Uwaga informacyjna — pole ${field}: ${warning.message} Film można renderować mimo tej uwagi.`;
+            body.append(note);
+          });
+          const buttons = [["↑", "move-up"], ["↓", "move-down"]];
+          if (isVideo) {
+            const clipStart = Number(scene.clip_start_s) || 0;
+            const clipEnd = Number(scene.clip_end_s) || clipStart + (Number(scene.duration_s) || 0);
+            const rangeFields = document.createElement("div");
+            rangeFields.className = "video-clip-range";
+            const fromLabel = document.createElement("label");
+            fromLabel.textContent = "Od";
+            const from = document.createElement("input");
+            from.type = "text";
+            from.inputMode = "decimal";
+            from.value = formatVideoTime(clipStart);
+            from.setAttribute("aria-label", `Od Sceny ${i + 1}`);
+            const toLabel = document.createElement("label");
+            toLabel.textContent = "Do";
+            const to = document.createElement("input");
+            to.type = "text";
+            to.inputMode = "decimal";
+            to.value = formatVideoTime(clipEnd);
+            to.setAttribute("aria-label", `Do Sceny ${i + 1}`);
+            const commitRange = async () => {
+              const startValue = parseVideoTime(from.value);
+              const endValue = parseVideoTime(to.value);
+              if (!Number.isFinite(startValue) || !Number.isFinite(endValue) || startValue < 0 || endValue <= startValue || endValue > Number(media.duration_s)) {
+                showNotice(`Zakres klipu musi mieścić się w 0–${formatVideoTime(media.duration_s)}.`);
+                from.value = formatVideoTime(clipStart);
+                to.value = formatVideoTime(clipEnd);
+                return;
+              }
+              if (endValue - startValue < Math.min(1, Number(media.duration_s))) {
+                showNotice("Wybrany fragment jest krótszy niż minimalna długość klipu.");
+                from.value = formatVideoTime(clipStart);
+                to.value = formatVideoTime(clipEnd);
+                return;
+              }
+              await editScene({ action: "update", index: i, clip_start_s: startValue, clip_end_s: endValue });
+            };
+            from.onchange = commitRange;
+            to.onchange = commitRange;
+            fromLabel.append(from);
+            toLabel.append(to);
+            rangeFields.append(fromLabel, toLabel);
+            const previewButtons = document.createElement("div");
+            previewButtons.className = "row video-preview-actions";
+            const setStart = document.createElement("button");
+            setStart.className = "btn secondary";
+            setStart.textContent = "Ustaw początek z podglądu";
+            setStart.onclick = () => {
+              from.value = formatVideoTime(visual.currentTime || 0);
+              commitRange();
+            };
+            const setEnd = document.createElement("button");
+            setEnd.className = "btn secondary";
+            setEnd.textContent = "Ustaw koniec z podglądu";
+            setEnd.onclick = () => {
+              to.value = formatVideoTime(visual.currentTime || 0);
+              commitRange();
+            };
+            previewButtons.append(setStart, setEnd);
+            const selectedSpan = document.createElement("div");
+            selectedSpan.className = "muted video-selected-span";
+            selectedSpan.textContent = `Wybrany fragment: ${formatVideoTime(clipEnd - clipStart)} z ${formatVideoTime(media.duration_s)}`;
+            const audioLabel = document.createElement("label");
+            audioLabel.className = "video-audio-toggle";
+            audioLabel.textContent = "Dźwięk z wideo ";
+            const audio = document.createElement("select");
+            audio.innerHTML = '<option value="muted">Wyciszony (gra tylko muzyka)</option><option value="on">Włączony (muzyka lekko się ścisza)</option>';
+            audio.value = scene.video_audio === "on" && media.has_audio ? "on" : "muted";
+            audio.disabled = !media.has_audio;
+            audio.onchange = () => editScene({ action: "update", index: i, video_audio: audio.value });
+            audioLabel.append(audio);
+            const audioHint = document.createElement("div");
+            audioHint.className = "muted";
+            audioHint.textContent = media.has_audio ? "" : "Plik nie ma ścieżki dźwiękowej";
+            const videoNote = document.createElement("div");
+            videoNote.className = "muted video-no-caption";
+            videoNote.textContent = "Klip wideo · bez napisów i lektora";
+            const addFragment = document.createElement("button");
+            addFragment.className = "btn secondary";
+            addFragment.textContent = "+ Kolejny fragment";
+            addFragment.onclick = () => {
+              const minLength = Math.min(1, Number(media.duration_s));
+              const startAt = Number(media.duration_s) - clipEnd < minLength ? 0 : clipEnd;
+              const endAt = Math.min(Number(media.duration_s), startAt + Math.max(Number(project.video_default_clip_s) || 5, minLength));
+              addVideoToStoryboard(media, i, startAt, endAt);
+            };
+            body.append(title, label, videoNote, rangeFields, previewButtons, selectedSpan, audioLabel, audioHint);
+            buttons.push(["+ Kolejny fragment", "video-fragment"]);
+            buttons.push(["+ Plansza poniżej", "add-title-card"], ["Usuń", "delete"]);
+            body.append(actions);
+            card.append(visual, body);
+            $("scenes").append(card);
+            actions.append(...buttons.slice(0, 2).map(([text, action]) => makeSceneAction(text, action, i)));
+            const fragmentButton = addFragment;
+            actions.append(fragmentButton, makeSceneAction("+ Plansza poniżej", "add-title-card", i), makeSceneAction("Usuń", "delete", i));
+            return;
+          }
+          if (!isTitleCard) buttons.push(["Inne ujęcia z tego momentu", "alternatives"]);
+          buttons.push(["+ Plansza poniżej", "add-title-card"], ["Usuń", "delete"]);
           const caption = document.createElement("textarea");
           caption.className = "scene-caption";
           caption.setAttribute("maxlength", "500");
@@ -2614,38 +2861,32 @@
           time.step = ".5";
           time.value = scene.duration_s ?? (isTitleCard ? 2.5 : 4);
           time.onchange = () => editScene({ action: "update", index: i, duration_s: Number(time.value) });
-          const actions = document.createElement("div");
-          actions.className = "scene-actions";
-          const buttons = [["↑", "move-up"], ["↓", "move-down"]];
-          if (!isTitleCard) buttons.push(["Inne ujęcia z tego momentu", "alternatives"]);
-          buttons.push(["+ Plansza poniżej", "add-title-card"], ["Usuń", "delete"]);
-          buttons.forEach(([text, action]) => {
-            const b = document.createElement("button");
-            b.className = "btn secondary";
-            b.textContent = text;
-            b.onclick = () => {
-              if (action === "alternatives") showAlternatives(i, scene.photo_id);
-              else if (action === "delete") {
-                const prompt = `Czy na pewno usunąć Scenę ${i + 1}?`;
-                if (window.confirm(prompt)) editScene({ action, index: i });
-              } else if (action === "add-title-card") editScene({ action, index: i });
-              else editScene({ action, index: i });
-            };
-            actions.append(b);
-          });
           body.append(title, label, caption, time, actions);
           card.append(visual, body);
           $("scenes").append(card);
+          buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
         });
         const count = storyboard.scenes.length;
         const sceneLabel = polishCount(count, "scena", "sceny", "scen");
         const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
-        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}`;
+        const videoLabel = polishCount(videoCount, "klip wideo", "klipy wideo", "klipów wideo");
+        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         const estimated = total + (project.state.include_credits ? 29 : 5) - count;
         $("filmDuration").textContent = fmt(estimated);
-        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}, dźwięk w ${activeVideoAudioCount}` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
       }
-
+      function makeSceneAction(text, action, index, scene = null) {
+        const button = document.createElement("button");
+        button.className = "btn secondary";
+        button.textContent = text;
+        button.onclick = () => {
+          if (action === "alternatives") showAlternatives(index, scene?.photo_id);
+          else if (action === "delete") {
+            if (window.confirm(`Czy na pewno usunąć Scenę ${index + 1}?`)) editScene({ action, index });
+          } else editScene({ action, index });
+        };
+        return button;
+      }
       function polishCount(count, singular, plural, genitivePlural) {
         const number = Math.abs(Number(count)) || 0;
         const lastTwo = number % 100;
@@ -2728,7 +2969,7 @@
       }
       function activeScenarioPhotoIds(exceptIndex = -1) {
         return [...new Set((project?.storyboard?.scenes || [])
-          .filter((scene, i) => i !== exceptIndex && (scene.scene_type || "photo") === "photo")
+          .filter((scene, i) => i !== exceptIndex && ["photo", "video"].includes(scene.scene_type || "photo"))
           .map((scene) => scene.photo_id)
           .filter(Boolean))];
       }
@@ -3072,6 +3313,26 @@
         );
         highlightScene(newIndex);
       }
+      async function addVideoToStoryboard(media, afterIndex = null, clipStart = 0, clipEnd = null) {
+        const duration = Number(media.duration_s);
+        const start = Number(clipStart);
+        const end = clipEnd === null ? Math.min(duration, Number(project.video_default_clip_s) || 5) : Number(clipEnd);
+        if (!Number.isFinite(duration) || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > duration) {
+          showNotice("Nieprawidłowy zakres klipu wideo.");
+          return null;
+        }
+        const newIndex = afterIndex === null ? project.storyboard.scenes.length : afterIndex + 1;
+        const result = await editScene({
+          action: "add-video", photo_id: media.photo_id, index: afterIndex,
+          clip_start_s: start, clip_end_s: end, video_audio: "muted",
+        });
+        if (!result) return null;
+        $("photoPicker").classList.add("hidden");
+        $("photoPicker").replaceChildren();
+        toast(`Dodano klip jako Scena ${newIndex + 1} · ${formatVideoTime(end - start)} (domyślnie wyciszony)`);
+        highlightScene(newIndex);
+        return result;
+      }
       function highlightScene(index) {
         requestAnimationFrame(() => {
           const target = $("scenes").querySelector(
@@ -3086,16 +3347,18 @@
       function makePickerCard(photo, allowUsed = false) {
         const item = document.createElement("div");
         item.className = "alt";
+        const isVideo = photo.media_type === "video";
         const used = sceneNumberForPhoto(photo.photo_id);
-        const blockedByUse = !!used && !allowUsed;
+        const blockedByUse = !isVideo && !!used && !allowUsed;
         const img = document.createElement("img");
         setImage(img, photo.thumb_url);
         img.alt = photo.relative_path;
-        img.title = "Kliknij, aby powiększyć";
+        img.title = isVideo ? "Dodaj klip wideo" : "Kliknij, aby powiększyć";
         img.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          openLightbox(
+          if (isVideo) addVideoToStoryboard(photo);
+          else openLightbox(
             photo.photo_id,
             photo.relative_path,
             blockedByUse
@@ -3111,22 +3374,30 @@
         const label = document.createElement("div");
         label.textContent = photo.relative_path;
         item.append(img, label);
-        if (used) {
+        if (isVideo) {
+          const videoBadge = document.createElement("span");
+          videoBadge.className = "video-media-badge";
+          videoBadge.textContent = `WIDEO · ${formatVideoTime(photo.duration_s)}`;
+          item.append(videoBadge);
+        }
+        const usedVideo = isVideo && (project?.storyboard?.scenes || []).some((scene) => scene.scene_type === "video" && scene.photo_id === photo.photo_id);
+        if (used || usedVideo) {
           const badge = document.createElement("span");
           badge.className = "alt-badge";
-          badge.textContent = `Już w Scenie ${used}`;
+          badge.textContent = used ? `Już w Scenie ${used}` : "Użyty klip · można dodać kolejny fragment";
           item.append(badge);
         }
         const add = document.createElement("button");
         add.className = "btn secondary";
-        add.textContent = "Dodaj to zdjęcie";
+        add.textContent = isVideo ? "Dodaj klip wideo" : "Dodaj to zdjęcie";
         add.disabled = blockedByUse;
         add.dataset.conflictDisabled = blockedByUse ? "true" : "false";
         add.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         add.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          addPhotoToStoryboard(photo, null, !!used);
+          if (isVideo) addVideoToStoryboard(photo);
+          else addPhotoToStoryboard(photo, null, !!used);
         };
         item.append(add);
         return item;
@@ -3138,10 +3409,11 @@
         }
         try {
           const endpoint = "/api/project/" + encodeURIComponent(project.project_id) + "/photos";
-          const r = await api(endpoint, null, "GET");
+          let r = await api(endpoint, null, "GET");
           allPhotos = r.photos || [];
           let includeUsed = false;
           let activeQuery = "";
+          let mediaFilter = "all";
           const picker = $("photoPicker");
           picker.replaceChildren();
           picker.classList.remove("hidden");
@@ -3167,11 +3439,34 @@
           const showUsed = document.createElement("input");
           showUsed.type = "checkbox";
           showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
+          const mediaTypeFilters = document.createElement("div");
+          mediaTypeFilters.className = "media-type-filters";
+          const rescanButton = document.createElement("button");
+          rescanButton.type = "button";
+          rescanButton.className = "btn secondary";
+          rescanButton.textContent = "↻ Odśwież folder";
+          rescanButton.setAttribute("aria-label", "Odśwież folder źródłowy projektu");
           const hint = document.createElement("div");
           hint.className = "muted alt-search-hint";
           hint.textContent = "Wpisz hasło, aby przeszukać treść wszystkich zdjęć, albo wybierz kadr chronologicznie.";
           buttons.append(searchButton, clearButton);
-          toolbar.append(input, buttons, showUsedLabel, hint);
+          mediaTypeFilters.append(rescanButton);
+          for (const [value, labelText] of [["all", "Wszystkie"], ["photo", "Zdjęcia"], ["video", "Wideo"]]) {
+            const filter = document.createElement("button");
+            filter.type = "button";
+            filter.className = "btn ghost media-filter";
+            filter.textContent = labelText;
+            filter.dataset.mediaType = value;
+            filter.setAttribute("aria-pressed", value === mediaFilter ? "true" : "false");
+            filter.onclick = () => {
+              mediaFilter = value;
+              mediaTypeFilters.querySelectorAll("button").forEach((button) => button.setAttribute("aria-pressed", button.dataset.mediaType === value ? "true" : "false"));
+              if (activeQuery) search();
+              else renderChronology();
+            };
+            mediaTypeFilters.append(filter);
+          }
+          toolbar.append(input, buttons, showUsedLabel, mediaTypeFilters, hint);
           const results = document.createElement("div");
           results.className = "photo-picker-results";
           picker.append(toolbar, results);
@@ -3179,8 +3474,13 @@
           const renderGrid = (photos) => {
             const grid = document.createElement("div");
             grid.className = "alt-grid";
-            photos.forEach((photo) => grid.append(makePickerCard(photo, includeUsed)));
-            results.append(grid);
+            const shown = photos.filter((photo) =>
+              (mediaFilter === "all" || (photo.media_type || "photo") === mediaFilter)
+              && (includeUsed || !hiddenIds().includes(photo.photo_id))
+            );
+            shown.forEach((photo) => grid.append(makePickerCard(photo, includeUsed)));
+            if (shown.length) results.append(grid);
+            return shown.length;
           };
           const renderChronology = () => {
             results.replaceChildren();
@@ -3192,6 +3492,42 @@
               results.append(heading);
               renderGrid(photos);
             });
+          };
+          rescanButton.onclick = async () => {
+            if (rescanButton.disabled) return;
+            rescanButton.disabled = true;
+            rescanButton.textContent = "Odświeżanie…";
+            hint.textContent = "Skanuję folder źródłowy. Możesz dalej pracować nad scenariuszem.";
+            try {
+              const started = await api(`/api/project/${encodeURIComponent(project.project_id)}/rescan`, {});
+              let job;
+              do {
+                await new Promise((resolve) => setTimeout(resolve, 700));
+                job = await api(`/api/jobs/${encodeURIComponent(started.job_id)}`, null, "GET");
+              } while (job.status !== "done" && job.status !== "error");
+              if (job.status === "error") throw new Error(job.error || job.message || "Nie udało się odświeżyć folderu.");
+              const stats = job.result || {};
+              const refreshedProject = await api(`/api/project/${encodeURIComponent(project.project_id)}`, null, "GET");
+              project.photo_count = refreshedProject.photo_count;
+              project.episode_count = refreshedProject.episode_count;
+              project.selected_count = refreshedProject.selected_count;
+              project.video_count = refreshedProject.video_count || 0;
+              $("projectMeta").textContent = `${project.photo_count - project.video_count} zdjęć · ${project.video_count} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
+              $("scanSummary").textContent = `Znaleziono ${project.photo_count - project.video_count} zdjęć i ${project.video_count} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
+              r = await api(endpoint, null, "GET");
+              allPhotos = r.photos || [];
+              if (activeQuery) await search();
+              else renderChronology();
+              hint.textContent = stats.summary || "Folder został odświeżony.";
+              toast(stats.summary || "Folder został odświeżony.");
+            } catch (error) {
+              humanError(error);
+              hint.textContent = error.message || "Nie udało się odświeżyć folderu.";
+              toast(`Nie udało się odświeżyć folderu: ${error.message || "błąd serwera"}`);
+            } finally {
+              rescanButton.disabled = false;
+              rescanButton.textContent = "↻ Odśwież folder";
+            }
           };
           const search = async () => {
             const value = input.value.trim();
@@ -3205,18 +3541,31 @@
             searchButton.disabled = true;
             clearButton.disabled = true;
             try {
+              results.replaceChildren();
+              if (mediaFilter === "video") {
+                const matches = allPhotos.filter((photo) => photo.media_type === "video" && (includeUsed || !hiddenIds().includes(photo.photo_id)) && `${photo.relative_path} ${photo.taken_at || ""}`.toLocaleLowerCase("pl").includes(value.toLocaleLowerCase("pl")));
+                hint.textContent = "Wyszukiwanie klipów wideo po nazwie pliku i ścieżce.";
+                if (!renderGrid(matches)) {
+                  const empty = document.createElement("div");
+                  empty.className = "muted";
+                  empty.textContent = "Nie znaleziono klipów wideo pasujących do hasła.";
+                  results.append(empty);
+                }
+                return;
+              }
               const url = withExcludedPhotos(endpoint + "/search?query=" + encodeURIComponent(value), hiddenIds(), includeUsed);
               const response = await api(url, null, "GET");
               hint.textContent = String(response.matching_mode || "").startsWith("ONNX ·")
-                ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
+                ? "ONNX · wyszukiwanie po treści zdjęć"
                 : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
-              results.replaceChildren();
-              if (!response.photos?.length) {
+              const videoMatches = mediaFilter === "all" ? allPhotos.filter((photo) => photo.media_type === "video" && (includeUsed || !hiddenIds().includes(photo.photo_id)) && `${photo.relative_path} ${photo.taken_at || ""}`.toLocaleLowerCase("pl").includes(value.toLocaleLowerCase("pl"))) : [];
+              const combined = [...(response.photos || []), ...videoMatches];
+              if (!combined.length) {
                 const empty = document.createElement("div");
                 empty.className = "muted";
-                empty.textContent = "Nie znaleziono zdjęć pasujących do hasła.";
+                empty.textContent = "Nie znaleziono zdjęć ani klipów pasujących do hasła.";
                 results.append(empty);
-              } else renderGrid(response.photos);
+              } else renderGrid(combined);
             } catch (error) {
               humanError(error);
               toast(`Nie udało się wyszukać zdjęć: ${error.message || "błąd serwera"}`);
@@ -3395,6 +3744,7 @@
           }),
       );
       $("renderBtn").onclick = async () => {
+        document.querySelectorAll("video").forEach((video) => video.pause());
         const saved = await editScene({
           action: "title",
           title: $("storyboardTitle").value.trim(),

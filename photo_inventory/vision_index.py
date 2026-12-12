@@ -722,6 +722,7 @@ def build_project_index(
     manifest_photos = [
         photo for photo in photos
         if isinstance(photo, dict)
+        and photo.get("media_type", "photo") != "video"
         and isinstance(photo.get("photo_id"), str)
         and re.fullmatch(r"[0-9a-f]{12}", photo["photo_id"])
     ]

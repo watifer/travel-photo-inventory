@@ -51,7 +51,15 @@ ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
-STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i opcjonalnych notatek użytkownika. Każdy podpis sceny photo MUSI być zgodny z vision_notes konkretnego photo_id oraz jego porą dnia i nie może przeczyć obrazowi; caption title_card jest krótką etykietą rozdziału albo pustą pauzą i nie opisuje zdjęcia: nie dodawaj ludzi do pustego krajobrazu, zachodu słońca w południe, morza w górach ani żadnych obiektów, osób czy zdarzeń niewidocznych w kadrze. Gdy brakuje faktu, pomiń go zamiast zgadywać. Jeśli facts_md jest puste, jawne answers_to_questions i user_feedback nadal są wiarygodnymi notatkami użytkownika i mogą dostarczać nazw miejsc, faktów oraz kontekstu do podpisów; poza nimi nie wymyślaj nazw, imion ani faktów. Luźne notatki są kontekstem, a wyłącznie oznaczone [F1], [F2] itd. mogą być wpisane w facts_used. Nie przenoś detali między zdjęciami. Zachowaj kreatywność: szczególnie w trybie „Zaskocz mnie” unikaj sztywnego, dosłownego inwentaryzowania kadru („Na zdjęciu widać biały samochód na piasku”). Buduj klimat, humor, rytm opowieści i emocje podróży, ale bez sprzeczności z pikselami i porą dnia. Ton naturalny i ciepły, z lekką ciekawostką oraz sympatycznym dystansem do wpadek; unikaj katalogowego lukru i frazesów typu „niezapomniane chwile”. Celuj w 25–35% scen z caption dokładnie \"\" — szczególnie drugie/trzecie ujęcie z tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. Maksymalnie 1–2 mosty narracyjne w całym filmie, tylko gdy ujęcia naturalnie pasują; nie nadużywaj mostów i nie pozwól, by most sugerował nieobecne zdarzenie. Zwróć duration_s odpowiednio do tempa; puste podpisy krótsze. Każda scena photo musi wskazywać istniejące photo_id, każde najwyżej raz; title_card musi mieć scene_type=title_card i photo_id=null. Plansze nie są czytane przez lektora. Zwróć wyłącznie strukturę zgodną ze schematem."""
+STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny, kreatywny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i notatek użytkownika.
+
+ŹRÓDŁA I LOKALIZACJE: Fakty oraz nazwy miejsc jawnie podane w facts_md, answers_to_questions lub user_feedback są wiarygodnym kontekstem użytkownika. place_label jest metadanymi projektu. Nie podważaj kraju ani miejsca wyłącznie dlatego, że skały, plaża lub pustynia nie wyglądają stereotypowo. Piksele nie potwierdzają ani nie obalają Omanu lub innej lokalizacji. Jeśli użytkownik podał Oman, użyj tej informacji, chyba że inne jawne dane użytkownika jej przeczą. vision_notes służą do opisu widocznych obiektów i pory dnia.
+
+OSTRZEŻENIA: Nie traktuj niepewności modelu jako dowodu fałszu ani jako powodu do przerwania generowania. uncertain=true oznacza tylko, że czegoś nie da się potwierdzić z pikseli. Jeśli widzisz rzeczywistą sprzeczność pomiędzy jawnie podanymi danymi a polem storyboardu, zachowaj scenę i dodaj warnings[] z dokładnym field (caption, facts_used, photo_id, duration_s lub scene_order) oraz krótkim message. Ostrzeżenia są informacyjne i nigdy nie blokują zapisu ani renderowania. Brak wizualnego potwierdzenia lokalizacji nie jest sprzecznością.
+
+Każdy podpis photo ma pasować do widocznych elementów i pory dnia; nie dodawaj obiektów, osób ani zdarzeń niewidocznych w kadrze i nie przenoś szczegółów między zdjęciami. Gdy brakuje kontekstu, pomiń go zamiast zgadywać. facts_used może zawierać wyłącznie istniejące identyfikatory [F1], [F2] itd. Plansza title_card to krótka etykieta rozdziału albo pusta pauza; nie opisuje zdjęcia i nie jest czytana przez lektora.
+
+Zachowaj kreatywność, klimat i rytm opowieści; unikaj sztywnego inwentaryzowania kadrów, katalogowego lukru i frazesów. Celuj w 25–35% scen z caption dokładnie pustym stringiem, szczególnie w ujęciach detali. Maksymalnie 1–2 mosty narracyjne w całym filmie i tylko gdy zdjęcia naturalnie do siebie pasują. Zwróć wyłącznie strukturę zgodną ze schematem."""
 
 CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
 
@@ -86,6 +94,8 @@ def _read_manifest(project_id: str, project_dir: Path) -> tuple[dict[str, Any], 
         if not isinstance(photo_id, str) or not PHOTO_ID_RE.fullmatch(photo_id) or photo_id in seen:
             raise AiError("manifest.json zawiera photo_id nieprawidłowe lub powtórzone.")
         seen.add(photo_id)
+        if photo.get("media_type", "photo") not in {"photo", "video"}:
+            raise AiError(f"Nieprawidłowy media_type dla elementu {photo_id}.")
         if not isinstance(photo.get("folder_tags"), list) or not all(isinstance(tag, str) for tag in photo["folder_tags"]):
             raise AiError(f"Nieprawidłowe folder_tags dla zdjęcia {photo_id}.")
         if photo.get("taken_at") is not None and not isinstance(photo.get("taken_at"), str):
@@ -145,13 +155,13 @@ def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]]) -> list[d
     moments = _load_moments(project_dir / "moments.json", photos)
     selected_ids = moments.get("vision_photo_ids")
     if not isinstance(selected_ids, list) or not selected_ids:
-        return list(photos)
+        return [photo for photo in photos if photo.get("media_type", "photo") != "video"]
     by_id = {photo["photo_id"]: photo for photo in photos}
     if any(not isinstance(photo_id, str) for photo_id in selected_ids) or len(selected_ids) != len(set(selected_ids)):
         raise AiError("moments.json zawiera powtórzone lub nieprawidłowe ID zdjęć do Vision AI.")
     if any(photo_id not in by_id for photo_id in selected_ids):
         raise AiError("moments.json zawiera nieprawidłowy wybór zdjęć do Vision AI.")
-    return [by_id[photo_id] for photo_id in selected_ids]
+    return [by_id[photo_id] for photo_id in selected_ids if by_id[photo_id].get("media_type", "photo") != "video"]
 
 
 def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dict[str, Any]:
@@ -403,13 +413,14 @@ def run_describe(
     output = stream or sys.stdout
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
-    _manifest, photos = _read_manifest(slug, folder)
+    _manifest, all_photos = _read_manifest(slug, folder)
     config = load_ai_config(config_path)
     vision_model = config.vision_model or config.model
     max_photos = config.max_vision_photos if max_vision_photos is None else max_vision_photos
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or not 0 <= max_photos <= 5000:
         raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
-    moments = _load_moments(folder / "moments.json", photos)
+    moments = _load_moments(folder / "moments.json", all_photos)
+    photos = [photo for photo in all_photos if photo.get("media_type", "photo") != "video"]
     # Optional local ONNX vectors improve the preselection. The lexical selector
     # remains the exact fallback when packages/model/index are unavailable.
     embeddings = None
@@ -735,18 +746,18 @@ def _story_prompt(
     return (
         action + voiceover_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
-        "Dopasuj każdy kadr do jego vision_notes i nie przenoś detali między zdjęciami. "
+        "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
-        "Luźne notatki są wskazówką, nie automatycznie potwierdzonym faktem; identyfikatory facts_used mogą pochodzić wyłącznie z jawnych [F#]. "
-        "Nazwy miejsc, fakty i kontekst jawnie podane przez użytkownika w answers_to_questions lub user_feedback są wiarygodnymi notatkami i wolno używać ich w podpisach nawet bez facts_md. Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw, osób ani faktów. "
+        "facts_md, answers_to_questions i user_feedback to jawne dane użytkownika i są wiarygodnym źródłem nazw miejsc oraz kontekstu; nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Poza obrazami i jawnymi notatkami nie wymyślaj nazw, osób ani faktów. "
         "Preferowany układ historii: auto proponuje różne ujęcia chronologiczne, tematyczne i skupione na klimacie/ludziach; chronological trzyma się czasu zdjęć; thematic grupuje tematy; person prowadzi narrację wokół focus_person. Zachowaj wskazaną preferencję. "
         "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
         'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
         "Kadr bez podpisu trwa krócej. W całym filmie najwyżej 1–2 mosty narracyjne, tylko gdy kolejne zdjęcia naturalnie do siebie pasują; wzorzec: "
         "scena A: ‘Ruszyliśmy za światłami, nie wiedząc jeszcze, że…’; scena B: ‘…prowadzą prosto do najlepszego widoku dnia.’ Nie używaj tej techniki częściej. "
-        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption (może być pusty), uncertain i facts_used. "
-        "Jeśli lokalizacji/kontekstu nie da się potwierdzić, uncertain=true. JSON wejściowy:\n"
+        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption (może być pusty), uncertain, facts_used i opcjonalne warnings[]. "
+        "Każde warnings[] ma wskazać field i krótkie message; ostrzeżenie jest informacyjne i nie blokuje zapisu ani renderowania. "
+        "Jeśli lokalizacji/kontekstu nie da się potwierdzić wyłącznie z pikseli, uncertain=true, ale nie podważaj jawnej informacji użytkownika. JSON wejściowy:\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )
 
@@ -1023,10 +1034,29 @@ def _validate_storyboard(
             raise AiError(f"uncertain dla sceny {order} musi być wartością logiczną.")
         if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
             raise AiError(f"facts_used dla sceny {order} musi być listą identyfikatorów faktów.")
+        scene_warnings: list[dict[str, str]] = []
+        raw_warnings = scene.get("warnings", [])
+        if isinstance(raw_warnings, list):
+            for warning in raw_warnings[:5]:
+                if not isinstance(warning, dict):
+                    continue
+                field = warning.get("field")
+                message = warning.get("message")
+                if field in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(message, str) and message.strip():
+                    scene_warnings.append({"field": field, "message": message.strip()[:240]})
         unknown_facts = set(facts_used) - set(allowed_fact_ids)
         if unknown_facts:
-            raise AiError(f"Storyboard odwołuje się do nieistniejących faktów: {', '.join(sorted(unknown_facts))}.")
-        validated.append({
+            scene_warnings.append({
+                "field": "facts_used",
+                "message": f"Nieznane identyfikatory faktów pominięto: {', '.join(sorted(unknown_facts))[:160]}.",
+            })
+            facts_used = [fact_id for fact_id in facts_used if fact_id in allowed_fact_ids]
+        if uncertain and not scene_warnings:
+            scene_warnings.append({
+                "field": "caption",
+                "message": "Model nie potwierdził tego kontekstu na podstawie samych pikseli; nie oznacza to, że jawna informacja użytkownika jest błędna.",
+            })
+        validated_scene = {
             "scene_order": order,
             "scene_type": scene_type,
             "photo_id": photo_id,
@@ -1034,7 +1064,10 @@ def _validate_storyboard(
             "duration_s": float(duration),
             "uncertain": uncertain,
             "facts_used": list(dict.fromkeys(facts_used)),
-        })
+        }
+        if scene_warnings:
+            validated_scene["warnings"] = scene_warnings
+        validated.append(validated_scene)
 
     orders = [scene["scene_order"] for scene in validated]
     if len(set(orders)) != len(orders) or set(orders) != set(range(1, len(validated) + 1)):
@@ -1056,6 +1089,12 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         escaped_id = html.escape(photo_id, quote=True) if isinstance(photo_id, str) else "—"
         thumbnail = f"previews/{escaped_id}.jpg" if photo else ""
         facts = ", ".join(html.escape(fact_id) for fact_id in scene["facts_used"]) or "—"
+        warnings = scene.get("warnings", [])
+        warning_html = "<br>".join(
+            f"<b>{html.escape(item['field'])}:</b> {html.escape(item['message'])}"
+            for item in warnings if isinstance(item, dict)
+            and isinstance(item.get("field"), str) and isinstance(item.get("message"), str)
+        ) if isinstance(warnings, list) else ""
         caption_html = html.escape(scene["caption"]) if scene["caption"].strip() else '<span class="visual-breath">[bez napisu — oddech wizualny]</span>'
         rows.append(
             "<tr>"
@@ -1066,6 +1105,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
             f"<td>{scene['duration_s']:.1f}</td>"
             f"<td>{facts}</td>"
             f"<td>{'tak' if scene.get('uncertain', False) else 'nie'}</td>"
+            f"<td>{warning_html or '—'}</td>"
             f"<td>{caption_html}</td>"
             "</tr>"
         )
@@ -1089,7 +1129,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         f"<p>{len(rows)} scen · lokalny podgląd bez serwera i zewnętrznych zasobów</p>\n"
         "<table>\n<thead><tr>"
         "<th>scene_order</th><th>miniatura</th><th>relative_path</th><th>photo_id</th>"
-        "<th>duration_s</th><th>facts_used</th><th>uncertain</th><th>caption</th>"
+        "<th>duration_s</th><th>facts_used</th><th>uncertain</th><th>ostrzeżenia (pole)</th><th>caption</th>"
         "</tr></thead>\n<tbody>\n"
         + "\n".join(rows)
         + "\n</tbody>\n</table>\n</body>\n</html>\n"

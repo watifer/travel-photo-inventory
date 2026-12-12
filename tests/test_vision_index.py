@@ -104,10 +104,11 @@ class VisionIndexOfflineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             (folder / "previews").mkdir()
-            for photo_id in ("aaaaaaaaaaaa", "bbbbbbbbbbbb"):
+            for photo_id in ("aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"):
                 Image.new("RGB", (8, 8), (80, 120, 160)).save(folder / "previews" / f"{photo_id}.jpg", format="JPEG")
             (folder / "manifest.json").write_text(json.dumps({"photos": [
                 {"photo_id": "aaaaaaaaaaaa"}, {"photo_id": "bbbbbbbbbbbb"},
+                {"photo_id": "cccccccccccc", "media_type": "video"},
             ]}), encoding="utf-8")
             embedder = MockEmbedder()
             first = vision_index.build_project_index(folder, embedder=embedder)

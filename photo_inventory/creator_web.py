@@ -461,15 +461,28 @@ class CreatorApp:
                 pass
         return "scanned"
 
+    def _video_default_clip_s(self) -> float:
+        try:
+            from .render import load_render_config
+            config, _profiles, _directory = load_render_config(self.config_path)
+            return config.video_default_clip_s
+        except Exception:
+            return 5.0
+
     def _summary(self, project_id: str, folder: Path) -> dict[str, Any]:
         manifest = self._manifest(folder)
         photos = manifest["photos"]
         moments = self._read_json(folder / "moments.json", "epizodów") if (folder / "moments.json").is_file() else {"episodes": []}
         state = self._state(folder)
         stage = self._stage(folder, manifest)
+        photo_only = [photo for photo in photos if photo.get("media_type", "photo") != "video"]
+        photo_only_ids = {photo.get("photo_id") for photo in photo_only}
         selected = moments.get("vision_photo_ids") or []
-        selected_ids = [photo_id for photo_id in selected if isinstance(photo_id, str)] if isinstance(selected, list) else []
-        selected_count = len(selected_ids) if selected_ids else min(len(photos), 150)
+        selected_ids = [
+            photo_id for photo_id in selected
+            if isinstance(photo_id, str) and photo_id in photo_only_ids
+        ] if isinstance(selected, list) else []
+        selected_count = len(selected_ids) if selected_ids else min(len(photo_only), 150)
         vision_completed = 0
         notes_path = folder / "vision_notes.json"
         if notes_path.is_file() and not notes_path.is_symlink():
@@ -479,7 +492,7 @@ class CreatorApp:
                 vision_completed = len(noted_ids.intersection(selected_ids)) if selected_ids else min(len(noted_ids), selected_count)
             except (OSError, ValueError, json.JSONDecodeError):
                 vision_completed = 0
-        cover_id = next((p.get("photo_id") for p in photos if p.get("photo_id")), None)
+        cover_id = next((p.get("photo_id") for p in photo_only if p.get("photo_id")), None) or next((p.get("photo_id") for p in photos if p.get("photo_id")), None)
         storyboard = None
         concepts = None
         if (folder / "storyboard.json").is_file():
@@ -496,6 +509,9 @@ class CreatorApp:
             "project_id": project_id,
             "title": state.get("project_name") or project_id,
             "photo_count": len(photos),
+            "total_photo_count": len(photos),
+            "video_count": sum(1 for photo in photos if photo.get("media_type") == "video"),
+            "video_default_clip_s": self._video_default_clip_s(),
             "episode_count": len(moments.get("episodes", [])),
             "selected_count": selected_count,
             "vision_completed_count": vision_completed,
@@ -524,13 +540,13 @@ class CreatorApp:
                 state = summary.get("state") or {}
                 storyboard = summary.get("storyboard") or {}
                 scenes = storyboard.get("scenes", []) if isinstance(storyboard, dict) else []
-                summary["used_photo_count"] = sum(
-                    1 for scene in scenes
+                summary["used_photo_count"] = len({
+                    scene["photo_id"] for scene in scenes
                     if isinstance(scene, dict)
-                    and scene.get("scene_type", "photo") != "title_card"
+                    and scene.get("scene_type", "photo") in {"photo", "video"}
                     and isinstance(scene.get("photo_id"), str)
                     and bool(scene["photo_id"].strip())
-                ) if isinstance(scenes, list) else 0
+                }) if isinstance(scenes, list) else 0
                 summary["total_photo_count"] = len(manifest["photos"])
                 source_root = manifest.get("source_root")
                 summary["source_root"] = source_root if isinstance(source_root, str) else ""
@@ -625,27 +641,46 @@ class CreatorApp:
             raise ValueError("Nie znaleziono miniatury.")
         return resolved_path.read_bytes()
 
-    def original_photo_path(self, project_id: str, photo_id: str) -> Path:
+    def original_media_path(self, project_id: str, photo_id: str) -> Path:
         if not isinstance(photo_id, str) or not PHOTO_ID_RE.fullmatch(photo_id):
-            raise ValueError("Nieprawidłowy identyfikator zdjęcia.")
-        folder, manifest, _moments = self._project_photos(project_id)
-        photo = next((item for item in manifest["photos"] if item.get("photo_id") == photo_id), None)
-        if not photo or not isinstance(photo.get("relative_path"), str):
-            raise ValueError("Nie znaleziono oryginalnego zdjęcia.")
+            raise ValueError("Nieprawidłowy identyfikator oryginalnego pliku.")
+        _folder, manifest, _moments = self._project_photos(project_id)
+        media = next((item for item in manifest["photos"] if item.get("photo_id") == photo_id), None)
+        if not media or not isinstance(media.get("relative_path"), str):
+            raise FileNotFoundError("Nie znaleziono oryginalnego pliku.")
         source_value = manifest.get("source_root")
         if not isinstance(source_value, str) or not source_value:
-            raise ValueError("Nie znaleziono folderu oryginalnych zdjęć.")
-        source_root = Path(source_value).resolve(strict=True)
-        relative = PurePosixPath(photo["relative_path"].replace("\\", "/"))
-        if relative.is_absolute() or PureWindowsPath(photo["relative_path"]).is_absolute() or PureWindowsPath(photo["relative_path"]).drive or any(part in {"", ".", ".."} for part in relative.parts):
-            raise ValueError("Nieprawidłowa ścieżka oryginalnego zdjęcia.")
+            raise FileNotFoundError("Nie znaleziono folderu źródłowego.")
+        source_candidate = Path(source_value).expanduser()
+        if _path_has_link_component(source_candidate):
+            raise ValueError("Folder źródłowy zawiera symlink/junction.")
+        source_root = source_candidate.resolve(strict=True)
+        if not source_root.is_dir():
+            raise FileNotFoundError("Folder źródłowy jest niedostępny.")
+        relative_text = media["relative_path"]
+        relative = PurePosixPath(relative_text.replace("\\", "/"))
+        if relative.is_absolute() or PureWindowsPath(relative_text).is_absolute() or PureWindowsPath(relative_text).drive or any(part in {"", ".", ".."} for part in relative.parts):
+            raise ValueError("Nieprawidłowa ścieżka oryginalnego pliku.")
         target = source_root.joinpath(*relative.parts)
-        if target.is_symlink() or not target.is_file():
-            raise ValueError("Nie znaleziono oryginalnego zdjęcia.")
+        for component in (target, *target.parents):
+            if component == source_root.parent:
+                break
+            if _is_link_or_junction(component):
+                raise ValueError("Odmówiono odczytu pliku źródłowego będącego symlinkiem/junction.")
+        if not target.is_file():
+            raise FileNotFoundError("Oryginalny plik źródłowy jest niedostępny.")
         resolved = target.resolve(strict=True)
         if not self._is_within_path(resolved, source_root):
-            raise ValueError("Nieprawidłowa ścieżka oryginalnego zdjęcia.")
+            raise ValueError("Nieprawidłowa ścieżka oryginalnego pliku.")
         return resolved
+
+    def original_photo_path(self, project_id: str, photo_id: str) -> Path:
+        path = self.original_media_path(project_id, photo_id)
+        _folder, manifest, _moments = self._project_photos(project_id)
+        media = next((item for item in manifest["photos"] if item.get("photo_id") == photo_id), None)
+        if media and media.get("media_type", "photo") == "video":
+            raise ValueError("Wskazany oryginalny plik jest wideo.")
+        return path
 
     def open_original_photo(self, project_id: str, photo_id: str) -> None:
         target = self.original_photo_path(project_id, photo_id)
@@ -821,7 +856,150 @@ class CreatorApp:
 
 
     def _photo_card(self, project_id: str, photo: dict[str, Any]) -> dict[str, Any]:
-        return {"photo_id": photo["photo_id"], "relative_path": photo.get("relative_path", ""), "taken_at": photo.get("taken_at"), "thumb_url": f"/api/projects/{project_id}/preview/{photo['photo_id']}"}
+        return {
+            "photo_id": photo["photo_id"],
+            "relative_path": photo.get("relative_path", ""),
+            "taken_at": photo.get("taken_at"),
+            "media_type": photo.get("media_type", "photo"),
+            "duration_s": photo.get("duration_s"),
+            "width": photo.get("width") or (photo.get("dimensions") or {}).get("width"),
+            "height": photo.get("height") or (photo.get("dimensions") or {}).get("height"),
+            "has_audio": bool(photo.get("has_audio", False)),
+            "thumb_url": f"/api/projects/{project_id}/preview/{photo['photo_id']}",
+            "media_url": f"/api/projects/{project_id}/original/{photo['photo_id']}",
+        }
+
+    def start_rescan(self, project_id: str) -> str:
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+
+            def rescan(update: Callable[[int, int, str], None]) -> dict[str, Any]:
+                from .project_scan import _normalized_relative_path, scan_project
+
+                manifest = self._manifest(folder)
+                source_value = manifest.get("source_root")
+                unavailable = (
+                    "Nie można odświeżyć folderu źródłowego — folder nie istnieje lub dysk "
+                    f"(np. dysk sieciowy / Dysk Google) jest niedostępny: {source_value or '(brak ścieżki)'}"
+                )
+                if not isinstance(source_value, str) or not source_value.strip():
+                    raise ValueError(unavailable)
+                try:
+                    source = Path(source_value).expanduser()
+                    if _path_has_link_component(source) or not source.exists() or not source.is_dir():
+                        raise ValueError(unavailable)
+                    source = source.resolve(strict=True)
+                    if not source.is_dir():
+                        raise ValueError(unavailable)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    if isinstance(exc, ValueError) and str(exc) == unavailable:
+                        raise
+                    raise ValueError(unavailable) from exc
+
+                storyboard_path = folder / "storyboard.json"
+                referenced_ids: set[str] = set()
+                if storyboard_path.exists() or storyboard_path.is_symlink():
+                    storyboard = self._read_json(storyboard_path, "scenariusza")
+                    scenes = storyboard.get("scenes", [])
+                    if not isinstance(scenes, list):
+                        raise ValueError("Nie można odświeżyć folderu: scenariusz ma nieprawidłowy format.")
+                    referenced_ids = {
+                        scene["photo_id"] for scene in scenes
+                        if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)
+                    }
+
+                old_records = [item for item in manifest["photos"] if isinstance(item, dict)]
+                old_ids = {
+                    item["photo_id"] for item in old_records
+                    if isinstance(item.get("photo_id"), str) and PHOTO_ID_RE.fullmatch(item["photo_id"])
+                }
+                old_paths = {
+                    normalized for item in old_records
+                    if (normalized := _normalized_relative_path(item.get("relative_path"))) is not None
+                }
+                old_moments = {}
+                moments_path = folder / "moments.json"
+                if moments_path.is_file() and not moments_path.is_symlink():
+                    try:
+                        old_moments = self._read_json(moments_path, "chwil")
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        old_moments = {}
+                gap = old_moments.get("moment_gap_minutes", 60)
+                if isinstance(gap, bool) or not isinstance(gap, int) or not 5 <= gap <= 360:
+                    gap = 60
+                burst_gap = old_moments.get("burst_gap_seconds", 90)
+                if isinstance(burst_gap, bool) or not isinstance(burst_gap, int) or not 1 <= burst_gap <= 600:
+                    burst_gap = 90
+                selected_ids = old_moments.get("vision_photo_ids", [])
+                if not isinstance(selected_ids, list):
+                    selected_ids = []
+
+                updated = scan_project(
+                    source, slug, project_dir=folder,
+                    moment_gap_minutes=gap,
+                    burst_gap_seconds=burst_gap,
+                    vision_photo_ids=selected_ids,
+                    progress_callback=update,
+                    existing_manifest=manifest,
+                    preserve_missing_ids=referenced_ids & old_ids,
+                    allow_empty=True,
+                    strict_video_tools=True,
+                )
+                current_paths = set()
+                for item in updated["photos"]:
+                    relative = item.get("relative_path")
+                    if not isinstance(relative, str):
+                        continue
+                    try:
+                        candidate = source / relative
+                        if not _path_has_link_component(candidate) and candidate.is_file():
+                            current_paths.add(_normalized_relative_path(relative))
+                    except OSError:
+                        continue
+                new_records = [
+                    item for item in updated["photos"]
+                    if _normalized_relative_path(item.get("relative_path")) not in old_paths
+                    and item.get("photo_id") not in old_ids
+                ]
+                missing_referenced = sum(
+                    1 for item in updated["photos"]
+                    if item.get("photo_id") in (referenced_ids & old_ids)
+                    and _normalized_relative_path(item.get("relative_path")) not in current_paths
+                )
+                removed_count = sum(
+                    1 for item in old_records
+                    if item.get("photo_id") not in {record.get("photo_id") for record in updated["photos"]}
+                )
+                added_videos = sum(item.get("media_type") == "video" for item in new_records)
+                added_photos = len(new_records) - added_videos
+                def counted(value: int, forms: tuple[str, str, str]) -> str:
+                    last_two, last = value % 100, value % 10
+                    form = forms[0] if value == 1 else forms[1] if 2 <= last <= 4 and not 12 <= last_two <= 14 else forms[2]
+                    return f"{value} {form}"
+
+                if added_videos or added_photos:
+                    additions = []
+                    if added_videos:
+                        additions.append(counted(added_videos, ("klip wideo", "klipy wideo", "klipów wideo")))
+                    if added_photos:
+                        additions.append(counted(added_photos, ("zdjęcie", "zdjęcia", "zdjęć")))
+                    summary = "Odświeżono folder: dodano " + " i ".join(additions) + "."
+                else:
+                    summary = "Folder jest aktualny — nie znaleziono nowych plików."
+                if missing_referenced:
+                    summary += f" Uwaga: {missing_referenced} plików użytych w scenariuszu nie ma już na dysku; zachowano je w projekcie."
+                return {
+                    "added_videos": added_videos,
+                    "added_photos": added_photos,
+                    "removed_count": removed_count,
+                    "missing_referenced_count": missing_referenced,
+                    "total_count": len(updated["photos"]),
+                    "summary": summary,
+                }
+
+            return self._start_job("Odświeżanie folderu źródłowego…", rescan, project_id=slug, job_type="rescan")
 
     def photo_groups(self, project_id: str) -> dict[str, Any]:
         _folder, manifest, moments = self._project_photos(project_id)
@@ -858,36 +1036,83 @@ class CreatorApp:
         except ValueError:
             pass
         old_scenes = old.get("scenes", []) if isinstance(old, dict) else []
-        old_ids = [scene.get("photo_id") for scene in old_scenes if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)] if isinstance(old_scenes, list) else []
-        preexisting_duplicates = {photo_id for photo_id in old_ids if old_ids.count(photo_id) > 1}
+        old_photo_ids = [
+            scene.get("photo_id") for scene in old_scenes
+            if isinstance(scene, dict) and scene.get("scene_type", "photo") == "photo"
+            and isinstance(scene.get("photo_id"), str)
+        ] if isinstance(old_scenes, list) else []
+        preexisting_duplicates = {photo_id for photo_id in old_photo_ids if old_photo_ids.count(photo_id) > 1}
         seen = set()
         cleaned = []
         for index, scene in enumerate(scenes, start=1):
             if not isinstance(scene, dict):
                 raise ValueError("Nieprawidłowa scena.")
             scene_type = scene.get("scene_type", "photo")
-            if scene_type not in {"photo", "title_card"}:
+            if scene_type not in {"photo", "video", "title_card"}:
                 raise ValueError("Nieznany typ sceny.")
             photo_id = scene.get("photo_id")
+            video_fields: dict[str, Any] = {}
             if scene_type == "title_card":
                 if photo_id is not None:
                     raise ValueError("Plansza musi mieć photo_id: null.")
                 duration = scene.get("duration_s", 2.5)
                 minimum, maximum = 0.5, 120
+            elif scene_type == "video":
+                media = by_id.get(photo_id)
+                if media is None or media.get("media_type", "photo") != "video":
+                    raise ValueError("Scena wideo musi wskazywać klip wideo z manifestu.")
+                media_duration = media.get("duration_s")
+                if isinstance(media_duration, bool) or not isinstance(media_duration, (int, float)) or not math.isfinite(float(media_duration)) or media_duration <= 0:
+                    raise ValueError("Manifest zawiera nieprawidłowy czas trwania klipu.")
+                start = scene.get("clip_start_s", 0.0)
+                end = scene.get("clip_end_s", min(float(media_duration), self._video_default_clip_s()))
+                if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (start, end)):
+                    raise ValueError("Początek i koniec wycinka muszą być skończonymi sekundami.")
+                start, end = float(start), float(end)
+                if start < 0 or end <= start or end > float(media_duration):
+                    raise ValueError("Wycinek wideo musi mieścić się w granicach pliku.")
+                duration = end - start
+                if duration + 1e-9 < min(1.0, float(media_duration)):
+                    raise ValueError("Wycinek wideo jest krótszy niż dozwolone minimum.")
+                supplied_duration = scene.get("duration_s", duration)
+                if isinstance(supplied_duration, bool) or not isinstance(supplied_duration, (int, float)) or not math.isfinite(float(supplied_duration)) or not math.isclose(float(supplied_duration), duration, rel_tol=0.0, abs_tol=1e-6):
+                    raise ValueError("duration_s sceny wideo musi dokładnie odpowiadać wybranemu wycinkowi.")
+                audio = scene.get("video_audio", "muted")
+                if audio not in {"muted", "on"}:
+                    raise ValueError("video_audio musi mieć wartość muted albo on.")
+                if not media.get("has_audio", False):
+                    audio = "muted"
+                video_fields = {"clip_start_s": start, "clip_end_s": end, "video_audio": audio}
+                minimum, maximum = 0, float(media_duration)
             else:
-                if photo_id not in by_id:
-                    raise ValueError("Każda scena ze zdjęciem musi wskazywać zdjęcie z tego projektu.")
+                media = by_id.get(photo_id)
+                if media is None or media.get("media_type", "photo") == "video":
+                    raise ValueError("Każda scena zdjęciowa musi wskazywać zdjęcie z tego projektu.")
                 if photo_id in seen and not allow_duplicates and photo_id not in preexisting_duplicates:
                     raise ValueError("Każda scena musi wskazywać inne zdjęcie z tego projektu, chyba że powtórzenie zostało wybrane jawnie.")
                 seen.add(photo_id)
                 duration = scene.get("duration_s", 5.0)
                 minimum, maximum = 2, 12
             caption = scene.get("caption", "")
+            if scene_type == "video":
+                caption = ""
             if not isinstance(caption, str) or len(caption) > 500:
                 raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not minimum <= float(duration) <= maximum:
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
-            cleaned.append({"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []})
+            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            raw_warnings = scene.get("warnings", [])
+            clean_warnings = []
+            if isinstance(raw_warnings, list):
+                for warning in raw_warnings[:5]:
+                    if not isinstance(warning, dict):
+                        continue
+                    field, message = warning.get("field"), warning.get("message")
+                    if field in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(message, str) and message.strip():
+                        clean_warnings.append({"field": field, "message": message.strip()[:240]})
+            if clean_warnings:
+                cleaned_scene["warnings"] = clean_warnings
+            cleaned.append(cleaned_scene)
         saved_state = self._state(folder)
         title = storyboard.get("title") or saved_state.get("title") or saved_state.get("project_name") or project_id
         if not isinstance(title, str) or len(title) > 140:
@@ -921,10 +1146,24 @@ class CreatorApp:
             if not isinstance(title, str) or not title.strip() or len(title) > 140:
                 raise ValueError("Tytuł filmu musi mieć od 1 do 140 znaków.")
             storyboard["title"] = title.strip()
-        elif action in {"add", "add-title-card"}:
-            position = max(0, min(len(scenes), int(index) + 1 if isinstance(index, int) else len(scenes)))
+        elif action in {"add", "add-title-card", "add-video"}:
+            position = max(0, min(len(scenes), int(index) + 1 if isinstance(index, int) and not isinstance(index, bool) else len(scenes)))
             if action == "add-title-card":
                 scenes.insert(position, {"scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 2.5, "facts_used": [], "uncertain": False})
+            elif action == "add-video":
+                photo_id = operation.get("photo_id")
+                media = next((item for item in self._manifest(folder)["photos"] if item.get("photo_id") == photo_id), None)
+                if not media or media.get("media_type", "photo") != "video":
+                    raise ValueError("Nie znaleziono klipu wideo w projekcie.")
+                media_duration = media.get("duration_s")
+                if isinstance(media_duration, bool) or not isinstance(media_duration, (int, float)) or not math.isfinite(float(media_duration)) or media_duration <= 0:
+                    raise ValueError("Manifest zawiera nieprawidłowy czas klipu.")
+                clip_start = operation.get("clip_start_s", 0.0)
+                clip_end = operation.get("clip_end_s", min(float(media_duration), self._video_default_clip_s()))
+                if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (clip_start, clip_end)):
+                    raise ValueError("Nieprawidłowe granice wycinka wideo.")
+                clip_start, clip_end = float(clip_start), float(clip_end)
+                scenes.insert(position, {"scene_type": "video", "photo_id": photo_id, "caption": "", "clip_start_s": clip_start, "clip_end_s": clip_end, "duration_s": clip_end - clip_start, "video_audio": operation.get("video_audio", "muted"), "facts_used": [], "uncertain": False})
             else:
                 photo_id = operation.get("photo_id")
                 scenes.insert(position, {"scene_type": "photo", "photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": 4.0, "facts_used": [], "uncertain": False})
@@ -939,13 +1178,24 @@ class CreatorApp:
                     scenes[index], scenes[target] = scenes[target], scenes[index]
             elif action == "replace":
                 if scenes[index].get("scene_type", "photo") != "photo":
-                    raise ValueError("Planszy nie można podmienić zdjęciem.")
+                    raise ValueError("Tę scenę można podmienić tylko innym zdjęciem.")
                 scenes[index]["photo_id"] = operation.get("photo_id")
             elif action == "update":
-                if "caption" in operation:
-                    scenes[index]["caption"] = operation["caption"]
-                if "duration_s" in operation:
-                    scenes[index]["duration_s"] = operation["duration_s"]
+                if scenes[index].get("scene_type", "photo") == "video":
+                    for key in ("clip_start_s", "clip_end_s", "video_audio"):
+                        if key in operation:
+                            scenes[index][key] = operation[key]
+                    if "clip_start_s" in operation or "clip_end_s" in operation:
+                        start, end = scenes[index].get("clip_start_s"), scenes[index].get("clip_end_s")
+                        if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (start, end)):
+                            raise ValueError("Nieprawidłowe granice wycinka wideo.")
+                        scenes[index]["duration_s"] = float(end) - float(start)
+                    scenes[index]["caption"] = ""
+                else:
+                    if "caption" in operation:
+                        scenes[index]["caption"] = operation["caption"]
+                    if "duration_s" in operation:
+                        scenes[index]["duration_s"] = operation["duration_s"]
             else:
                 raise ValueError("Nieznana zmiana sceny.")
         saved = self.save_storyboard(
@@ -1475,6 +1725,65 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             # Paths can contain local names; avoid logging requests and credentials.
             return
 
+        def send_media_file(self, path: Path) -> None:
+            size = path.stat().st_size
+            range_header = self.headers.get("Range")
+            start, end, status = 0, max(0, size - 1), 200
+            if range_header and not (range_header.strip().lower().startswith("bytes=") and "," in range_header):
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip(), flags=re.IGNORECASE)
+                if match is None or size == 0 or (not match.group(1) and not match.group(2)):
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                left, right = match.groups()
+                if not left:
+                    suffix = int(right)
+                    if suffix <= 0:
+                        start = size
+                    else:
+                        start = max(0, size - suffix)
+                    end = size - 1
+                else:
+                    start = int(left)
+                    end = int(right) if right else size - 1
+                    end = min(end, size - 1)
+                if start >= size or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    return
+                status = 206
+            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            if content_type == "application/octet-stream" and path.suffix.casefold() == ".3gp":
+                content_type = "video/3gpp"
+            length = max(0, end - start + 1) if size else 0
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = handle.read(min(128 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+
         def send_bytes(self, status: int, data: bytes, content_type: str = "application/json; charset=utf-8", *, set_creator_cookie: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -1566,8 +1875,13 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     return
                 elif re.fullmatch(r"/api/projects/[^/]+/original/[0-9a-f]{12}", path):
                     _api, _projects, project_id, _original, photo_id = path.strip("/").split("/")
-                    original = app.original_photo_path(project_id, photo_id)
-                    self.send_bytes(200, original.read_bytes(), mimetypes.guess_type(original.name)[0] or "application/octet-stream")
+                    original = app.original_media_path(project_id, photo_id)
+                    _folder, manifest, _moments = app._project_photos(project_id)
+                    media = next(item for item in manifest["photos"] if item.get("photo_id") == photo_id)
+                    if media.get("media_type", "photo") == "video":
+                        self.send_media_file(original)
+                    else:
+                        self.send_bytes(200, original.read_bytes(), mimetypes.guess_type(original.name)[0] or "application/octet-stream")
                     return
                 elif re.fullmatch(r"/api/project/[^/]+/thumb/[0-9a-f]{12}", path):
                     _api, _project, project_id, _thumb, photo_id = path.strip("/").split("/")
@@ -1602,6 +1916,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     self.json_response(404, {"error": "Nie znaleziono tej strony."})
                     return
                 self.json_response(200, result)
+            except FileNotFoundError:
+                self.json_response(404, {"error": "Nie znaleziono oryginalnego pliku lub folder źródłowy jest niedostępny."})
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 self.json_response(400, {"error": str(exc)[:1000]})
 
@@ -1654,6 +1970,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = {"job_id": app.start_models_job()}
                 elif path == "/api/vision/download":
                     result = {"job_id": app.start_vision_download()}
+                elif re.fullmatch(r"/api/project/[^/]+/rescan", path):
+                    project_id = path.split("/")[3]
+                    result = {"job_id": app.start_rescan(project_id)}
                 elif re.fullmatch(r"/api/project/[^/]+/vision/index", path):
                     project_id = path.split("/")[3]
                     result = {"job_id": app.start_vision_index(project_id)}

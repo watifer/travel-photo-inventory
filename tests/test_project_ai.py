@@ -161,6 +161,62 @@ class ProjectScanTests(unittest.TestCase):
             heic = next(photo for photo in manifest["photos"] if photo["relative_path"].endswith(".heic"))
             self.assertEqual(heic["preview_status"], "unsupported")
 
+    def test_mixed_media_scan_probes_video_rotation_audio_dates_and_skips_without_tools(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            _write_jpeg(source / "day" / "photo.jpg")
+            (source / "day" / "phone.MOV").parent.mkdir(parents=True, exist_ok=True)
+            (source / "day" / "phone.MOV").write_bytes(b"video-90")
+            (source / "day" / "second.mp4").write_bytes(b"video-270")
+
+            def fake_run(command, **kwargs):
+                if command[0] == "/mock/ffprobe":
+                    name = Path(command[-1]).name
+                    rotation = 90 if name.endswith("MOV") else 270
+                    payload = {
+                        "streams": [{"codec_type": "video", "width": 1920, "height": 1080,
+                                     "avg_frame_rate": "30000/1001", "side_data_list": [{"rotation": rotation}]},
+                                    *([{"codec_type": "audio"}] if rotation == 90 else [])],
+                        "format": {"duration": "12.25", "tags": {
+                            "com.apple.quicktime.creationdate": "2026-06-01T09:15:00+02:00" if rotation == 90 else "",
+                            "creation_time": "2026-06-01T10:00:00Z" if rotation == 270 else "",
+                        }},
+                    }
+                    return __import__("subprocess").CompletedProcess(command, 0, json.dumps(payload), "")
+                target = Path(command[-1])
+                image = Image.new("RGB", (32, 18), (20, 80, 130))
+                image.save(target, "JPEG")
+                image.close()
+                return __import__("subprocess").CompletedProcess(command, 0, "", "")
+
+            with patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),                  patch("photo_inventory.project_scan.subprocess.run", side_effect=fake_run):
+                manifest = scan_project(source, "mixed", project_dir=project)
+            by_path = {item["relative_path"]: item for item in manifest["photos"]}
+            first = by_path["day/phone.MOV"]
+            second = by_path["day/second.mp4"]
+            self.assertEqual(first["media_type"], "video")
+            self.assertEqual((first["width"], first["height"]), (1080, 1920))
+            self.assertTrue(first["has_audio"])
+            self.assertAlmostEqual(first["fps"], 30000 / 1001)
+            self.assertEqual(first["taken_at"], "2026-06-01T09:15:00")
+            self.assertEqual((second["width"], second["height"]), (1080, 1920))
+            self.assertFalse(second["has_audio"])
+            expected_utc = __import__("datetime").datetime.fromisoformat("2026-06-01T10:00:00+00:00").astimezone().replace(tzinfo=None)
+            self.assertEqual(second["taken_at"], expected_utc.isoformat(timespec="seconds"))
+            self.assertTrue(all(item["preview_status"] == "ready" for item in (first, second)))
+            moments = json.loads((project / "moments.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum(len(episode["photo_ids"]) for episode in moments["episodes"]), 3)
+
+            photo_only = root / "photo-only"
+            _write_jpeg(photo_only / "photo.jpg")
+            (photo_only / "skip.mp4").write_bytes(b"video")
+            with patch("photo_inventory.project_scan.shutil.which", return_value=None):
+                skipped = scan_project(photo_only, "without-ffmpeg", project_dir=root / "no-tools")
+            self.assertEqual(len(skipped["photos"]), 1)
+            self.assertTrue(any("ffmpeg i ffprobe" in warning for warning in skipped["warnings"]))
+            self.assertEqual(skipped["photos"][0].get("media_type"), "photo")
+
     def test_place_label_rejects_coordinates_and_absolute_paths(self):
         from photo_inventory.project_scan import _safe_place_label
 
@@ -745,8 +801,8 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
-            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
-            self.assertIn("nie przenoś detali między zdjęciami", prompt)
+            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+            self.assertIn("Nie przenoś detali między zdjęciami", prompt)
             self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
             self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
             self.assertIn("25–35% caption równych pustemu stringowi", prompt)
@@ -856,7 +912,8 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertEqual(payload["narrator_voice"], "we")
                 self.assertEqual(payload["people_present"], "Ania i Tomek")
                 self.assertIn("nigdy nie przeskakuj na ja", prompt)
-                self.assertIn("wolno używać ich w podpisach nawet bez facts_md", prompt)
+                self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+                self.assertIn("Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością", prompt)
                 caption, duration = "", 2.8
             else:
                 self.assertEqual(payload["user_feedback"], "mniej patosu, scena w Gdańsku")
@@ -954,7 +1011,7 @@ class AiPipelineTests(unittest.TestCase):
             prompt = kwargs["contents"]
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             self.assertEqual(payload["facts_md"], notes_text)
-            self.assertIn("Poza obrazami i tymi jawnymi notatkami nie wymyślaj nazw", prompt)
+            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
             return SimpleNamespace(text=json.dumps({
                 "title": "Wiatr w górach",
                 "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],
@@ -1213,6 +1270,33 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertIn("vision_model", message)
                 self.assertIn("HTTP 429", message)
                 self.assertNotIn("TOPSECRET", message)
+
+    def test_storyboard_fact_mismatches_are_field_specific_nonblocking_warnings(self):
+        photo_id = "0123456789ab"
+        response = {"title": "Oman", "scenes": [{
+            "scene_order": 1, "photo_id": photo_id,
+            "caption": "Nadmorska droga w Omanie.", "duration_s": 4.0,
+            "uncertain": False, "facts_used": ["F404"],
+            "warnings": [{"field": "caption", "message": "Lokalizacja nie wynika z samych pikseli."}],
+        }]}
+        result = _validate_storyboard(
+            response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset({"F1"}),
+            min_scenes=1, max_scenes=5,
+        )
+        self.assertEqual(result["scenes"][0]["caption"], "Nadmorska droga w Omanie.")
+        self.assertEqual(result["scenes"][0]["facts_used"], [])
+        self.assertEqual(
+            [warning["field"] for warning in result["scenes"][0]["warnings"]],
+            ["caption", "facts_used"],
+        )
+        prompt = _story_prompt(
+            "wyjazd", "ciepły", FilmFacts("Byliśmy w Omanie.", frozenset(), None, None),
+            [{"photo_id": photo_id, "vision_notes": "jasna plaża i skały"}],
+            min_scenes=1, max_scenes=1,
+        )
+        self.assertIn("nie wnioskuj, że Oman", prompt)
+        self.assertIn("ostrzeżenie", prompt)
+        self.assertIn("nie blokuj storyboardu", prompt)
 
     def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
         photo_id = "0123456789ab"

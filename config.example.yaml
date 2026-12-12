@@ -107,6 +107,17 @@ render:
   music_fade_out_s: 3.0 # końcowe 3 s muzyki wygasają wraz z pełną ekspozycją THE END
   music_volume: 0.2
   music_crossfade_s: 0.5
+  # Domyślne ustawienia obsługi klipów wideo.
+  video_default_clip_s: 5.0
+  video_audio_duck_level: 0.45
+  video_audio_duck_fade_down_s: 0.45
+  video_audio_duck_fade_up_s: 0.60
+  video_audio_fade_s: 0.30
+  video_audio_volume: 1.0
+  video_audio_target_rms_dbfs: -20.0
+  video_audio_max_gain_db: 12.0
+  video_audio_peak_ceiling_dbfs: -1.5
+  video_audio_min_active_rms_dbfs: -50.0
   narration_mode: subtitles # subtitles (domyślnie) albo voiceover
   voice_id: marek # marek albo piotr
   voice_speed: normal # slow, normal albo fast

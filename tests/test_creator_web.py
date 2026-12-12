@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -84,20 +85,27 @@ class CreatorWebTests(unittest.TestCase):
     def write_json(self, name, value):
         (self.project / name).write_text(json.dumps(value), encoding="utf-8")
 
-    def request(self, path, *, data=None, token=None, method=None):
+    def request(self, path, *, data=None, token=None, method=None, headers=None, return_headers=False):
         body = json.dumps(data).encode() if data is not None else None
         request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
         if body is not None:
             request.add_header("Content-Type", "application/json")
         request.add_header("X-Creator-Token", token or self.token)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
         try:
             with urlopen(request, timeout=4) as response:
                 content_type = response.headers.get("Content-Type", "")
                 content = response.read()
+                if return_headers:
+                    return response.status, content_type, content, response.headers
                 return response.status, content_type, content
         except HTTPError as exc:
             try:
-                return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+                content = exc.read()
+                if return_headers:
+                    return exc.code, exc.headers.get("Content-Type", ""), content, exc.headers
+                return exc.code, exc.headers.get("Content-Type", ""), content
             finally:
                 exc.close()
 
@@ -611,6 +619,10 @@ class CreatorWebTests(unittest.TestCase):
             "deleteProjectModal", "Co zostanie trwale usunięte", "Co pozostaje bezpieczne",
             "Oryginalne zdjęcia i folder źródłowy", "Usuń projekt trwale",
             "project-month-group", "source-path-button", "Zamknij komunikat",
+            "Wszystkie", "Zdjęcia", "Wideo", "WIDEO ·",
+            "Ustaw początek z podglądu", "Ustaw koniec z podglądu",
+            "+ Kolejny fragment", "Dźwięk z wideo", "Plik nie ma ścieżki dźwiękowej",
+            "storyboard-warning", "Film można renderować mimo tej uwagi.",
         ):
             self.assertIn(marker, html)
         script = compact_script(html)
@@ -618,7 +630,8 @@ class CreatorWebTests(unittest.TestCase):
             "sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives",
             "busyLockState", "polishCount", "plansze", "sceny", "group_key",
             "open-source-folder", "resetTransientProjectUi", "clearTransientMessages",
-            "feedbackText",
+            "feedbackText", "scene-video-preview", "visual.controls = true",
+            "parseVideoTime", "formatVideoTime", "mediaFilter", "video_audio", "addVideoToStoryboard",
         ):
             self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
@@ -1092,6 +1105,113 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(self.wait_job(job_id)["status"], "done")
         self.assertFalse(self.app.project(self.project_id)["busy"])
 
+    def _add_video_media(self, *, duration=240.0, has_audio=True, suffix=".mp4"):
+        video_path = self.root / "photos" / f"clip{suffix}"
+        video_path.write_bytes(bytes(range(256)) * 8)
+        video_id = "000000000003"
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            "photo_id": video_id, "media_type": "video", "relative_path": video_path.name,
+            "duration_s": duration, "width": 1920, "height": 1080, "fps": 30,
+            "has_audio": has_audio, "preview_path": f"previews/{video_id}.jpg",
+        })
+        (self.project / "previews" / f"{video_id}.jpg").write_bytes((self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes())
+        self.write_json("manifest.json", manifest)
+        return video_id, video_path
+
+    def test_video_scenes_allow_repeated_ids_long_clips_and_force_muted_without_audio(self):
+        video_id, _path = self._add_video_media(duration=240.0, has_audio=False)
+        saved = self.app.save_storyboard(self.project_id, {"title": "Video", "scenes": [
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 0, "clip_end_s": 180,
+             "duration_s": 180, "video_audio": "on", "caption": "must disappear"},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 190, "clip_end_s": 240,
+             "duration_s": 50, "video_audio": "muted", "caption": "also empty"},
+        ]})
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [video_id, video_id])
+        self.assertEqual(saved["scenes"][0]["duration_s"], 180)
+        self.assertEqual(saved["scenes"][0]["video_audio"], "muted")
+        self.assertEqual(saved["scenes"][0]["caption"], "")
+        self.assertEqual(saved["scenes"][1]["caption"], "")
+        with self.assertRaises(ValueError):
+            self.app.save_storyboard(self.project_id, {"title": "Bad", "scenes": [
+                {"scene_type": "video", "photo_id": video_id, "clip_start_s": 239.5, "clip_end_s": 240,
+                 "duration_s": 0.5},
+            ]})
+
+    def test_storyboard_field_warnings_are_preserved_and_nonblocking(self):
+        warning = {"field": "caption", "message": "Lokalizacji Oman nie da się potwierdzić wyłącznie z pikseli."}
+        saved = self.app.save_storyboard(self.project_id, {"title": "Oman", "scenes": [
+            {"scene_type": "photo", "photo_id": self.ids[0], "caption": "Oman", "duration_s": 4,
+             "uncertain": True, "warnings": [warning]},
+        ]})
+        self.assertEqual(saved["scenes"][0]["warnings"], [warning])
+        persisted = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["scenes"][0]["warnings"][0]["field"], "caption")
+        self.assertEqual(self.app.project(self.project_id)["storyboard"]["scenes"][0]["warnings"], [warning])
+
+    def test_project_list_counts_unique_photo_and_video_ids(self):
+        video_id, _path = self._add_video_media()
+        self.app.save_storyboard(self.project_id, {"title": "Mixed", "scenes": [
+            {"scene_type": "photo", "photo_id": self.ids[0], "caption": "", "duration_s": 5},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 0, "clip_end_s": 5, "duration_s": 5},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 10, "clip_end_s": 15, "duration_s": 5},
+            {"scene_type": "title_card", "photo_id": None, "caption": "Rozdział", "duration_s": 2},
+        ]})
+        listed = next(item for item in self.app.list_projects() if item["project_id"] == self.project_id)
+        self.assertEqual(listed["total_photo_count"], 3)
+        self.assertEqual(listed["used_photo_count"], 2)
+
+    def test_video_original_endpoint_streams_single_ranges_and_ignores_multirange(self):
+        video_id, path = self._add_video_media()
+        expected = path.read_bytes()
+        status, content_type, body, headers = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}", return_headers=True,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "video/mp4")
+        self.assertEqual(body, expected)
+        self.assertEqual(headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(int(headers.get("Content-Length")), len(expected))
+
+        for range_header, start, end in (("bytes=10-", 10, len(expected) - 1),
+                                         ("bytes=10-19", 10, 19),
+                                         ("bytes=-7", len(expected) - 7, len(expected) - 1)):
+            with self.subTest(range=range_header):
+                status, _type, body, headers = self.request(
+                    f"/api/projects/{self.project_id}/original/{video_id}",
+                    headers={"Range": range_header}, return_headers=True,
+                )
+                self.assertEqual(status, 206)
+                self.assertEqual(body, expected[start:end + 1])
+                self.assertEqual(headers.get("Content-Range"), f"bytes {start}-{end}/{len(expected)}")
+                self.assertEqual(int(headers.get("Content-Length")), end - start + 1)
+
+        status, _type, body = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}",
+            headers={"Range": "bytes=0-10, 20-30"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, expected)
+        status, _type, _body, headers = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}",
+            headers={"Range": "bytes=999999-"}, return_headers=True,
+        )
+        self.assertEqual(status, 416)
+        self.assertEqual(headers.get("Content-Range"), f"bytes */{len(expected)}")
+
+    def test_streaming_response_quietly_handles_aborted_client(self):
+        _video_id, path = self._add_video_media()
+        handler = object.__new__(self.server.RequestHandlerClass)
+        handler.headers = {}
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = ConnectionAbortedError("client cancelled")
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        self.server.RequestHandlerClass.send_media_file(handler, path)
+        handler.send_response.assert_called_once_with(200)
+        handler.wfile.write.assert_called_once()
+
     def test_delete_project_endpoint_keeps_source_photos_and_rejects_traversal(self):
         original = self.root / "photos" / "day" / "0.jpg"
         self.assertTrue(original.is_file())
@@ -1312,6 +1432,123 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("+ Plansza poniżej", page)
         self.assertIn('buttons.push(["Inne ujęcia z tego momentu", "alternatives"])', page)
         self.assertIn('scene_type || "photo"', page)
+
+
+    def _start_rescan_http(self):
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/rescan", data={},
+        )
+        self.assertEqual(status, 200, body.decode("utf-8", "replace"))
+        result = json.loads(body)
+        self.assertIn("job_id", result)
+        return self.wait_job(result["job_id"])
+
+    def test_rescan_adds_photo_and_video_without_touching_existing_project_assets(self):
+        new_photo = self.root / "photos" / "day" / "new.jpg"
+        Image.new("RGB", (90, 60), (150, 70, 40)).save(new_photo)
+        new_video = self.root / "photos" / "day" / "new.mp4"
+        new_video.write_bytes(b"offline fake video")
+        preview_before = (self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes()
+        storyboard_before = (self.project / "storyboard.json").read_bytes()
+        moments_before = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        moments_before["vision_photo_ids"] = [self.ids[0], self.ids[1]]
+        moments_before["moment_gap_minutes"] = 75
+        (self.project / "moments.json").write_text(json.dumps(moments_before), encoding="utf-8")
+        vision_notes = self.project / "vision_notes.json"
+        vision_notes.write_text('{"photos":{"kept":{"caption":"zachowaj"}}}', encoding="utf-8")
+        notes_before = vision_notes.read_bytes()
+        video_id = hashlib.sha256(new_video.read_bytes()).hexdigest()[:12]
+
+        def mock_video_preview(_source, target, **_kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (40, 30), (40, 80, 120)).save(target, format="JPEG")
+            return "ready", None
+
+        with (
+            patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+            patch("photo_inventory.project_scan._probe_video", return_value={
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": True, "taken_at": "2024-01-02T10:00:00",
+            }) as probe,
+            patch("photo_inventory.project_scan._write_video_preview", side_effect=mock_video_preview) as preview,
+        ):
+            job = self._start_rescan_http()
+        self.assertEqual(job["status"], "done", job)
+        stats = job["result"]
+        self.assertEqual(stats["added_videos"], 1)
+        self.assertEqual(stats["added_photos"], 1)
+        self.assertEqual(stats["total_count"], 4)
+        self.assertIn("dodano 1 klip wideo i 1 zdjęcie", stats["summary"])
+        probe.assert_called_once()
+        preview.assert_called_once()
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        records = {item["relative_path"]: item for item in manifest["photos"]}
+        self.assertEqual(records["day/0.jpg"]["photo_id"], self.ids[0])
+        self.assertEqual(records["day/1.jpg"]["photo_id"], self.ids[1])
+        self.assertEqual(records["day/new.mp4"]["photo_id"], video_id)
+        self.assertEqual((self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes(), preview_before)
+        self.assertEqual((self.project / "storyboard.json").read_bytes(), storyboard_before)
+        self.assertEqual(vision_notes.read_bytes(), notes_before)
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertIn(video_id, moments["photo_to_moment"])
+        self.assertEqual(moments["moment_gap_minutes"], 75)
+        self.assertEqual(moments["vision_photo_ids"], self.ids)
+        groups = self.app.photo_groups(self.project_id)
+        self.assertIn(video_id, {photo["photo_id"] for photo in groups["photos"]})
+        self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [{
+            "scene_type": "video", "photo_id": video_id, "caption": "Nowy klip",
+            "clip_start_s": 0, "clip_end_s": 2, "duration_s": 2, "video_audio": "on",
+        }]})
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["scenes"][0]["photo_id"], video_id)
+
+    def test_rescan_preserves_missing_storyboard_media_and_reports_warning(self):
+        source_photo = self.root / "photos" / "day" / "0.jpg"
+        source_photo.unlink()
+        (self.root / "photos" / "day" / "1.jpg").unlink()
+        job = self._start_rescan_http()
+        self.assertEqual(job["status"], "done", job)
+        self.assertGreater(job["result"]["missing_referenced_count"], 0)
+        self.assertEqual(job["result"]["removed_count"], 1)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn(self.ids[0], {item["photo_id"] for item in manifest["photos"]})
+        self.assertIn("zachowano je w projekcie", job["result"]["summary"])
+        project = self.app.project(self.project_id)
+        self.assertEqual(project["photo_count"], 1)
+
+    def test_rescan_missing_source_and_oserror_leave_manifest_unchanged(self):
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_root"] = str(self.root / "unavailable-drive")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = manifest_path.read_bytes()
+        job = self._start_rescan_http()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("dysk", job["message"].lower())
+        self.assertEqual(manifest_path.read_bytes(), before)
+
+        manifest["source_root"] = str(self.root / "photos")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before_oserror = manifest_path.read_bytes()
+        with patch("photo_inventory.creator_web._path_has_link_component", side_effect=OSError("offline")):
+            job = self._start_rescan_http()
+        self.assertEqual(job["status"], "error")
+        self.assertIn("dysk", job["message"].lower())
+        self.assertEqual(manifest_path.read_bytes(), before_oserror)
+
+    def test_rescan_rejects_busy_project_and_page_exposes_control(self):
+        with self.app._jobs_lock:
+            self.app.active_project_jobs[self.project_id] = "existing-job"
+        try:
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/rescan", data={})
+        finally:
+            with self.app._jobs_lock:
+                self.app.active_project_jobs.pop(self.project_id, None)
+        self.assertEqual(status, 409)
+        self.assertIn("Trwa", json.loads(body)["error"])
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn("↻ Odśwież folder", page)
+        self.assertIn("/rescan", page)
+        self.assertIn("Dodaj zdjęcie lub wideo z folderu", page)
 
 
 if __name__ == "__main__":
