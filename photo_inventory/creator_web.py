@@ -8,6 +8,8 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,15 +17,16 @@ import threading
 import time
 import unicodedata
 import webbrowser
+from datetime import datetime, timezone
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any, Callable
 from http.cookies import SimpleCookie
-from pathlib import PurePosixPath, PureWindowsPath
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .ai.config import load_api_key, normalize_model_name
+from .core import _is_link_or_junction as _core_is_link_or_junction
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, safe_project_id
 
@@ -53,10 +56,56 @@ def normalize_music_volume(value: Any) -> float:
     return min(MUSIC_VOLUME_LEVELS, key=lambda level: abs(level - number))
 
 
+def _parse_project_datetime(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if _core_is_link_or_junction(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _path_has_link_component(path: Path) -> bool:
+    absolute = path.absolute()
+    return any(_is_link_or_junction(component) for component in (absolute, *absolute.parents))
+
+
+def _rmtree_readonly_retry(function: Callable[..., Any], path: str, error_info: tuple[Any, BaseException, Any]) -> None:
+    error = error_info[1]
+    if not isinstance(error, PermissionError):
+        raise error
+    target = Path(path)
+    try:
+        if not _is_link_or_junction(target):
+            os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+        function(path)
+    except OSError:
+        raise error
+
+
 def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -> dict[str, Any]:
     previous = dict(base or {})
     text_fields = {
         "project_name": 120, "title": 120, "source_dir": 2048, "music_path": 2048, "notes": 4000, "answers": 4000,
+        "created_at": 64,
         "subtitle": 100, "year": 100, "focus_person": 240,
         "credit_people": 500, "credit_places": 500, "credit_other": 2000,
     }
@@ -155,8 +204,22 @@ class ProjectBusyError(RuntimeError):
     """Raised when a project is being modified by a background job."""
 
 
+def _open_folder_in_file_manager(path: Path) -> None:
+    if os.name == "nt":
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 class CreatorApp:
-    def __init__(self, repo_root: str | os.PathLike[str] | None = None):
+    def __init__(
+        self,
+        repo_root: str | os.PathLike[str] | None = None,
+        *,
+        folder_opener: Callable[[Path], None] | None = None,
+    ):
         self.repo_root = Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[1]
         self.data_root = self.repo_root / "data"
         if self.data_root.is_symlink():
@@ -175,6 +238,7 @@ class CreatorApp:
         self.active_render_jobs: set[str] = set()
         self.project_mutation_locks: dict[str, threading.RLock] = {}
         self.last_rendered_outputs: dict[str, str] = {}
+        self.source_folder_opener = folder_opener or _open_folder_in_file_manager
 
     def _project_lock(self, project_id: str) -> threading.RLock:
         with self._jobs_lock:
@@ -214,6 +278,58 @@ class CreatorApp:
         if resolved.parent != root or not resolved.is_dir():
             raise ValueError("Nieprawidłowy katalog projektu.")
         return resolved
+
+    def delete_project(self, project_id: str) -> None:
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            data_root_path = self.data_root
+            root_path = self.project_root
+            if _is_link_or_junction(data_root_path) or _is_link_or_junction(root_path):
+                raise ValueError("Odmówiono usunięcia: katalog danych lub projektów jest symlinkiem albo junction.")
+            data_root = data_root_path.resolve(strict=True)
+            root = root_path.resolve(strict=True)
+            if root == root.parent or root.parent != data_root or root.name != "story_projects" or not root.is_dir():
+                raise ValueError("Nieprawidłowy katalog projektów.")
+            candidate = root / slug
+            if _is_link_or_junction(candidate):
+                raise ValueError("Odmówiono usunięcia projektu będącego symlinkiem lub junction.")
+            if not candidate.exists() or not candidate.is_dir():
+                raise ValueError("Nie znaleziono katalogu projektu do usunięcia.")
+            resolved = candidate.resolve(strict=True)
+            if resolved in {root, root.parent} or resolved.parent != root or not resolved.is_dir():
+                raise ValueError("Nieprawidłowy katalog projektu — poza katalogiem projektów.")
+            shutil.rmtree(resolved, onerror=_rmtree_readonly_retry)
+            self.last_rendered_outputs.pop(slug, None)
+
+    def open_source_folder(self, project_id: str) -> Path:
+        folder = self._project_dir(project_id)
+        manifest = self._manifest(folder)
+        source_root = manifest.get("source_root")
+        display_path = source_root if isinstance(source_root, str) else ""
+        unavailable = (
+            "Nie można otworzyć katalogu źródłowego — folder nie istnieje lub dysk "
+            f"(np. dysk sieciowy / Dysk Google) jest obecnie niedostępny: {display_path or '(brak ścieżki)'}"
+        )
+        if not display_path.strip():
+            raise ValueError(unavailable)
+        try:
+            path = Path(display_path).expanduser()
+            if _path_has_link_component(path):
+                raise ValueError(unavailable)
+            if not os.path.exists(path) or not os.path.isdir(path):
+                raise ValueError(unavailable)
+            resolved = path.resolve(strict=True)
+            if not resolved.is_dir():
+                raise ValueError(unavailable)
+            self.source_folder_opener(resolved)
+            return resolved
+        except ValueError as exc:
+            if str(exc) == unavailable:
+                raise
+            raise ValueError(unavailable) from exc
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(unavailable) from exc
 
     @staticmethod
     def _read_json(path: Path, description: str) -> dict[str, Any]:
@@ -398,18 +514,55 @@ class CreatorApp:
         if not self.project_root.exists():
             return []
         for folder in self.project_root.iterdir():
-            if folder.is_symlink() or not folder.is_dir():
-                continue
             try:
+                if _is_link_or_junction(folder) or not folder.is_dir():
+                    continue
                 slug = safe_project_id(folder.name)
-                summary = self._summary(slug, folder.resolve(strict=True))
+                resolved_folder = folder.resolve(strict=True)
+                summary = self._summary(slug, resolved_folder)
+                manifest = self._manifest(resolved_folder)
+                state = summary.get("state") or {}
+                storyboard = summary.get("storyboard") or {}
+                scenes = storyboard.get("scenes", []) if isinstance(storyboard, dict) else []
+                summary["used_photo_count"] = sum(
+                    1 for scene in scenes
+                    if isinstance(scene, dict)
+                    and scene.get("scene_type", "photo") != "title_card"
+                    and isinstance(scene.get("photo_id"), str)
+                    and bool(scene["photo_id"].strip())
+                ) if isinstance(scenes, list) else 0
+                summary["total_photo_count"] = len(manifest["photos"])
+                source_root = manifest.get("source_root")
+                summary["source_root"] = source_root if isinstance(source_root, str) else ""
+
+                manifest_summary = manifest.get("summary")
+                date_candidates = [state.get("created_at")]
+                for container in (manifest, manifest_summary if isinstance(manifest_summary, dict) else {}):
+                    date_candidates.extend((container.get("created_at"), container.get("scanned_at")))
+                created = next((parsed for value in date_candidates if (parsed := _parse_project_datetime(value)) is not None), None)
+                if created is None:
+                    folder_stat = resolved_folder.stat()
+                    fallback_timestamp = (
+                        getattr(folder_stat, "st_birthtime", None)
+                        or folder_stat.st_ctime
+                        or folder_stat.st_mtime
+                    )
+                    created = datetime.fromtimestamp(fallback_timestamp, tz=timezone.utc)
+                local_created = created.astimezone()
+                summary["created_at"] = created.isoformat()
+                summary["created_at_label"] = local_created.strftime("%d.%m.%Y · %H:%M")
+                summary["group_key"] = local_created.strftime("%Y-%m")
+                summary["_created_sort"] = created.timestamp()
                 summary.pop("state", None)
                 summary.pop("storyboard", None)
                 summary.pop("concepts", None)
                 result.append(summary)
-            except (OSError, ValueError, json.JSONDecodeError):
+            except (OSError, ValueError, json.JSONDecodeError, OverflowError):
                 continue
-        return sorted(result, key=lambda item: (self._project_dir(item["project_id"]).stat().st_mtime_ns, item["project_id"]), reverse=True)
+        result.sort(key=lambda item: (item["_created_sort"], item["project_id"]), reverse=True)
+        for item in result:
+            item.pop("_created_sort", None)
+        return result
 
     def project(self, project_id: str) -> dict[str, Any]:
         folder = self._project_dir(project_id)
@@ -1040,7 +1193,9 @@ class CreatorApp:
         else:
             initial["project_name"] = name.strip()
         initial["source_dir"] = str(source_path)
+        initial["created_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         state = _clean_state(initial)
+        self._save_state(project_dir, state)
 
         def scan(update: Callable[[int, int, str], None]) -> dict[str, Any]:
             from .project_scan import scan_project
@@ -1450,6 +1605,28 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 self.json_response(400, {"error": str(exc)[:1000]})
 
+        def do_DELETE(self) -> None:
+            if not self.valid_host():
+                self.json_response(421, {"error": "Otwórz Kreator pod lokalnym adresem podanym w oknie programu."})
+                return
+            if not self.authorized():
+                self.json_response(403, {"error": "Odśwież stronę Kreatora i spróbuj ponownie."})
+                return
+            path = unquote(urlsplit(self.path).path)
+            if not re.fullmatch(r"/api/project/[^/]+", path):
+                self.json_response(404, {"error": "Nie znaleziono tej czynności."})
+                return
+            project_id = path.split("/")[3]
+            try:
+                app.delete_project(project_id)
+                self.json_response(200, {"deleted": True, "project_id": project_id})
+            except ProjectBusyError as exc:
+                self.json_response(409, {"error": str(exc)})
+            except FileNotFoundError as exc:
+                self.json_response(404, {"error": "Nie znaleziono katalogu projektu do usunięcia."})
+            except (OSError, ValueError) as exc:
+                self.json_response(400, {"error": str(exc)[:1000]})
+
         def do_POST(self) -> None:
             if not self.valid_host():
                 self.json_response(421, {"error": "Otwórz Kreator pod lokalnym adresem podanym w oknie programu."})
@@ -1491,6 +1668,10 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/(prepare|describe|concepts|storyboard|render)", path):
                     parts = path.strip("/").split("/")
                     result = {"job_id": app.start_ai_job(parts[2], parts[3], data)}
+                elif re.fullmatch(r"/api/project/[^/]+/open-source-folder", path):
+                    project_id = path.split("/")[3]
+                    app.open_source_folder(project_id)
+                    result = {"opened": True}
                 elif re.fullmatch(r"/api/projects/[^/]+/open-original", path):
                     project_id = path.split("/")[3]
                     app.open_original_photo(project_id, data.get("photo_id", ""))
