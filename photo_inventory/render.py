@@ -1230,23 +1230,63 @@ def _split_render_plan(plan: RenderPlan, batch_size: int) -> list[RenderBatch]:
     if batch_size < 1:
         raise RenderError("Rozmiar paczki renderowania musi być dodatni.")
     segment_count = len(plan.segments)
+    if segment_count == 0:
+        return []
     transition_frames = plan.transition_frames
-    batches: list[RenderBatch] = []
-    start = 0
-    while start < segment_count:
-        stop = min(start + batch_size, segment_count)
-        # A segment at a package start loses its first transition window. Keep
-        # short black slates inside the preceding package so no clip is trimmed
-        # to zero and no xfade starts at offset zero.
-        while (
-            stop < segment_count
-            and plan.segments[stop].kind in {"opening_black", "pre_credits_black"}
-            and plan.segments[stop].duration_frames <= transition_frames
-        ):
-            stop += 1
-        batches.append(_build_render_batch(plan, start, stop))
-        start = stop
-    return batches
+    group_count = math.ceil(segment_count / batch_size)
+    prefix_frames = [0]
+    for segment in plan.segments:
+        prefix_frames.append(prefix_frames[-1] + segment.duration_frames)
+
+    # Minimize the sum of squared frame loads while retaining contiguous ranges.
+    # This isolates exceptionally long videos instead of pairing them blindly
+    # with a fixed number of neighboring short scenes.
+    costs: list[list[int | None]] = [[None] * (segment_count + 1) for _ in range(group_count + 1)]
+    previous_ends: list[list[int | None]] = [[None] * (segment_count + 1) for _ in range(group_count + 1)]
+    costs[0][0] = 0
+    for groups in range(1, group_count + 1):
+        min_end, max_end = groups, segment_count - (group_count - groups)
+        for end in range(min_end, max_end + 1):
+            for start in range(groups - 1, end):
+                prior_cost = costs[groups - 1][start]
+                if prior_cost is None:
+                    continue
+                if start > 0:
+                    first = plan.segments[start]
+                    if first.kind in {"opening_black", "pre_credits_black"} and first.duration_frames <= transition_frames:
+                        continue
+                load = prefix_frames[end] - prefix_frames[start]
+                candidate = prior_cost + load * load
+                if costs[groups][end] is None or candidate < costs[groups][end]:
+                    costs[groups][end] = candidate
+                    previous_ends[groups][end] = start
+    if costs[group_count][segment_count] is None:
+        # Degenerate plans with more requested batches than valid transition
+        # boundaries fall back to the safe greedy splitter.
+        batches: list[RenderBatch] = []
+        start = 0
+        while start < segment_count:
+            stop = min(start + batch_size, segment_count)
+            while (stop < segment_count and plan.segments[stop].kind in {"opening_black", "pre_credits_black"}
+                   and plan.segments[stop].duration_frames <= transition_frames):
+                stop += 1
+            batches.append(_build_render_batch(plan, start, stop))
+            start = stop
+        return batches
+
+    boundaries: list[int] = [segment_count]
+    end = segment_count
+    for groups in range(group_count, 0, -1):
+        start = previous_ends[groups][end]
+        if start is None:
+            raise RenderError("Nie udało się wyznaczyć ciągłych granic paczek.")
+        boundaries.append(start)
+        end = start
+    boundaries.reverse()
+    return [
+        _build_render_batch(plan, start, stop)
+        for start, stop in zip(boundaries, boundaries[1:])
+    ]
 
 
 def _build_render_batch(plan: RenderPlan, start: int, stop: int) -> RenderBatch:
@@ -1732,22 +1772,26 @@ def _build_filter_graph(
                 graph.append(",".join(scene_filters) + f"[{clip}]")
             elif scene.scene_type == "video":
                 clip_duration = scene.duration_s
-                clip_end = scene.clip_end_s
-                visual = (
-                    f"[{primary}:v]trim=start={scene.clip_start_s:.9f}:end={clip_end:.9f},"
-                    f"setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},"
-                )
-                if scene.image_height > scene.image_width:
+                visual = f"[{primary}:v]setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},"
+                if scene.image_height > scene.image_width and config.portrait_background == "blur":
+                    blur_w = max(160, (width // 6) // 2 * 2)
+                    blur_h = max(90, (height // 6) // 2 * 2)
                     visual += (
-                        "split=2[vidbgsrc][vidfgsrc];"
-                        f"[vidbgsrc]scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
-                        f"crop={width}:{height},boxblur=20:10,setsar=1[vidbg];"
-                        f"[vidfgsrc]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
-                        "setsar=1[vidfg];"
-                        f"[vidbg][vidfg]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                        f"split=2[vidbgsrc{index}][vidfgsrc{index}];"
+                        f"[vidbgsrc{index}]scale={blur_w}:{blur_h}:force_original_aspect_ratio=increase:flags=bilinear,"
+                        f"crop={blur_w}:{blur_h},boxblur=4:2,scale={width}:{height}:flags=bilinear,"
+                        f"setsar=1[vidbg{index}];"
+                        f"[vidfgsrc{index}]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bicubic,"
+                        f"setsar=1[vidfg{index}];"
+                        f"[vidbg{index}][vidfg{index}]overlay=(W-w)/2:(H-h)/2:shortest=1,"
+                    )
+                elif scene.image_height > scene.image_width:
+                    visual += (
+                        f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=bicubic,"
+                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
                     )
                 else:
-                    visual += f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,crop={width}:{height},"
+                    visual += f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=bicubic,crop={width}:{height},"
                 visual += (
                     f"trim=duration={clip_duration:.9f},tpad=stop_mode=clone:stop_duration={max(0, render_frames - _round_frames(clip_duration, fps)) / fps:.9f},"
                     f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv420p,{color_metadata}[{clip}]"
@@ -2009,7 +2053,14 @@ def build_ffmpeg_command(
     input_index = 0
     for segment, asset in zip(plan.segments, assets):
         indexes = [input_index]
-        if asset.is_video or (segment.kind == "scene" and segment.scene is not None and segment.scene.scene_type == "photo"):
+        if asset.is_video and segment.scene is not None and segment.scene.scene_type == "video":
+            scene = segment.scene
+            clip_duration = max(0.0, scene.clip_end_s - scene.clip_start_s)
+            input_duration = clip_duration + 2 / plan.profile.fps
+            if scene.clip_start_s > 0:
+                command.extend(["-ss", f"{scene.clip_start_s:.9f}"])
+            command.extend(["-t", f"{input_duration:.9f}", "-i", str(asset.primary)])
+        elif asset.is_video or (segment.kind == "scene" and segment.scene is not None and segment.scene.scene_type == "photo"):
             # zoompan can animate a single photo input frame. Static title cards
             # must loop so their full planned duration is available to xfade.
             command.extend(["-i", str(asset.primary)])
@@ -2220,6 +2271,16 @@ def _prepare_assets(
 
 _DIRECT_RENDER_SEGMENT_LIMIT = 12
 _RENDER_BATCH_SIZE = 6
+
+
+def _batch_parallelism(batch_count: int, config: RenderConfig, *, cpu_count: int | None = None) -> tuple[int, int]:
+    if batch_count < 1:
+        raise RenderError("Liczba paczek renderowania musi być dodatnia.")
+    available = max(1, cpu_count if cpu_count is not None else (os.cpu_count() or 2))
+    automatic_workers = min(batch_count, max(1, min(3, available // 4)))
+    workers = min(batch_count, config.parallel_batches or automatic_workers)
+    threads = config.threads or max(1, available // workers)
+    return workers, threads
 
 
 def _parse_ffmpeg_progress(lines: Iterable[str]) -> Iterator[dict[str, str]]:
@@ -2708,6 +2769,8 @@ def run_render(
                             message += f" · {speed}"
                         report_progress(message, completed)
 
+                workers, threads_per_worker = _batch_parallelism(len(batches), config)
+
                 def render_package(batch_index: int, batch: RenderBatch) -> Path:
                     if process_group.cancelled:
                         raise RenderError("Renderowanie paczki anulowano po błędzie innej paczki.")
@@ -2726,7 +2789,7 @@ def run_render(
                         batch.plan,
                         batch_assets,
                         music=None,
-                        config=config,
+                        config=replace(config, threads=threads_per_worker),
                         credits_layout=credits_layout,
                         transition_indices=transition_indices,
                         forced_fade_indices=forced_fades,
@@ -2744,9 +2807,6 @@ def run_render(
                         )
                     return chunk_path
 
-                workers = config.parallel_batches or min(
-                    len(batches), max(1, min(3, (os.cpu_count() or 2) // 4))
-                )
                 with progress_lock:
                     report_progress(f"Renderowanie paczek (0/{len(batches)} gotowe) · 0%", 0)
                 with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="render-batch") as executor:

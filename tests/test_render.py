@@ -39,6 +39,7 @@ from photo_inventory.render import (
     CreditsLayout,
     SegmentAsset,
     _build_filter_graph,
+    _batch_parallelism,
     _prepare_assets,
     _execute_ffmpeg,
     _FfmpegProcessGroup,
@@ -52,6 +53,8 @@ from photo_inventory.render import (
     RenderError,
     RenderProfile,
     RenderScene,
+    RenderPlan,
+    TimelineSegment,
     AudioTrack,
     MusicPlan,
     _build_music_filter_graph,
@@ -929,35 +932,68 @@ class RendererTests(unittest.TestCase):
                 subprocess.run(command, check=True, timeout=30, capture_output=True)
                 self.assertGreater(output.stat().st_size, 0)
 
-    def test_video_filter_graph_has_exact_trim_geometry_and_audio_mix(self):
-        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+    def test_video_filter_graph_uses_fast_portrait_paths_unique_labels_and_input_seek(self):
+        profile = RenderProfile("draft", 1920, 1080, 10, "ultrafast", 35, "96k")
         config, _profiles, _config_dir = load_render_config(self.config)
-        config = replace(config, include_credits=False)
-        video = RenderScene(
-            scene_order=1, photo_id="900000000001", caption="", duration_s=2.0,
-            image_path=self.source / "sample.mp4", relative_path="sample.mp4",
-            image_width=90, image_height=160, scene_type="video", clip_start_s=0.4,
-            clip_end_s=2.4, video_audio="on", has_audio=True,
-        )
-        plan = build_timeline_plan([video], profile, config, credits_duration_s=2.0)
+        config = replace(config, include_credits=False, portrait_background="blur")
+        videos = [
+            RenderScene(
+                scene_order=index, photo_id=f"90000000000{index}", caption="", duration_s=2.0,
+                image_path=self.source / f"sample-{index}.mp4", relative_path=f"sample-{index}.mp4",
+                image_width=1080, image_height=1920, scene_type="video", clip_start_s=0.4,
+                clip_end_s=2.4, video_audio="on", has_audio=True,
+            )
+            for index in (1, 2)
+        ]
+        plan = build_timeline_plan(videos, profile, config, credits_duration_s=2.0)
         assets = [
-            SegmentAsset(Path(f"segment-{index}.bin"), is_video=(segment.scene is not None and segment.scene.scene_type == "video"))
+            SegmentAsset(segment.scene.image_path if segment.scene else self.source / f"segment-{index}.bin",
+                         is_video=bool(segment.scene and segment.scene.scene_type == "video"))
             for index, segment in enumerate(plan.segments)
         ]
         indexes = [(index,) for index in range(len(plan.segments))]
-        video_input_index = next(index for index, segment in enumerate(plan.segments) if segment.scene is video)
         graph = _build_filter_graph(
             plan, assets, input_indexes=indexes, audio_indexes=(), music=None,
             config=config, credits_layout=CreditsLayout((), (), 1, 0),
         )
-        self.assertIn("trim=start=0.400000000:end=2.400000000", graph)
-        self.assertIn("split=2[vidbgsrc][vidfgsrc]", graph)
-        self.assertNotIn(f"[{video_input_index}:a:0]", graph)
+        for segment_index in (2, 3):
+            prefix = f"vidbgsrc{segment_index}"
+            self.assertIn(f"split=2[{prefix}][vidfgsrc{segment_index}]", graph)
+            downscale = f"scale=320:180:force_original_aspect_ratio=increase:flags=bilinear,crop=320:180,boxblur=4:2"
+            self.assertIn(downscale, graph)
+            self.assertIn(f"[vidbg{segment_index}]", graph)
+            self.assertIn(f"[vidfg{segment_index}]", graph)
+        self.assertLess(graph.index("scale=320:180"), graph.index("boxblur=4:2"))
+        self.assertNotIn("boxblur=20:10", graph)
+        self.assertIn("flags=bicubic", graph)
+        self.assertNotIn("trim=start=", graph)
+
+        black_graph = _build_filter_graph(
+            plan, assets, input_indexes=indexes, audio_indexes=(), music=None,
+            config=replace(config, portrait_background="black"),
+            credits_layout=CreditsLayout((), (), 1, 0),
+        )
+        self.assertNotIn("split=2[vidbgsrc", black_graph)
+        self.assertNotIn("boxblur", black_graph)
+        self.assertIn("scale=1920:1080:force_original_aspect_ratio=decrease:flags=bicubic,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1", black_graph)
+
         command, _ = build_ffmpeg_command(
             "ffmpeg", self.root / "out.mp4", self.root / "filter.txt", plan, assets,
             music=None, config=config, credits_layout=CreditsLayout((), (), 1, 0),
         )
+        video_path = str(videos[0].image_path)
+        source_index = command.index(video_path)
+        input_index = command.index("-i", source_index - 1)
+        seek_index = command.index("-ss")
+        self.assertLess(seek_index, input_index)
+        self.assertEqual(command[seek_index + 1], "0.400000000")
+        duration_index = command.index("-t", seek_index + 1)
+        self.assertLess(seek_index, duration_index)
+        self.assertLess(duration_index, input_index)
+        self.assertEqual(command[duration_index + 1], "2.200000000")
         self.assertIn("-an", command)
+        with open(self.root / "filter.txt", encoding="utf-8") as script:
+            self.assertNotIn("trim=start=", script.read())
 
     def test_video_scenes_allow_disjoint_reuse_and_default_muted_without_captions(self):
         photo_id = "900000000001"
@@ -1078,6 +1114,26 @@ class RendererTests(unittest.TestCase):
         fade = f"afade=t=out:st={expected_start:.9f}:d=3.000000"
         self.assertIn(fade, subtitle_graph)
         self.assertIn(fade, voiceover_graph)
+
+    def test_duration_weighted_batches_isolate_long_video_and_allocate_threads_to_active_workers(self):
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        scenes = [
+            RenderScene(index, self.ids[index % 2], f"Zdjęcie {index}", 3.0,
+                        self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 11)
+        ]
+        scenes.append(RenderScene(
+            11, "900000000011", "Długi klip", 80.0, self.source / "long.mp4", "long.mp4",
+            1080, 1920, scene_type="video", clip_start_s=0, clip_end_s=80,
+        ))
+        config = RenderConfig(transition_s=0.5, intro_duration_s=2.0)
+        plan = build_timeline_plan(scenes, profile, config, credits_duration_s=20.0, credits_line_count=8)
+        batches = _split_render_plan(plan, 6)
+        self.assertEqual(len(batches), 3)
+        self.assertEqual(sum(batch.plan.total_frames for batch in batches), plan.total_frames)
+        self.assertLess(max(batch.plan.total_frames for batch in batches), plan.total_frames * 0.8)
+        self.assertEqual(_batch_parallelism(2, RenderConfig(parallel_batches=3), cpu_count=12), (2, 6))
+        self.assertEqual(_batch_parallelism(1, RenderConfig(), cpu_count=12), (1, 12))
 
     def test_packaged_batches_conserve_frames_and_absorb_short_black_boundaries(self):
         profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
@@ -1765,6 +1821,62 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(float(stream["duration"]), result["total_frames"] / 10, delta=1e-6)
 
 
+
+    def test_input_seeking_video_clip_starts_at_requested_time_and_renders_exact_frames(self):
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg/ffprobe are required for this offline integration test")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "seek-source.mp4"
+            generated = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=160x90:r=10:d=2.5",
+                "-f", "lavfi", "-i", "color=c=lime:s=160x90:r=10:d=2.5",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+                "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0",
+                "-pix_fmt", "yuv420p", "-y", str(source),
+            ], capture_output=True, text=True)
+            if generated.returncode:
+                self.skipTest(f"Local FFmpeg lacks test source/codec components: {generated.stderr[-500:]}")
+            profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+            scene = RenderScene(
+                1, "900000000001", "", 1.0, source, source.name, 160, 90,
+                scene_type="video", clip_start_s=2.5, clip_end_s=3.5,
+            )
+            plan = RenderPlan(
+                profile, (TimelineSegment("VIDEO", "scene", 0, 10, 10, scene, 0),),
+                (), 0, 10, 0, 1,
+            )
+            output, script = root / "seek-render.mp4", root / "seek-filter.txt"
+            config = RenderConfig(threads=1, portrait_background="black")
+            command, _graph = build_ffmpeg_command(
+                ffmpeg, output, script, plan, [SegmentAsset(source, is_video=True)], music=None,
+                config=config, credits_layout=CreditsLayout((), (), 1, 0),
+            )
+            source_arg = command.index(str(source))
+            input_arg = command.index("-i", source_arg - 1)
+            seek_arg = command.index("-ss")
+            self.assertLess(seek_arg, input_arg)
+            self.assertEqual(command[seek_arg + 1], "2.500000000")
+            self.assertNotIn("trim=start=", script.read_text(encoding="utf-8"))
+            _execute_ffmpeg(command, stage="offline seek test")
+            probe = subprocess.run([
+                ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_read_frames", "-of", "json", str(output),
+            ], check=True, capture_output=True, text=True)
+            stream = json.loads(probe.stdout)["streams"][0]
+            self.assertEqual(int(stream["nb_read_frames"]), 10)
+            first_frame = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(output),
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ], check=True, capture_output=True).stdout
+            pixels = array("B")
+            pixels.frombytes(first_frame)
+            self.assertGreater(len(pixels), 0)
+            red = sum(pixels[0::3]) / (len(pixels) // 3)
+            green = sum(pixels[1::3]) / (len(pixels) // 3)
+            self.assertGreater(green, red * 1.5)
 
     def test_disjoint_video_clips_render_with_and_without_original_audio(self):
         ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
