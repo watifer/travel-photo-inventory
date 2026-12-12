@@ -8,7 +8,7 @@ import math
 import re
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, TextIO
 
 from PIL import Image
@@ -151,17 +151,17 @@ def _set_vision_selection(moments: dict[str, Any], selected: list[dict[str, Any]
     _atomic_write_json(project_dir / "moments.json", moments)
 
 
-def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _story_photo_pool(project_dir: Path, photos: list[dict[str, Any]], *, include_videos: bool = False) -> list[dict[str, Any]]:
     moments = _load_moments(project_dir / "moments.json", photos)
     selected_ids = moments.get("vision_photo_ids")
     if not isinstance(selected_ids, list) or not selected_ids:
-        return [photo for photo in photos if photo.get("media_type", "photo") != "video"]
+        return [photo for photo in photos if include_videos or photo.get("media_type", "photo") != "video"]
     by_id = {photo["photo_id"]: photo for photo in photos}
     if any(not isinstance(photo_id, str) for photo_id in selected_ids) or len(selected_ids) != len(set(selected_ids)):
         raise AiError("moments.json zawiera powtórzone lub nieprawidłowe ID zdjęć do Vision AI.")
     if any(photo_id not in by_id for photo_id in selected_ids):
         raise AiError("moments.json zawiera nieprawidłowy wybór zdjęć do Vision AI.")
-    return [by_id[photo_id] for photo_id in selected_ids if by_id[photo_id].get("media_type", "photo") != "video"]
+    return [by_id[photo_id] for photo_id in selected_ids if include_videos or by_id[photo_id].get("media_type", "photo") != "video"]
 
 
 def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dict[str, Any]:
@@ -179,12 +179,20 @@ def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dic
     if isinstance(taken_at, str) and _contains_private_location_data(taken_at):
         taken_at = None
 
-    return {
+    result = {
         "photo_id": photo["photo_id"],
         "taken_at": taken_at,
         "folder_tags": tags,
         "place_label": _safe_place_label(photo.get("place_label")),
     }
+    if photo.get("media_type") == "video":
+        duration = photo.get("duration_s")
+        result.update({
+            "media_type": "video",
+            "duration_s": float(duration) if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(float(duration)) else None,
+            "has_audio": bool(photo.get("has_audio", False)),
+        })
+    return result
 
 
 def _preview_path(project_dir: Path, photo: dict[str, Any]) -> Path:
@@ -206,10 +214,11 @@ def _preview_path(project_dir: Path, photo: dict[str, Any]) -> Path:
     return lexical_candidate
 
 
-def _ready_photos(project_dir: Path, photos: list[dict[str, Any]]) -> None:
+def _ready_photos(project_dir: Path, photos: list[dict[str, Any]], manifest: dict[str, Any] | None = None) -> None:
     unavailable = [
         photo for photo in photos
-        if photo.get("preview_status") != "ready" or not _preview_path(project_dir, photo).is_file()
+        if (photo.get("preview_status") != "ready" or not _preview_path(project_dir, photo).is_file())
+        and not (photo.get("media_type") == "video" and manifest and _source_media_path(project_dir, manifest, photo) is not None)
     ]
     if unavailable:
         examples = ", ".join(f"{photo.get('relative_path', photo['photo_id'])} ({photo.get('preview_status', 'missing')})" for photo in unavailable[:5])
@@ -293,6 +302,43 @@ def _print_describe_plan(
         ids = ", ".join(photo["photo_id"] for photo in batch)
         print(f"  Partia {index}: {ids}", file=stream)
     print(f"Plik wznowienia: {project_dir / 'vision_notes.json'} (lokalny, ignorowany przez Git).", file=stream)
+
+
+def _source_media_path(project_dir: Path, manifest: dict[str, Any], photo: dict[str, Any]) -> Path | None:
+    root_value = manifest.get("source_root")
+    relative_value = photo.get("relative_path")
+    if not isinstance(root_value, str) or not isinstance(relative_value, str):
+        return None
+    try:
+        root = Path(root_value).expanduser()
+        relative_text = relative_value.replace("\\", "/")
+        relative = PurePosixPath(relative_text)
+        if relative.is_absolute() or PureWindowsPath(relative_text).drive or relative_text.startswith("/") or any(part in {"", ".", ".."} for part in relative_text.split("/")):
+            return None
+        target = root.joinpath(*relative.parts)
+        if any(core._is_link_or_junction(component) for component in (target, *target.parents)):
+            return None
+        resolved_root, resolved = root.resolve(strict=True), target.resolve(strict=True)
+        return resolved if resolved.is_file() and _is_within(resolved, resolved_root) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _video_contact_sheet_bytes(project_dir: Path, manifest: dict[str, Any], photo: dict[str, Any]) -> bytes | None:
+    from ..video_frames import build_video_contact_sheet, extract_video_keyframes
+    import shutil
+    source = _source_media_path(project_dir, manifest, photo)
+    thumb = _preview_path(project_dir, photo)
+    frames, _warning = extract_video_keyframes(
+        source, float(photo.get("duration_s") or 0), shutil.which("ffmpeg"), fallback_thumb_path=thumb,
+    )
+    if not frames:
+        return None
+    try:
+        return build_video_contact_sheet(frames)
+    finally:
+        for frame in frames:
+            frame.close()
 
 
 def _read_preview_bytes(project_dir: Path, photo: dict[str, Any]) -> bytes:
@@ -409,11 +455,12 @@ def run_describe(
     sleep=time.sleep,
     stream: TextIO | None = None,
     progress_callback: Any | None = None,
+    include_videos: bool = False,
 ) -> dict[str, Any]:
     output = stream or sys.stdout
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
-    _manifest, all_photos = _read_manifest(slug, folder)
+    manifest, all_photos = _read_manifest(slug, folder)
     config = load_ai_config(config_path)
     vision_model = config.vision_model or config.model
     max_photos = config.max_vision_photos if max_vision_photos is None else max_vision_photos
@@ -421,6 +468,8 @@ def run_describe(
         raise AiError("--max-vision-photos musi być liczbą całkowitą z zakresu 0–5000 (0 = bez limitu).")
     moments = _load_moments(folder / "moments.json", all_photos)
     photos = [photo for photo in all_photos if photo.get("media_type", "photo") != "video"]
+    videos = [photo for photo in all_photos if photo.get("media_type") == "video"] if include_videos else []
+    by_all_id = {photo["photo_id"]: photo for photo in [*photos, *videos]}
     # Optional local ONNX vectors improve the preselection. The lexical selector
     # remains the exact fallback when packages/model/index are unavailable.
     embeddings = None
@@ -440,7 +489,7 @@ def run_describe(
                 embeddings = embedding_map(index)
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = None
-    by_id = {photo["photo_id"]: photo for photo in photos}
+    by_id = by_all_id
     explicit_photo_ids = photo_ids is not None
     if explicit_photo_ids:
         if not isinstance(photo_ids, list) or len(photo_ids) > 5000 or any(
@@ -458,28 +507,55 @@ def run_describe(
         expanded_ids = list(dict.fromkeys([*prior_ids, *requested_ids]))
         selection_photos = [by_id[photo_id] for photo_id in expanded_ids]
     else:
+        total_budget = max_photos or (len(photos) + min(8, len(videos)))
+        video_budget = 0
+        if videos:
+            video_budget = min(len(videos), 8, max(1, total_budget // 5))
+        photo_budget = max(0, max_photos - video_budget) if max_photos else 0
         selected = select_vision_candidates(
-            photos, moments, max_photos=max_photos, preview_root=folder / "previews",
+            photos, moments, max_photos=photo_budget, preview_root=folder / "previews",
             embeddings=embeddings, duplicate_threshold=duplicate_threshold,
         )
-        if not selected:
-            raise AiError("Brak zdjęć do analizy Vision AI.")
+        selected_videos: list[dict[str, Any]] = []
+        if video_budget:
+            ordered_videos = sorted(videos, key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]))
+            count = min(len(ordered_videos), max(video_budget, total_budget - len(selected)))
+            # Evenly spread the deterministic sample through the time/path-sorted clips.
+            indexes = sorted({min(len(ordered_videos) - 1, int((index + 0.5) * len(ordered_videos) / count)) for index in range(count)})
+            selected_videos = [ordered_videos[index] for index in indexes]
+        if not selected and not selected_videos:
+            raise AiError("Brak zdjęć lub klipów do analizy Vision AI.")
+        selected = [*selected, *selected_videos]
         selection_photos = list(selected)
+    def clip_available(photo: dict[str, Any]) -> bool:
+        if photo.get("media_type") != "video":
+            return True
+        if _source_media_path(folder, manifest, photo) is not None:
+            return True
+        try:
+            thumb = _preview_path(folder, photo)
+            return photo.get("preview_status") == "ready" and thumb.is_file() and not core._is_link_or_junction(thumb)
+        except (AiError, OSError):
+            return False
+    selected = [photo for photo in selected if clip_available(photo)]
+    selection_photos = [photo for photo in selection_photos if clip_available(photo)]
+    if not selected:
+        raise AiError("Brak dostępnych zdjęć lub klipów do analizy Vision AI.")
     # Candidate selection balances moments; restore chronological context before
     # forming batches so each API request contains nearby dates together.
     selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     _set_vision_selection(moments, selection_photos, folder)
-    _ready_photos(folder, selected)
+    _ready_photos(folder, selected, manifest)
     notes_path = folder / "vision_notes.json"
-    all_known_ids = set(by_id)
+    all_known_ids = {photo["photo_id"] for photo in all_photos}
     existing_notes = _load_existing_vision_notes(notes_path, all_known_ids)
     completed = {
         photo["photo_id"]: existing_notes[photo["photo_id"]]
         for photo in selected if photo["photo_id"] in existing_notes
     }
-    notes_for_save = dict(existing_notes) if explicit_photo_ids else dict(completed)
-    photos_for_save = photos if explicit_photo_ids else selected
+    notes_for_save = dict(existing_notes)
+    photos_for_save = all_photos
     pending = [photo for photo in selected if photo["photo_id"] not in completed]
     _print_describe_plan(
         project_id=slug,
@@ -493,7 +569,9 @@ def run_describe(
     if not execute:
         return {"dry_run": True, "model": vision_model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
     if not pending:
-        print("Wszystkie zdjęcia mają już opisy; API nie zostało wywołane.", file=output)
+        notes_for_save.update(completed)
+        _atomic_write_json(notes_path, _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags))
+        print("Wszystkie wybrane media mają już opisy; API nie zostało wywołane.", file=output)
         return {"dry_run": False, "completed_count": len(completed), "api_calls": 0}
 
     api_key = load_api_key()
@@ -511,14 +589,22 @@ def run_describe(
 
     def request_batch(batch: list[dict[str, Any]]) -> Any:
         contents: list[Any] = [types.Part.from_text(text=(
-            "Opisz każde zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
-            "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu podglądem JPEG. "
+            "Opisz każde zdjęcie lub klip oddzielnie, krótko i rzeczowo po polsku. "
+            "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu obrazem JPEG. "
+            "Tryptyk oznacza od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch/zmianę bez dopowiadania dźwięku. "
             "Zwróć dokładnie jeden element photos dla każdego photo_id."
         ))]
         for photo in batch:
             metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
-            contents.append(types.Part.from_bytes(data=_read_preview_bytes(folder, photo), mime_type="image/jpeg"))
+            image_bytes = (
+                _video_contact_sheet_bytes(folder, manifest, photo)
+                if photo.get("media_type") == "video"
+                else _read_preview_bytes(folder, photo)
+            )
+            if image_bytes is None:
+                raise AiError(f"Pominięto klip {photo['photo_id']}: źródło i miniatura projektu są niedostępne.")
+            contents.append(types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"))
         return call_with_retry(
             lambda: gemini.models.generate_content(model=vision_model, contents=contents, config=request_config),
             max_retries=config.max_retries,
@@ -711,6 +797,7 @@ def _story_prompt(
     narrator_voice: str | None = None,
     participants: str | None = None,
     narration_mode: str = "subtitles",
+    include_videos: bool = False,
 ) -> str:
     narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
     pace_guidance = {
@@ -734,6 +821,7 @@ def _story_prompt(
         "narrator_mode": narrator_mode,
         "narrator_voice": narrator_voice,
         "people_present": participants or "",
+        "ai_include_videos": include_videos,
     }
     action = (
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
@@ -744,7 +832,7 @@ def _story_prompt(
         if narration_mode == "voiceover" else ""
     )
     return (
-        action + voiceover_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz. "
+        action + voiceover_guidance + ("Możesz użyć scen video tylko dla wpisów media_type=video w vision_notes; dla nowego klipu podaj clip_start_s i clip_end_s w granicach duration_s, video_audio=muted, caption=\"\" i facts_used=[]. Wielokrotne cięcia tego samego filmu są dozwolone. Jeśli istniejące cięcie ma scene_ref, zachowaj dokładnie ten ref, photo_id i zakres — refy rozróżniają cięcia nieciągłe. " if include_videos else "Nie dodawaj nowych scen wideo. Przy poprawie zachowaj wszystkie istniejące sceny wideo i ich zakresy; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. ") + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
@@ -982,6 +1070,9 @@ def _validate_storyboard(
     allowed_fact_ids: frozenset[str],
     min_scenes: int,
     max_scenes: int,
+    allowed_video_media: dict[str, dict[str, Any]] | None = None,
+    existing_video_refs: dict[str, dict[str, Any]] | None = None,
+    include_videos: bool = False,
 ) -> dict[str, Any]:
     title = response.get("title")
     scenes = response.get("scenes")
@@ -994,85 +1085,125 @@ def _validate_storyboard(
     if not min_scenes <= len(scenes) <= max_scenes:
         raise AiError(f"Storyboard musi zawierać od {min_scenes} do {max_scenes} scen.")
 
+    video_media = allowed_video_media or {}
+    refs = existing_video_refs or {}
     validated: list[dict[str, Any]] = []
     used_photo_ids: set[str] = set()
+    used_refs: set[str] = set()
     for scene in scenes:
         if not isinstance(scene, dict):
-            raise AiError("Nieprawidłowa scena storyboardu.")
-        order = scene.get("scene_order")
-        scene_type = scene.get("scene_type", "photo")
-        photo_id = scene.get("photo_id")
-        caption = scene.get("caption", "") if scene_type == "title_card" else scene.get("caption")
-        duration = scene.get("duration_s", 2.5 if scene_type == "title_card" else None)
-        uncertain = scene.get("uncertain", False if scene_type == "title_card" else None)
-        facts_used = scene.get("facts_used", [] if scene_type == "title_card" else None)
+            continue
+        order = scene.get("scene_order", len(validated) + 1)
         if isinstance(order, bool) or not isinstance(order, int) or order < 1:
-            raise AiError("scene_order musi być dodatnią liczbą całkowitą.")
-        if scene_type not in {"photo", "title_card"}:
-            raise AiError(f"Nieobsługiwany scene_type dla sceny {order}.")
-        if scene_type == "title_card":
-            if photo_id is not None:
-                raise AiError("Scena title_card musi mieć photo_id: null.")
-            if duration is None:
-                duration = 2.5
+            order = len(validated) + 1
+        photo_id = scene.get("photo_id")
+        ref = scene.get("scene_ref")
+        referenced = refs.get(ref) if isinstance(ref, str) else None
+        if isinstance(ref, str) and ref in refs and ref in used_refs:
+            continue
+        raw_type = scene.get("scene_type", "photo")
+        if referenced is not None:
+            scene_type = "video"
+            photo_id = referenced.get("photo_id")
+        elif raw_type == "title_card" and photo_id is None:
+            scene_type = "title_card"
+        elif isinstance(photo_id, str) and photo_id in video_media and include_videos:
+            scene_type = "video"
+        elif isinstance(photo_id, str) and photo_id in allowed_photo_ids:
+            scene_type = "photo"
+        elif raw_type == "video" and isinstance(photo_id, str) and photo_id in video_media and include_videos:
+            scene_type = "video"
         else:
-            if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids:
-                raise AiError(f"Storyboard wskazuje nieznane photo_id: {photo_id!r}.")
-            if photo_id in used_photo_ids:
-                raise AiError(f"Storyboard używa photo_id {photo_id} więcej niż raz.")
-            used_photo_ids.add(photo_id)
-        if not isinstance(caption, str) or len(caption.strip()) > 500:
-            raise AiError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
-        if (
-            isinstance(duration, bool)
-            or not isinstance(duration, (int, float))
-            or not math.isfinite(float(duration))
-            or not (0.5 <= float(duration) <= 120 if scene_type == "title_card" else 2.5 <= float(duration) <= 6.5)
-        ):
-            raise AiError(f"duration_s dla sceny {order} musi mieścić się w zakresie 2.5–6.5 sekund zależnie od tempa.")
-        if not isinstance(uncertain, bool):
-            raise AiError(f"uncertain dla sceny {order} musi być wartością logiczną.")
-        if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
-            raise AiError(f"facts_used dla sceny {order} musi być listą identyfikatorów faktów.")
-        scene_warnings: list[dict[str, str]] = []
-        raw_warnings = scene.get("warnings", [])
-        if isinstance(raw_warnings, list):
-            for warning in raw_warnings[:5]:
-                if not isinstance(warning, dict):
+            # Structured output occasionally invents a type; normalize from the
+            # validated ID rather than accepting an unsupported type value.
+            continue
+
+        if scene_type == "title_card":
+            caption = scene.get("caption", "")
+            duration = scene.get("duration_s", 2.5)
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0.5 <= float(duration) <= 120:
+                duration = 2.5
+            facts_used: list[str] = []
+            uncertain = scene.get("uncertain", False) is True
+            validated_scene = {"scene_order": order, "scene_type": "title_card", "photo_id": None,
+                               "caption": caption.strip()[:500] if isinstance(caption, str) else "",
+                               "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
+        elif scene_type == "video":
+            media = referenced if referenced is not None else video_media.get(str(photo_id))
+            if not isinstance(media, dict):
+                continue
+            try:
+                source_duration = float(media.get("_media_duration_s", media.get("duration_s")))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(source_duration) or source_duration <= 0:
+                continue
+            if referenced is not None:
+                start, end = referenced.get("clip_start_s"), referenced.get("clip_end_s")
+            else:
+                start, end = scene.get("clip_start_s"), scene.get("clip_end_s")
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (start, end)):
+                if referenced is not None:
                     continue
-                field = warning.get("field")
-                message = warning.get("message")
-                if field in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(message, str) and message.strip():
-                    scene_warnings.append({"field": field, "message": message.strip()[:240]})
-        unknown_facts = set(facts_used) - set(allowed_fact_ids)
-        if unknown_facts:
-            scene_warnings.append({
-                "field": "facts_used",
-                "message": f"Nieznane identyfikatory faktów pominięto: {', '.join(sorted(unknown_facts))[:160]}.",
-            })
-            facts_used = [fact_id for fact_id in facts_used if fact_id in allowed_fact_ids]
-        if uncertain and not scene_warnings:
-            scene_warnings.append({
-                "field": "caption",
-                "message": "Model nie potwierdził tego kontekstu na podstawie samych pikseli; nie oznacza to, że jawna informacja użytkownika jest błędna.",
-            })
-        validated_scene = {
-            "scene_order": order,
-            "scene_type": scene_type,
-            "photo_id": photo_id,
-            "caption": caption.strip(),
-            "duration_s": float(duration),
-            "uncertain": uncertain,
-            "facts_used": list(dict.fromkeys(facts_used)),
-        }
-        if scene_warnings:
-            validated_scene["warnings"] = scene_warnings
+                start, end = 0.0, min(source_duration, 5.0)
+            start, end = float(start), float(end)
+            if start < 0 or end <= start or end > source_duration:
+                if referenced is not None:
+                    continue
+                start, end = 0.0, min(source_duration, 5.0)
+            if end - start + 1e-9 < min(1.0, source_duration):
+                continue
+            validated_scene = {"scene_order": order, "scene_type": "video", "photo_id": str(photo_id),
+                               "caption": "", "clip_start_s": start, "clip_end_s": end,
+                               "duration_s": end - start, "video_audio": "muted", "uncertain": False,
+                               "facts_used": []}
+            if isinstance(ref, str) and ref in refs and ref not in used_refs:
+                validated_scene["_scene_ref"] = ref
+                used_refs.add(ref)
+        else:
+            if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids or photo_id in used_photo_ids:
+                continue
+            used_photo_ids.add(photo_id)
+            caption = scene.get("caption", "")
+            duration = scene.get("duration_s", 4.0)
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 2.5 <= float(duration) <= 6.5:
+                duration = 4.0
+            uncertain = scene.get("uncertain", False)
+            if not isinstance(uncertain, bool):
+                uncertain = False
+            facts_used = scene.get("facts_used", [])
+            if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
+                facts_used = []
+            unknown_facts = sorted(set(facts_used) - set(allowed_fact_ids))
+            facts_used = list(dict.fromkeys(value for value in facts_used if value in allowed_fact_ids))
+            warnings: list[dict[str, str]] = []
+            raw_warnings = scene.get("warnings", [])
+            if isinstance(raw_warnings, list):
+                for warning in raw_warnings[:5]:
+                    if isinstance(warning, dict) and warning.get("field") in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(warning.get("message"), str) and warning["message"].strip():
+                        warnings.append({"field": warning["field"], "message": warning["message"].strip()[:240]})
+            if unknown_facts:
+                warnings.append({"field": "facts_used", "message": f"Nieznane identyfikatory faktów pominięto: {', '.join(unknown_facts)[:160]}."})
+            if uncertain and not warnings:
+                warnings.append({"field": "caption", "message": "Model oznaczył kontekst jako niepewny na podstawie samych pikseli."})
+            validated_scene = {"scene_order": order, "scene_type": "photo", "photo_id": photo_id,
+                               "caption": caption.strip()[:500] if isinstance(caption, str) else "",
+                               "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
+            if warnings:
+                validated_scene["warnings"] = warnings
         validated.append(validated_scene)
 
-    orders = [scene["scene_order"] for scene in validated]
-    if len(set(orders)) != len(orders) or set(orders) != set(range(1, len(validated) + 1)):
-        raise AiError("scene_order musi być unikalne i ciągłe od 1 do liczby scen.")
-    validated.sort(key=lambda scene: scene["scene_order"])
+    if not validated:
+        raise AiError("Storyboard nie zawiera żadnej poprawnej sceny.")
+    # Duplicate photo IDs are forbidden only for stills; a video may be cut into
+    # distinct, non-contiguous shots. Return no transient scene_ref in final JSON.
+    validated.sort(key=lambda item: (item["scene_order"], item.get("_scene_ref", "")))
+    for scene in validated:
+        scene.pop("_scene_ref", None)
+    for order, scene in enumerate(validated, start=1):
+        scene["scene_order"] = order
+    if len(validated) > max_scenes:
+        raise AiError(f"Storyboard musi zawierać najwyżej {max_scenes} poprawnych scen.")
     return {"schema_version": STORYBOARD_SCHEMA, "title": title.strip(), "scenes": validated}
 
 
@@ -1158,6 +1289,7 @@ def run_storyboard(
     narrator_mode: str | None = None,
     participants: str | None = None,
     narration_mode: str = "subtitles",
+    include_videos: bool = False,
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -1168,7 +1300,7 @@ def run_storyboard(
     slug = safe_project_id(project_id)
     folder = _project_dir(slug, project_dir)
     _manifest, all_photos = _read_manifest(slug, folder)
-    photos = _story_photo_pool(folder, all_photos)
+    photos = _story_photo_pool(folder, all_photos, include_videos=include_videos)
     config = load_ai_config(config_path)
     facts = load_film_facts(facts_path)
     resolved_topic, resolved_tone = resolve_topic_tone(facts, topic, tone)
@@ -1181,6 +1313,7 @@ def run_storyboard(
         raise AiError("--concept musi mieć wartość 1, 2 albo 3.")
     answer_text = _read_answers(answers)
     existing_storyboard = None
+    existing_video_refs: dict[str, dict[str, Any]] = {}
     feedback_text = feedback.strip() if isinstance(feedback, str) else ""
     if feedback_text:
         if len(feedback_text) > 2000 or _contains_private_location_data(feedback_text):
@@ -1192,6 +1325,20 @@ def run_storyboard(
             raise AiError("--feedback wymaga istniejącego, prawidłowego storyboard.json.") from exc
         if not isinstance(existing_storyboard, dict) or not isinstance(existing_storyboard.get("scenes"), list):
             raise AiError("--feedback wymaga istniejącego storyboard.json z listą scen.")
+        if feedback_text:
+            existing_storyboard = dict(existing_storyboard)
+            copied_scenes = []
+            for original_index, raw_scene in enumerate(existing_storyboard["scenes"]):
+                if not isinstance(raw_scene, dict):
+                    continue
+                scene = dict(raw_scene)
+                if scene.get("scene_type") == "video":
+                    scene_ref = f"video-cut-{original_index + 1}"
+                    scene["scene_ref"] = scene_ref
+                    media_record = next((item for item in all_photos if item.get("photo_id") == scene.get("photo_id")), {})
+                    existing_video_refs[scene_ref] = {**scene, "_media_duration_s": media_record.get("duration_s")}
+                copied_scenes.append(scene)
+            existing_storyboard["scenes"] = copied_scenes
 
     if ordering_mode is None:
         inherited_ordering = existing_storyboard.get("ordering_mode") if feedback_text and existing_storyboard else None
@@ -1320,6 +1467,7 @@ def run_storyboard(
         narrator_voice=narrator_voice,
         participants=participants,
         narration_mode=narration_mode,
+        include_videos=include_videos,
     )
     response = call_with_retry(
         lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
@@ -1329,14 +1477,43 @@ def run_storyboard(
         sleep=sleep,
         model=config.model,
     )
-    allowed_ids = {photo["photo_id"] for photo in photos}
+    allowed_ids = {photo["photo_id"] for photo in photos if photo.get("media_type", "photo") != "video"}
+    allowed_videos = {
+        photo["photo_id"]: photo for photo in photos
+        if include_videos and photo.get("media_type") == "video"
+    }
     storyboard = _validate_storyboard(
         _response_json(response),
         allowed_photo_ids=allowed_ids,
         allowed_fact_ids=facts.ids,
         min_scenes=target_min_scenes,
         max_scenes=target_max_scenes,
+        allowed_video_media=allowed_videos,
+        existing_video_refs=existing_video_refs,
+        include_videos=include_videos,
     )
+    if feedback_text and existing_video_refs:
+        scenes_now = list(storyboard["scenes"])
+        for original_index, original in enumerate(existing_storyboard.get("scenes", [])):
+            if not isinstance(original, dict) or original.get("scene_type") != "video":
+                continue
+            duplicate = any(
+                scene.get("scene_type") == "video"
+                and scene.get("photo_id") == original.get("photo_id")
+                and scene.get("clip_start_s") == original.get("clip_start_s")
+                and scene.get("clip_end_s") == original.get("clip_end_s")
+                for scene in scenes_now
+            )
+            if not duplicate:
+                preserved = {key: value for key, value in original.items() if key != "scene_ref"}
+                preserved["scene_order"] = original.get("scene_order", original_index + 1)
+                scenes_now.append(preserved)
+        if len(scenes_now) > MAX_STORY_SCENES:
+            raise AiError(f"Zachowanie ręcznych scen wideo przekracza limit {MAX_STORY_SCENES} scen.")
+        scenes_now.sort(key=lambda item: (item.get("scene_order", 0), item.get("photo_id") or ""))
+        for scene_index, scene in enumerate(scenes_now, start=1):
+            scene["scene_order"] = scene_index
+        storyboard["scenes"] = scenes_now
     storyboard["pace"] = selected_pace
     storyboard["concept_id"] = effective_concept
     storyboard["ordering_mode"] = ordering_mode

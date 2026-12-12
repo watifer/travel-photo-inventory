@@ -147,6 +147,60 @@ class VisionIndexOfflineTests(unittest.TestCase):
             rebuilt_index = vision_index.load_embedding_index(folder / "embeddings.npz", model_id="synthetic-v2")
             self.assertEqual(rebuilt_index["photo_ids"].tolist(), ["bbbbbbbbbbbb"])
 
+    def test_video_index_averages_separate_frames_fingerprints_and_drops_orphans(self):
+        import numpy as np
+        from PIL import Image
+        from photo_inventory.video_frames import extract_video_keyframes
+
+        class MockEmbedder:
+            model_id = "video-mock"
+            def __init__(self): self.calls = []
+            def encode_images(self, paths):
+                self.calls.append([Path(path).name for path in paths])
+                return np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)[:len(paths)]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            source = folder / "source"
+            source.mkdir()
+            clip = source / "clip.mp4"
+            clip.write_bytes(b"fake source")
+            (folder / "previews").mkdir()
+            video_id = "aaaaaaaaaaaa"
+            thumb = folder / "previews" / f"{video_id}.jpg"
+            Image.new("RGB", (16, 16), "red").save(thumb)
+            (folder / "manifest.json").write_text(json.dumps({
+                "source_root": str(source), "photos": [{"photo_id": video_id, "media_type": "video",
+                    "relative_path": "clip.mp4", "duration_s": 12.0, "preview_path": f"previews/{video_id}.jpg"}]
+            }), encoding="utf-8")
+            embedder = MockEmbedder()
+            frames = [Image.new("RGB", (10, 10), "red"), Image.new("RGB", (10, 10), "blue")]
+            with patch("photo_inventory.video_frames.extract_video_keyframes", return_value=(frames, None)) as extraction:
+                result = vision_index.build_project_index(folder, embedder=embedder)
+            extraction.assert_called_once()
+            self.assertEqual(result["indexed_count"], 1)
+            self.assertTrue(all("triptych" not in name for name in embedder.calls[0]))
+            self.assertEqual(len(embedder.calls[0]), 2)
+            vector = vision_index.embedding_map(vision_index.load_embedding_index(folder / "embeddings.npz"))[video_id]
+            self.assertAlmostEqual(float(vector[0]), 2 ** -0.5, places=3)
+            self.assertAlmostEqual(float(vector[1]), 2 ** -0.5, places=3)
+            with np.load(folder / "embeddings.npz", allow_pickle=False) as archive:
+                self.assertTrue(archive["fingerprints"][0])
+            # Existing fingerprint avoids any FFmpeg/model work on unchanged clips.
+            with patch("photo_inventory.video_frames.extract_video_keyframes", side_effect=AssertionError("should not decode unchanged media")):
+                second = vision_index.build_project_index(folder, embedder=embedder)
+            self.assertEqual(second["added_count"], 0)
+            self.assertEqual(len(embedder.calls), 1)
+            clip.write_bytes(b"changed source")
+            with patch("photo_inventory.video_frames.extract_video_keyframes", return_value=([Image.new("RGB", (10, 10), "green")], None)):
+                vision_index.build_project_index(folder, embedder=embedder)
+            self.assertEqual(len(embedder.calls), 2)
+            (folder / "manifest.json").write_text(json.dumps({"source_root": str(source), "photos": []}), encoding="utf-8")
+            removed = vision_index.build_project_index(folder, embedder=embedder)
+            self.assertEqual(removed["indexed_count"], 0)
+            self.assertEqual(vision_index.embedding_map(vision_index.load_embedding_index(folder / "embeddings.npz")), {})
+            for frame in frames: frame.close()
+
     def test_model_download_writes_ready_marker_only_after_all_files(self) -> None:
         file_contents = {
             "onnx/vision_model_q8.onnx": b"vision bytes",

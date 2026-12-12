@@ -1030,6 +1030,10 @@
                 </select>
               </div>
               <div class="field">
+                <label><input id="aiIncludeVideos" type="checkbox" /> AI może proponować klipy wideo</label>
+                <div class="muted">Domyślnie włączone, gdy projekt zawiera klipy. Sceny wideo dodane ręcznie pozostają dostępne.</div>
+              </div>
+              <div class="field">
                 <label>Głośność muzyki</label
                 ><select id="musicVolume">
                   <option value="0.2">Cicho</option>
@@ -1375,6 +1379,7 @@
     <script>
       const TOKEN = __TOKEN__;
       let project = null,
+        aiVideoOptionTouched = false,
         selectedConcept = null,
         modelsJob = null,
         taskId = null,
@@ -1977,6 +1982,7 @@
           caption_style: $("captionStyle").value,
           video_encoder: $("videoEncoder").value,
           music_volume: normalizeMusicVolume($("musicVolume").value),
+          ...(aiVideoOptionTouched || project ? { ai_include_videos: $("aiIncludeVideos").checked } : {}),
           narration_mode: $("narrationMode").value,
           voice_id: $("voiceId").value,
           voice_speed: $("voiceSpeed").value,
@@ -2000,6 +2006,8 @@
         $("subtitle").value = s.subtitle || "";
         $("year").value = s.year || "";
         $("includeCredits").checked = s.include_credits !== false;
+        $("aiIncludeVideos").checked = s.ai_include_videos === true;
+        aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
           "hidden",
           !$("includeCredits").checked,
@@ -2143,6 +2151,8 @@
         $("creditPlaces").value = "";
         $("creditOther").value = "";
         $("includeCredits").checked = true;
+        $("aiIncludeVideos").checked = false;
+        aiVideoOptionTouched = false;
         $("includeCredits").dispatchEvent(new Event("change"));
         $("pace").value = "naturalne";
         $("focusPerson").value = "";
@@ -2311,6 +2321,7 @@
       );
       $("backToSettings").onclick = () => setStep(1);
       $("backToEditor").onclick = () => setStep(2);
+      $("aiIncludeVideos").onchange = () => { aiVideoOptionTouched = true; };
       $("saveProjectSettings").onclick = async () => {
         if (await persistProjectSettings()) setStep(2);
       };
@@ -2940,7 +2951,8 @@
         return `Wstaw poniżej (po scenie ${index + 1})`;
       }
       async function replaceAlternative(photo, index, fromLightbox = false, allowUsed = false) {
-        const used = sceneNumberForPhoto(photo.photo_id, index);
+        const isVideo = photo.media_type === "video";
+        const used = isVideo ? null : sceneNumberForPhoto(photo.photo_id, index);
         if (used && !allowUsed) {
           toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
           return;
@@ -2952,9 +2964,10 @@
         const keepPanel = !!oldCard?.querySelector(".alt-panel");
         const anchorTop = oldCard?.getBoundingClientRect().top ?? null;
         const result = await editScene({
-          action: "replace",
+          action: isVideo ? "replace-video" : "replace",
           index,
           photo_id: photo.photo_id,
+          ...(isVideo ? { clip_start_s: 0, clip_end_s: Math.min(Number(photo.duration_s), Number(project.video_default_clip_s) || 5), video_audio: "muted" } : {}),
           allow_duplicate: allowUsed,
         });
         if (!result) return;
@@ -2983,7 +2996,8 @@
       function makeAlternativeCard(photo, index, kind, allowUsed = false) {
         const item = document.createElement("div");
         item.className = `alt ${kind}`;
-        const used = sceneNumberForPhoto(photo.photo_id, index);
+        const isVideo = photo.media_type === "video";
+        const used = isVideo ? null : sceneNumberForPhoto(photo.photo_id, index);
         const blockedByUse = !!used && !allowUsed;
         const img = document.createElement("img");
         setImage(img, photo.thumb_url);
@@ -2996,12 +3010,12 @@
             ? { primary: { label: `Już w Scenie ${used}`, disabled: true } }
             : {
                 primary: {
-                  label: "Podmień to zdjęcie",
+                  label: isVideo ? "Podmień scenę klipem wideo" : "Podmień to zdjęcie",
                   run: () => replaceAlternative(photo, index, true, !!used),
                 },
                 secondary: {
-                  label: insertBelowLabel(index),
-                  run: () => addPhotoToStoryboard(photo, index, !!used),
+                  label: isVideo ? insertBelowLabel(index) + " · klip" : insertBelowLabel(index),
+                  run: () => isVideo ? addVideoToStoryboard(photo, index) : addPhotoToStoryboard(photo, index, !!used),
                 },
               };
           openLightbox(photo.photo_id, photo.relative_path, actions);
@@ -3009,6 +3023,12 @@
         const label = document.createElement("div");
         label.textContent = photo.relative_path;
         item.append(img, label);
+        if (isVideo) {
+          const badge = document.createElement("span");
+          badge.className = "video-media-badge";
+          badge.textContent = `WIDEO · ${formatVideoTime(photo.duration_s)}`;
+          item.append(badge);
+        }
         if (used) {
           const badge = document.createElement("span");
           badge.className = "alt-badge";
@@ -3017,7 +3037,7 @@
         }
         const replace = document.createElement("button");
         replace.className = "btn secondary";
-        replace.textContent = "Podmień to zdjęcie";
+        replace.textContent = isVideo ? "Podmień scenę klipem wideo" : "Podmień to zdjęcie";
         replace.disabled = blockedByUse;
         replace.dataset.conflictDisabled = blockedByUse ? "true" : "false";
         replace.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
@@ -3028,14 +3048,15 @@
         };
         const add = document.createElement("button");
         add.className = "btn secondary";
-        add.textContent = insertBelowLabel(index);
+        add.textContent = isVideo ? insertBelowLabel(index) + " · klip" : insertBelowLabel(index);
         add.disabled = blockedByUse;
         add.dataset.conflictDisabled = blockedByUse ? "true" : "false";
         add.title = blockedByUse ? `Zdjęcie jest już w Scenie ${used}` : "";
         add.onclick = (event) => {
           event.preventDefault();
           event.stopPropagation();
-          addPhotoToStoryboard(photo, index, !!used);
+          if (isVideo) addVideoToStoryboard(photo, index);
+          else addPhotoToStoryboard(photo, index, !!used);
         };
         item.append(replace, add);
         return item;

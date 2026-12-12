@@ -94,7 +94,12 @@ def root_matches(left: str, right: str) -> bool:
 
 
 def _photo_card(project_id: str, photo: dict[str, Any]) -> dict[str, Any]:
-    return {"photo_id": photo["photo_id"], "relative_path": photo.get("relative_path", ""), "taken_at": photo.get("taken_at"), "thumb_url": f"/api/projects/{project_id}/preview/{photo['photo_id']}"}
+    return {
+        "photo_id": photo["photo_id"], "relative_path": photo.get("relative_path", ""),
+        "taken_at": photo.get("taken_at"), "media_type": photo.get("media_type", "photo"),
+        "duration_s": photo.get("duration_s"), "has_audio": bool(photo.get("has_audio", False)),
+        "thumb_url": f"/api/projects/{project_id}/preview/{photo['photo_id']}",
+    }
 
 
 def rank_alternatives(

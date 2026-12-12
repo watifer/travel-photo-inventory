@@ -158,7 +158,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         if sum(len(key) + len(value) for key, value in normalized_mapping.items()) > 16000:
             raise ValueError("Mapa odpowiedzi na pytania jest za długa.")
         previous["answers_by_question"] = normalized_mapping
-    for key in ("include_credits",):
+    for key in ("include_credits", "ai_include_videos"):
         if key in state:
             if not isinstance(state[key], bool):
                 raise ValueError(f"Pole {key} musi być włączone albo wyłączone.")
@@ -188,6 +188,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("min_scenes", 25)
     previous.setdefault("max_scenes", 35)
     previous.setdefault("include_credits", True)
+    previous.setdefault("ai_include_videos", False)
     previous.setdefault("transitions", "mixed")
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
@@ -342,8 +343,19 @@ class CreatorApp:
 
     def _state(self, folder: Path) -> dict[str, Any]:
         path = folder / "creator_state.json"
-        if not path.is_file() or path.is_symlink():
+        if path.is_symlink():
             return _clean_state({})
+        if not path.is_file():
+            state = _clean_state({})
+            manifest_path = folder / "manifest.json"
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() and not manifest_path.is_symlink() else {}
+                state["ai_include_videos"] = any(isinstance(item, dict) and item.get("media_type") == "video" for item in manifest.get("photos", [])) if isinstance(manifest, dict) else False
+                if manifest_path.is_file():
+                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                pass
+            return state
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("schema_version") == CREATOR_STATE_SCHEMA and isinstance(data.get("state"), dict):
@@ -354,6 +366,17 @@ class CreatorApp:
                     raw_state["project_name"] = raw_state.get("title", "")
                     raw_state["title"] = raw_state.get("subtitle", "")
                     raw_state["subtitle"] = ""
+                if "ai_include_videos" not in raw_state:
+                    manifest_path = folder / "manifest.json"
+                    try:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() and not manifest_path.is_symlink() else {}
+                        raw_state["ai_include_videos"] = any(
+                            isinstance(item, dict) and item.get("media_type") == "video"
+                            for item in manifest.get("photos", [])
+                        ) if isinstance(manifest, dict) else False
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        raw_state["ai_include_videos"] = False
+                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
                 return _clean_state(raw_state)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
@@ -707,6 +730,7 @@ class CreatorApp:
         return {
             photo_id for photo_id in supplied
             if isinstance(photo_id, str) and PHOTO_ID_RE.fullmatch(photo_id) and photo_id in by_id
+            and by_id[photo_id].get("media_type", "photo") != "video"
         }
 
     def alternatives(
@@ -1180,6 +1204,22 @@ class CreatorApp:
                 if scenes[index].get("scene_type", "photo") != "photo":
                     raise ValueError("Tę scenę można podmienić tylko innym zdjęciem.")
                 scenes[index]["photo_id"] = operation.get("photo_id")
+            elif action == "replace-video":
+                if scenes[index].get("scene_type", "photo") != "photo":
+                    raise ValueError("Klip może zastąpić tylko scenę zdjęciową.")
+                photo_id = operation.get("photo_id")
+                media = next((item for item in self._manifest(folder)["photos"] if item.get("photo_id") == photo_id), None)
+                if not media or media.get("media_type", "photo") != "video":
+                    raise ValueError("Nie znaleziono klipu wideo w projekcie.")
+                media_duration = media.get("duration_s")
+                clip_start = operation.get("clip_start_s", 0.0)
+                clip_end = operation.get("clip_end_s", min(float(media_duration or 0), self._video_default_clip_s()))
+                if isinstance(media_duration, bool) or not isinstance(media_duration, (int, float)) or not math.isfinite(float(media_duration)) or media_duration <= 0 or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (clip_start, clip_end)):
+                    raise ValueError("Nieprawidłowe granice klipu wideo.")
+                clip_start, clip_end = float(clip_start), float(clip_end)
+                if clip_start < 0 or clip_end <= clip_start or clip_end > float(media_duration) or clip_end - clip_start < min(1.0, float(media_duration)):
+                    raise ValueError("Wycinek wideo musi mieścić się w granicach pliku.")
+                scenes[index] = {"scene_type": "video", "photo_id": photo_id, "caption": "", "clip_start_s": clip_start, "clip_end_s": clip_end, "duration_s": clip_end - clip_start, "video_audio": "muted", "facts_used": [], "uncertain": False}
             elif action == "update":
                 if scenes[index].get("scene_type", "photo") == "video":
                     for key in ("clip_start_s", "clip_end_s", "video_audio"):
@@ -1453,6 +1493,11 @@ class CreatorApp:
                 source_path, project_id, project_dir=project_dir,
                 progress_callback=update,
             )
+            if "ai_include_videos" not in payload:
+                state["ai_include_videos"] = any(
+                    isinstance(item, dict) and item.get("media_type") == "video"
+                    for item in manifest.get("photos", [])
+                )
             self._save_state(project_dir, state)
             return {"photo_count": manifest["summary"]["photo_count"], "project_id": project_id}
 
@@ -1475,6 +1520,7 @@ class CreatorApp:
                 described = run_describe(
                     project_id, project_dir=folder, config_path=self.config_path,
                     execute=True, stream=output, progress_callback=update,
+                    include_videos=state.get("ai_include_videos", False),
                 )
                 completed = int(described.get("completed_count", 0))
                 total = completed + int(described.get("skipped_count", 0))
@@ -1506,6 +1552,7 @@ class CreatorApp:
                     project_id, project_dir=folder, config_path=self.config_path,
                     execute=True, stream=output,
                     progress_callback=update,
+                    include_videos=state.get("ai_include_videos", False),
                 )
                 return {"completed_count": result.get("completed_count", 0), "log": output.getvalue()[-1000:]}
             return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id)
@@ -1554,16 +1601,27 @@ class CreatorApp:
                             } if isinstance(notes_items, list) else set()
                         except (OSError, ValueError, json.JSONDecodeError):
                             described_ids = set()
-                    missing_ids = [photo_id for photo_id in active_ids if photo_id not in described_ids]
+                    media_by_id = {item.get("photo_id"): item for item in self._manifest(folder)["photos"] if isinstance(item, dict)}
+                    missing_ids = [
+                        photo_id for photo_id in active_ids if photo_id not in described_ids
+                        and (state.get("ai_include_videos", False) or media_by_id.get(photo_id, {}).get("media_type", "photo") != "video")
+                    ]
                     if missing_ids:
                         from .ai.pipeline import run_describe
                         update(0, len(missing_ids), f"Opisuję {len(missing_ids)} nowych zdjęć przed poprawą scenariusza…")
                         run_describe(
                             project_id, project_dir=folder, config_path=self.config_path,
                             photo_ids=missing_ids, execute=True, stream=io.StringIO(),
-                            progress_callback=update,
+                            progress_callback=update, include_videos=state.get("ai_include_videos", False),
                         )
                         update(len(missing_ids), len(missing_ids), "Nowe zdjęcia opisane; poprawiam scenariusz…")
+                if state.get("ai_include_videos", False):
+                    from .ai.pipeline import run_describe
+                    update(0, 1, "Sprawdzam brakujące opisy klipów wideo…")
+                    run_describe(
+                        project_id, project_dir=folder, config_path=self.config_path,
+                        include_videos=True, execute=True, stream=io.StringIO(), progress_callback=update,
+                    )
                 from .ai.pipeline import run_storyboard
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
@@ -1574,6 +1632,7 @@ class CreatorApp:
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
                     narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
+                    include_videos=state.get("ai_include_videos", False),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
