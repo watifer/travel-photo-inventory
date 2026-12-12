@@ -1515,7 +1515,9 @@ class FfmpegIntegrationTests(unittest.TestCase):
             streams = json.loads(probe.stdout)["streams"]
             self.assertIn("video", [stream["codec_type"] for stream in streams])
             self.assertIn("audio", [stream["codec_type"] for stream in streams])
-            self.assertAlmostEqual(result["duration_s"], 6.2, places=6)
+            # The end-card clip includes one incoming xfade in addition to its
+            # full 0.5 s readable exposure (0.2 s transition + 0.5 s outro).
+            self.assertAlmostEqual(result["duration_s"], 6.4, places=6)
 
 
 if __name__ == "__main__":
