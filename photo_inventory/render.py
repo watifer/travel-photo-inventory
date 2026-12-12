@@ -1921,57 +1921,8 @@ def _build_filter_graph(
         f"format=yuv420p,{color_metadata},fps=fps={fps},settb=1/{fps}[vout]"
     )
 
-    active_video_segments = [
-        (index, segment, indexes[0])
-        for index, (segment, indexes) in enumerate(zip(plan.segments, input_indexes))
-        if segment.kind == "scene" and segment.scene is not None
-        and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
-        and segment.scene.has_audio
-    ]
     if music is not None:
-        music_graph = _build_music_filter_graph(music, audio_indexes, config, plan.duration_s)
-        if active_video_segments:
-            music_graph = [line.replace("[aout]", "[musicout]") for line in music_graph]
-        graph.extend(music_graph)
-    audio_labels: list[str] = ["musicout"] if music is not None and active_video_segments else []
-    for audio_index, (segment_index, segment, source_index) in enumerate(active_video_segments):
-        scene = segment.scene
-        assert scene is not None
-        label = f"videovoice{audio_index}"
-        delay_ms = max(0, round(segment.start_frame / fps * 1000))
-        fade = min(config.video_audio_fade_s, scene.duration_s / 2)
-        graph.append(
-            f"[{source_index}:a:0]atrim=start={scene.clip_start_s:.9f}:end={scene.clip_end_s:.9f},"
-            f"asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"loudnorm=I={config.video_audio_target_rms_dbfs:.3f}:TP={config.video_audio_peak_ceiling_dbfs:.3f}:LRA=11,"
-            f"volume={config.video_audio_volume:.6f},afade=t=in:st=0:d={fade:.6f},"
-            f"afade=t=out:st={max(0.0, scene.duration_s-fade):.9f}:d={fade:.6f},"
-            f"adelay={delay_ms}|{delay_ms},apad=whole_dur={plan.duration_s:.9f},"
-            f"atrim=duration={plan.duration_s:.9f},asetpts=PTS-STARTPTS[{label}]"
-        )
-        audio_labels.append(label)
-    if audio_labels and active_video_segments:
-        video_labels = audio_labels[1:] if music is not None else audio_labels
-        if music is not None:
-            graph.append(
-                "".join(f"[{label}]" for label in video_labels)
-                + f"amix=inputs={len(video_labels)}:duration=longest:normalize=0[sidechain]"
-            )
-            graph.append(
-                f"[musicout][sidechain]sidechaincompress=threshold=0.020:ratio={1 / config.video_audio_duck_level:.6f}:"
-                f"attack={config.video_audio_duck_fade_down_s * 1000:.3f}:"
-                f"release={config.video_audio_duck_fade_up_s * 1000:.3f}[musicduck]"
-            )
-            audio_labels = ["musicduck", *video_labels]
-        graph.append(
-            "".join(f"[{label}]" for label in audio_labels)
-            + f"amix=inputs={len(audio_labels)}:duration=longest:normalize=0,"
-            f"alimiter=limit={10 ** (config.video_audio_peak_ceiling_dbfs / 20):.6f}[aout]"
-        )
-    elif active_video_segments:
-        graph.append(
-            f"[{audio_labels[0]}]alimiter=limit={10 ** (config.video_audio_peak_ceiling_dbfs / 20):.6f}[aout]"
-        )
+        graph.extend(_build_music_filter_graph(music, audio_indexes, config, plan.duration_s))
     return ";\n".join(graph)
 
 
@@ -2094,20 +2045,14 @@ def build_ffmpeg_command(
     # FFmpeg's file-backed option syntax avoids Windows command-line length
     # limits for larger storyboards; run_render falls back for older releases.
     command.extend(["-/filter_complex", str(filter_script), "-map", "[vout]"])
-    has_video_audio = any(
-        segment.kind == "scene" and segment.scene is not None
-        and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
-        and segment.scene.has_audio
-        for segment in plan.segments
-    )
-    if music is not None or has_video_audio:
+    if music is not None:
         command.extend(["-map", "[aout]"])
     else:
         command.append("-an")
     profile = plan.profile
     command.extend(["-frames:v", str(plan.total_frames)])
     _append_h264_options(command, profile, config, intermediate=intermediate)
-    if (music is not None or has_video_audio) and not intermediate:
+    if music is not None and not intermediate:
         command.extend(
             [
                 "-c:a", "aac",
@@ -2618,6 +2563,12 @@ def run_render(
             credits_duration_s=credits_duration,
             credits_line_count=credits_layout.line_count,
         )
+    has_video_audio = any(
+        segment.kind == "scene" and segment.scene is not None
+        and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
+        and segment.scene.has_audio
+        for segment in plan.segments
+    )
     selected_video_encoder = _resolve_video_encoder(config.video_encoder, ffmpeg, output_stream)
     config = replace(config, video_encoder=selected_video_encoder)
     _print_plan(
@@ -2683,6 +2634,34 @@ def run_render(
         with tempfile.TemporaryDirectory(prefix="photo-inventory-render-") as temporary:
             temporary_dir = Path(temporary)
             voiceover_track_path = None
+            video_audio_track_path = None
+            video_duck_expression = ""
+            video_audio_windows = []
+            if has_video_audio:
+                from .render_voiceover import build_duck_envelope, build_video_audio_track, SpeechWindow
+                video_audio_track_path = build_video_audio_track(
+                    ffmpeg, plan, config, temporary_dir / "video_audio_track.wav",
+                )
+                video_audio_windows = [
+                    SpeechWindow(
+                        scene_order=segment.scene.scene_order,
+                        start_s=segment.start_frame / plan.profile.fps,
+                        end_s=(segment.start_frame + segment.duration_frames) / plan.profile.fps,
+                        clip_path=Path(),
+                    )
+                    for segment in plan.segments
+                    if segment.kind == "scene" and segment.scene is not None
+                    and segment.scene.scene_type == "video" and segment.scene.video_audio == "on"
+                    and segment.scene.has_audio
+                ]
+                if music is not None:
+                    video_duck_expression = build_duck_envelope(
+                        video_audio_windows,
+                        duck_level=config.video_audio_duck_level,
+                        fade_down_s=config.video_audio_duck_fade_down_s,
+                        fade_up_s=config.video_audio_duck_fade_up_s,
+                        merge_gap_s=0.0,
+                    )
             if config.narration_mode == "voiceover" and voice_windows:
                 from .render_voiceover import compose_voiceover_track
                 voiceover_track_path = temporary_dir / "voiceover_track.wav"
@@ -2822,7 +2801,7 @@ def run_render(
                     temp_output,
                     filter_script,
                     plan,
-                    music=music if config.narration_mode == "subtitles" else None,
+                    music=music if config.narration_mode == "subtitles" and not has_video_audio else None,
                     config=config,
                 )
                 report_progress(f"{combine_stage} · 0%", mux_progress_start)
@@ -2851,7 +2830,7 @@ def run_render(
                     filter_script,
                     plan,
                     assets,
-                    music=music if config.narration_mode == "subtitles" else None,
+                    music=music if config.narration_mode == "subtitles" and not has_video_audio else None,
                     config=config,
                     credits_layout=credits_layout,
                 )
@@ -2863,7 +2842,7 @@ def run_render(
 
                 _execute_ffmpeg(command, stage=stage, progress_callback=direct_progress)
 
-            if config.narration_mode == "voiceover" and (voiceover_track_path is not None or music is not None):
+            if has_video_audio or (config.narration_mode == "voiceover" and (voiceover_track_path is not None or music is not None)):
                 from .render_voiceover import build_duck_envelope, build_voiceover_mux_command
                 video_only_path = temp_output
                 descriptor, mux_name = tempfile.mkstemp(
@@ -2893,8 +2872,10 @@ def run_render(
                     duration_s=plan.duration_s,
                     audio_bitrate=plan.profile.audio_bitrate,
                     duck_expression=duck_expression,
+                    video_audio_path=video_audio_track_path,
+                    video_duck_expression=video_duck_expression,
                 )
-                mux_stage = "Miks lektora i muzyki" if voiceover_track_path is not None and music is not None else "Dodawanie ścieżki audio"
+                mux_stage = "Końcowy miks lektora, dźwięku wideo i muzyki"
                 temp_output = mux_output
                 report_progress(f"{mux_stage} · 0%", max(0, int(plan.total_frames * 0.97)))
                 _execute_ffmpeg(

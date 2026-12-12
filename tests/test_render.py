@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import io
 import json
-from dataclasses import replace
+import math
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
 import wave
+from array import array
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -22,6 +25,8 @@ from photo_inventory.render_voiceover import (
     SpeechWindow,
     build_duck_envelope,
     build_voiceover_mux_command,
+    build_video_audio_track,
+    normalize_video_audio_samples,
     compose_voiceover_track,
     fit_voiceover_timeline,
 )
@@ -639,6 +644,214 @@ class RendererTests(unittest.TestCase):
         self.assertGreater(result["duration_s"], 10)
         self.assertTrue(output.is_file())
 
+    def test_voiceover_after_active_video_waits_for_full_incoming_transition_and_lead(self):
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        config = RenderConfig(
+            include_credits=False, intro_duration_s=0.5, transition_s=0.3,
+            pre_credits_black_s=0.2, outro_duration_s=0.5,
+        )
+        video = RenderScene(
+            1, "300000000001", "", 1.5, self.source / "clip.mp4", "clip.mp4", 160, 90,
+            scene_type="video", clip_start_s=0, clip_end_s=1.5, video_audio="on", has_audio=True,
+        )
+        photo = RenderScene(2, self.ids[0], "Lektor", 3.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+        plan, _scenes, windows, _extensions = fit_voiceover_timeline(
+            [video, photo], profile, config, credits_duration_s=2, credits_line_count=0,
+            speech_durations={2: 0.5}, lead_in_s=0.2, tail_margin_s=0.1,
+        )
+        photo_segment = next(segment for segment in plan.segments if segment.scene is not None and segment.scene.scene_order == 2)
+        incoming_xfade_s = plan.transition_frames / profile.fps
+        self.assertAlmostEqual(windows[0].start_s, photo_segment.start_frame / profile.fps + incoming_xfade_s + 0.2)
+
+    def test_video_audio_final_mux_mixes_three_streams_and_ducks_music_twice(self):
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 10, 48000),), 10, False, 0)
+        voice_duck = build_duck_envelope(
+            [SpeechWindow(1, 2.0, 3.0, self.root / "voice.wav")],
+            duck_level=0.28, fade_down_s=0.45, fade_up_s=0.60,
+        )
+        video_duck = build_duck_envelope(
+            [SpeechWindow(2, 1.0, 4.0, Path())],
+            duck_level=0.45, fade_down_s=0.45, fade_up_s=0.60, merge_gap_s=0,
+        )
+        _command, graph = build_voiceover_mux_command(
+            "ffmpeg", self.root / "silent.mp4", self.root / "mixed.mp4", self.root / "filter.txt",
+            voiceover_path=self.root / "voice.wav", video_audio_path=self.root / "video_audio_track.wav",
+            music=music, config=RenderConfig(video_audio_volume=0.65), duration_s=8.0,
+            audio_bitrate="96k", duck_expression=voice_duck, video_duck_expression=video_duck,
+        )
+        self.assertIn("[2:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS,volume=0.650000,apad,atrim=duration=8.000000000[videoaudio]", graph)
+        self.assertIn(f"[musicbase]volume='{voice_duck}':eval=frame[musicduckvoice]", graph)
+        self.assertIn(f"[musicduckvoice]volume='{video_duck}':eval=frame[musicduckvideo]", graph)
+        self.assertLess(graph.index("[musicbase]volume="), graph.index("[musicduckvoice]volume="))
+        self.assertIn("[voice][videoaudio][musicduckvideo]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[mixed]", graph)
+        self.assertIn("[mixed]alimiter=limit=0.95:level=false[aout]", graph)
+        _single_command, single_graph = build_voiceover_mux_command(
+            "ffmpeg", self.root / "silent.mp4", self.root / "video-only.mp4", self.root / "one.txt",
+            voiceover_path=None, video_audio_path=self.root / "video_audio_track.wav", music=None,
+            config=RenderConfig(), duration_s=8.0, audio_bitrate="96k",
+        )
+        self.assertIn("[videoaudio]alimiter=limit=0.95:level=false[aout]", single_graph)
+        self.assertNotIn("amix=", single_graph)
+
+    def test_parallel_batches_defer_video_audio_to_shared_final_mix_in_both_modes(self):
+        video_id = "300000000001"
+        clip = self.source / "batch-video.mp4"
+        clip.write_bytes(b"synthetic video source")
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            "photo_id": video_id, "relative_path": clip.name, "media_type": "video",
+            "duration_s": 3.0, "width": 160, "height": 90, "has_audio": True,
+        })
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        def write_storyboard(scene_count):
+            scenes = [{
+                "scene_order": index, "scene_type": "video", "photo_id": video_id,
+                "caption": "", "clip_start_s": 0.0, "clip_end_s": 1.5,
+                "duration_s": 1.5, "video_audio": "on",
+            } for index in range(1, scene_count + 1)]
+            scenes.append({
+                "scene_order": scene_count + 1, "scene_type": "photo", "photo_id": self.ids[0],
+                "caption": "Opowiadamy o drodze.", "duration_s": 3.0,
+            })
+            (self.project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA, "title": "Batch audio", "scenes": scenes,
+            }), encoding="utf-8")
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 5.0, 48000),), 5.0, False, 0.0)
+        voice_wav = self.root / "unit-test-voice.wav"
+        with wave.open(str(voice_wav), "wb") as wav:
+            wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(24000)
+            wav.writeframes(array("h", [round(4000 * math.sin(2 * math.pi * 440 * frame / 24000)) for frame in range(12000)]).tobytes())
+        from photo_inventory.tts import PreparedClip
+        extraction_commands = []
+        final_graphs = []
+
+        def fake_extract(command, **_kwargs):
+            extraction_commands.append(command)
+            with wave.open(command[-1], "wb") as wav:
+                wav.setnchannels(2); wav.setsampwidth(2); wav.setframerate(48000)
+                wav.writeframes(array("h", [4096, 4096] * 48000).tobytes())
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        def fake_ffmpeg(command, **_kwargs):
+            if "-filter_complex_script" in command:
+                script = Path(command[command.index("-filter_complex_script") + 1])
+                final_graphs.append((narration_mode, command[:], script.read_text(encoding="utf-8")))
+            Path(command[-1]).write_bytes(b"fake-mp4")
+
+        for narration_mode, batches, scene_count in (
+            ("subtitles", 0, 2), ("voiceover", 0, 2),
+            ("subtitles", 1, 13), ("voiceover", 1, 13),
+        ):
+            write_storyboard(scene_count)
+            config_path = self.root / f"{narration_mode}-{batches}-batches.yaml"
+            config_path.write_text(
+                f"render:\n  narration_mode: {narration_mode}\n  parallel_batches: {batches}\n"
+                "  include_credits: false\n  intro_duration_s: 0.5\n  transition_s: 0.2\n"
+                "  pre_credits_black_s: 0.2\n  outro_duration_s: 0.5\n"
+                "  video_encoder: libx264\n  profiles:\n    draft:\n      width: 320\n      height: 180\n"
+                "      fps: 10\n      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            with (
+                self._mock_binaries(),
+                patch("photo_inventory.render._probe_qsv_encoder", return_value=False),
+                patch("photo_inventory.render._load_audio_tracks", return_value=music),
+                patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_ffmpeg),
+                patch("photo_inventory.render_voiceover.subprocess.run", side_effect=fake_extract),
+                patch("photo_inventory.tts.preflight_tts_clip", return_value=SimpleNamespace(final_cached=False)),
+                patch("photo_inventory.tts.prepare_tts_clip", return_value=PreparedClip(voice_wav, "mock", False, True, 0.5, 24000)),
+            ):
+                result = run_render(
+                    "render-test", project_dir=self.project, config_path=config_path,
+                    music_path=self.root / "music-input", output_path=self.project / f"{narration_mode}-{batches}.mp4",
+                    force=True, stream=io.StringIO(),
+                )
+            self.assertEqual(result["scene_count"], scene_count + 1)
+        self.assertEqual(len(extraction_commands), 30)
+        self.assertEqual(len(final_graphs), 4)
+        for narration_mode, _command, graph in final_graphs:
+            self.assertTrue(any(Path(argument).name == "video_audio_track.wav" for argument in _command))
+            self.assertIn("[1:a:0]aresample=48000", graph)
+            self.assertIn("[musicbase]volume='", graph)
+            self.assertIn(":eval=frame[musicduckvideo]", graph)
+            expected_inputs = 3 if narration_mode == "voiceover" else 2
+            self.assertIn(f"amix=inputs={expected_inputs}:duration=first", graph)
+            if narration_mode == "voiceover":
+                self.assertIn("[1:a:0]", graph)
+                self.assertIn("[voice]", graph)
+            self.assertIn("alimiter=limit=0.95:level=false[aout]", graph)
+
+    def test_video_audio_track_is_float32_stereo_aligned_summed_and_normalized(self):
+        video_path = self.source / "input.mp4"
+        video_path.write_bytes(b"video")
+        first_scene = RenderScene(
+            1, "300000000001", "", 1.0, video_path, "input.mp4", 160, 90,
+            scene_type="video", clip_start_s=0.25, clip_end_s=1.25,
+            video_audio="on", has_audio=True,
+        )
+        second_scene = replace(first_scene, scene_order=2, clip_start_s=1.5, clip_end_s=2.5)
+        segments = [
+            SimpleNamespace(kind="scene", scene=first_scene, start_frame=0, duration_frames=10),
+            SimpleNamespace(kind="scene", scene=second_scene, start_frame=5, duration_frames=10),
+        ]
+        plan = SimpleNamespace(segments=segments, total_frames=20, profile=SimpleNamespace(fps=10))
+        config = RenderConfig(
+            video_audio_fade_s=0.12, video_audio_target_rms_dbfs=-20,
+            video_audio_max_gain_db=12, video_audio_peak_ceiling_dbfs=-1.5,
+            video_audio_min_active_rms_dbfs=-50,
+        )
+        output = self.root / "video_audio_track.wav"
+        extraction_commands = []
+
+        def fake_extract(command, **_kwargs):
+            extraction_commands.append(command)
+            with wave.open(command[-1], "wb") as wav:
+                wav.setnchannels(2); wav.setsampwidth(2); wav.setframerate(48000)
+                wav.writeframes(array("h", [16384, 16384] * 48000).tobytes())
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        track = build_video_audio_track("ffmpeg", plan, config, output, runner=fake_extract)
+        self.assertEqual(track, output)
+        self.assertEqual(len(extraction_commands), 2)
+        self.assertEqual(extraction_commands[0][extraction_commands[0].index("-ss") + 1], "0.250000000")
+        self.assertEqual(extraction_commands[0][extraction_commands[0].index("-t") + 1], "1.000000000")
+        self.assertIn("afade=t=in:st=0:d=0.120000000,afade=t=out:st=0.880000000:d=0.120000000", extraction_commands[0])
+        self.assertFalse((self.root / "video-audio-extract-0000.wav").exists())
+        raw = output.read_bytes()
+        self.assertEqual(raw[:4], b"RIFF")
+        self.assertEqual(raw[8:12], b"WAVE")
+        fmt = struct.unpack("<HHIIHH", raw[20:36])
+        self.assertEqual(fmt, (3, 2, 48000, 384000, 8, 32))
+        self.assertEqual(raw[36:40], b"fact")
+        self.assertEqual(struct.unpack("<I", raw[44:48])[0], 96000)
+        self.assertEqual(raw[48:52], b"data")
+        samples = array("f")
+        samples.frombytes(raw[56:])
+        self.assertEqual(len(samples), 96000 * 2)
+        single = samples[1000 * 2]
+        overlap = samples[25000 * 2]
+        self.assertGreater(single, 0)
+        self.assertAlmostEqual(overlap, 2 * single, delta=1e-5)
+        self.assertLess(overlap, 1.0)
+        silence, silence_gain = normalize_video_audio_samples(
+            array("h", [0] * 200), target_rms_dbfs=-20, max_gain_db=12,
+            peak_ceiling_dbfs=-1.5, min_active_rms_dbfs=-50,
+        )
+        self.assertEqual(silence_gain, 1.0)
+        self.assertTrue(all(sample == 0 for sample in silence))
+        quiet_noise, quiet_gain = normalize_video_audio_samples(
+            array("h", [40, -40] * 100), target_rms_dbfs=-20, max_gain_db=12,
+            peak_ceiling_dbfs=-1.5, min_active_rms_dbfs=-50,
+        )
+        self.assertEqual(quiet_gain, 1.0)
+        self.assertTrue(all(abs(sample) < 0.002 for sample in quiet_noise))
+        active, active_gain = normalize_video_audio_samples(
+            array("h", [1000, -1000] * 100), target_rms_dbfs=-20, max_gain_db=6,
+            peak_ceiling_dbfs=-1.5, min_active_rms_dbfs=-50,
+        )
+        self.assertAlmostEqual(active_gain, 10 ** (6 / 20), places=5)
+        self.assertLessEqual(max(abs(sample) for sample in active), 10 ** (-1.5 / 20) + 1e-5)
+
     def test_voiceover_with_empty_captions_skips_tts_and_mixes_no_duck(self):
         storyboard_path = self.project / "storyboard.json"
         storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
@@ -669,7 +882,7 @@ class RendererTests(unittest.TestCase):
             voiceover_path=None, music=music, config=RenderConfig(), duration_s=3,
             audio_bitrate="96k", duck_expression="",
         )
-        self.assertIn("[musicbase]anull[aout]", graph)
+        self.assertIn("[musicbase]alimiter=limit=0.95:level=false[aout]", graph)
         self.assertNotIn("amix=", graph)
         self.assertNotIn("volume='", graph)
 
@@ -704,7 +917,7 @@ class RendererTests(unittest.TestCase):
                     duck_expression=envelope if include_music else "",
                 )
                 if include_music:
-                    amix = "[voice][ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
+                    amix = "[voice][musicduckvoice]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[mixed]"
                     limiter = "[mixed]alimiter=limit=0.95:level=false[aout]"
                     self.assertIn(amix, graph)
                     self.assertIn(limiter, graph)
@@ -712,7 +925,7 @@ class RendererTests(unittest.TestCase):
                     self.assertIn("afade=t=out", graph)
                     self.assertIn("volume='", graph)
                 else:
-                    self.assertIn("[voice]anull[aout]", graph)
+                    self.assertIn("[voice]alimiter=limit=0.95:level=false[aout]", graph)
                 subprocess.run(command, check=True, timeout=30, capture_output=True)
                 self.assertGreater(output.stat().st_size, 0)
 
@@ -739,13 +952,12 @@ class RendererTests(unittest.TestCase):
         )
         self.assertIn("trim=start=0.400000000:end=2.400000000", graph)
         self.assertIn("split=2[vidbgsrc][vidfgsrc]", graph)
-        self.assertIn(f"[{video_input_index}:a:0]", graph)
-        self.assertIn("amix=inputs=1", graph)
+        self.assertNotIn(f"[{video_input_index}:a:0]", graph)
         command, _ = build_ffmpeg_command(
             "ffmpeg", self.root / "out.mp4", self.root / "filter.txt", plan, assets,
             music=None, config=config, credits_layout=CreditsLayout((), (), 1, 0),
         )
-        self.assertIn("[aout]", command)
+        self.assertIn("-an", command)
 
     def test_video_scenes_allow_disjoint_reuse_and_default_muted_without_captions(self):
         photo_id = "900000000001"
@@ -855,7 +1067,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(config.music_fade_out_s, 3.0)
 
         music = MusicPlan((AudioTrack(self.root / "music.wav", 20, 48000),), 20, False, 0)
-        subtitle_graph = "\\n".join(_build_music_filter_graph(music, (7,), config, plan.duration_s))
+        subtitle_graph = "\n".join(_build_music_filter_graph(music, (7,), config, plan.duration_s))
         voiceover_config = RenderConfig(music_fade_out_s=3.0)
         _command, voiceover_graph = build_voiceover_mux_command(
             "/mock/ffmpeg", self.root / "silent.mp4", self.root / "mixed.mp4", self.root / "filter.txt",
@@ -1599,6 +1811,98 @@ class FfmpegIntegrationTests(unittest.TestCase):
                 ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(output),
             ], check=True, capture_output=True, text=True).stdout)["streams"]
             self.assertEqual([item["codec_type"] for item in streams], ["video", "audio"])
+
+    def test_voiceover_parallel_batches_preserve_video_sine_under_ducked_music(self):
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            self.skipTest("FFmpeg/ffprobe are required for this offline integration test")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            source.mkdir(); project.mkdir()
+            clip = source / "sine-video.mp4"
+            generated = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "color=c=teal:s=320x180:r=10:d=3", "-f", "lavfi", "-i",
+                "sine=frequency=880:sample_rate=48000:duration=3", "-shortest",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(clip),
+            ], capture_output=True, text=True)
+            if generated.returncode:
+                self.skipTest(f"Local FFmpeg lacks required source/codec components: {generated.stderr[-500:]}")
+            music = root / "music.wav"
+            generated_music = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                "sine=frequency=220:sample_rate=48000:duration=8", "-ac", "2", "-c:a", "pcm_s16le", "-y", str(music),
+            ], capture_output=True, text=True)
+            if generated_music.returncode:
+                self.skipTest(f"Local FFmpeg lacks WAV/audio filter components: {generated_music.stderr[-500:]}")
+            video_id, photo_id = "400000000001", "400000000002"
+            photo = source / "narration.jpg"
+            _write_jpeg(photo, size=(320, 180))
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA, "project_id": "video-audio-batch",
+                "source_root": str(source),
+                "photos": [
+                    {"photo_id": video_id, "relative_path": clip.name, "media_type": "video",
+                     "duration_s": 3.0, "width": 320, "height": 180, "has_audio": True},
+                    {"photo_id": photo_id, "relative_path": photo.name},
+                ],
+            }), encoding="utf-8")
+            scenes = [{
+                "scene_order": index, "scene_type": "video", "photo_id": video_id, "caption": "",
+                "clip_start_s": 0.0, "clip_end_s": 1.5, "duration_s": 1.5, "video_audio": "on",
+            } for index in range(1, 14)]
+            scenes.append({
+                "scene_order": 14, "scene_type": "photo", "photo_id": photo_id,
+                "caption": "Na końcu opowiadamy o drodze.", "duration_s": 3.0,
+            })
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA, "title": "Video audio batch", "scenes": scenes,
+            }), encoding="utf-8")
+            config = root / "render.yaml"
+            config.write_text(
+                "render:\n  narration_mode: voiceover\n  parallel_batches: 1\n"
+                "  include_credits: false\n  intro_duration_s: 0.5\n  transition_s: 0.2\n"
+                "  pre_credits_black_s: 0.2\n  outro_duration_s: 0.5\n  video_encoder: libx264\n"
+                "  profiles:\n    draft:\n      width: 320\n      height: 180\n"
+                "      fps: 10\n      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            voice_wav = root / "mock-voice.wav"
+            with wave.open(str(voice_wav), "wb") as wav:
+                wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(24000)
+                wav.writeframes(array("h", [round(5000 * math.sin(2 * math.pi * 440 * frame / 24000)) for frame in range(12000)]).tobytes())
+            from photo_inventory.tts import PreparedClip
+            def fake_prepare_tts_clip(*_args, **_kwargs):
+                return PreparedClip(voice_wav, "offline-voice", False, True, 0.5, 24000)
+            output = project / "voiceover-batch.mp4"
+            with patch("photo_inventory.tts.prepare_tts_clip", side_effect=fake_prepare_tts_clip):
+                run_render("video-audio-batch", project_dir=project, config_path=config,
+                           output_path=output, music_path=music)
+            probe = subprocess.run([
+                ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(output),
+            ], check=True, capture_output=True, text=True)
+            streams = json.loads(probe.stdout)["streams"]
+            self.assertIn("audio", [stream["codec_type"] for stream in streams])
+            decoded = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(output), "-map", "0:a:0",
+                "-ar", "48000", "-ac", "2", "-f", "s16le", "-",
+            ], check=True, capture_output=True)
+            samples = array("h")
+            samples.frombytes(decoded.stdout)
+            self.assertGreater(len(samples), 48000 * 2 * 4)
+            start_frame, frame_count = 48_000, 48_000
+            mono = [samples[frame * 2] / 32768.0 for frame in range(start_frame, start_frame + frame_count)]
+            rms = math.sqrt(sum(sample * sample for sample in mono) / len(mono))
+            self.assertGreater(rms, 0.005)
+            omega = 2 * math.pi * 880 / 48_000
+            coefficient = 2 * math.cos(omega)
+            q0 = q1 = q2 = 0.0
+            for sample in mono:
+                q0 = coefficient * q1 - q2 + sample
+                q2, q1 = q1, q0
+            amplitude = math.sqrt(q1 * q1 + q2 * q2 - coefficient * q1 * q2) * 2 / frame_count
+            self.assertGreater(amplitude, 0.005)
 
     def test_mixed_title_card_voiceover_music_real_ffmpeg_smoke(self):
         with tempfile.TemporaryDirectory() as temporary:
