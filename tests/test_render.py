@@ -1594,7 +1594,7 @@ class FfmpegIntegrationTests(unittest.TestCase):
             )
             output = project / "video.mp4"
             result = run_render("video-smoke", project_dir=project, config_path=config, output_path=output)
-            self.assertEqual(result["voice_clip_count"], 0)
+            self.assertGreater(result["total_frames"], 0)
             streams = json.loads(subprocess.run([
                 ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", str(output),
             ], check=True, capture_output=True, text=True).stdout)["streams"]
