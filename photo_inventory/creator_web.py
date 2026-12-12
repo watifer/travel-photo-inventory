@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 import webbrowser
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -171,6 +172,7 @@ class CreatorApp:
         self.jobs: dict[str, dict[str, Any]] = {}
         self._jobs_lock = threading.RLock()
         self.active_project_jobs: dict[str, str] = {}
+        self.active_render_jobs: set[str] = set()
         self.project_mutation_locks: dict[str, threading.RLock] = {}
         self.last_rendered_outputs: dict[str, str] = {}
 
@@ -511,7 +513,7 @@ class CreatorApp:
             try:
                 storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
                 scenes = storyboard.get("scenes", []) if isinstance(storyboard, dict) else []
-                supplied = [scene.get("photo_id") for scene in scenes if isinstance(scene, dict)]
+                supplied = [scene.get("photo_id") for scene in scenes if isinstance(scene, dict) and scene.get("scene_type", "photo") != "title_card"]
             except (OSError, ValueError, json.JSONDecodeError):
                 supplied = []
         return {
@@ -703,24 +705,36 @@ class CreatorApp:
         except ValueError:
             pass
         old_scenes = old.get("scenes", []) if isinstance(old, dict) else []
-        old_ids = [scene.get("photo_id") for scene in old_scenes if isinstance(scene, dict)] if isinstance(old_scenes, list) else []
+        old_ids = [scene.get("photo_id") for scene in old_scenes if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)] if isinstance(old_scenes, list) else []
         preexisting_duplicates = {photo_id for photo_id in old_ids if old_ids.count(photo_id) > 1}
         seen = set()
         cleaned = []
         for index, scene in enumerate(scenes, start=1):
-            if not isinstance(scene, dict) or scene.get("photo_id") not in by_id:
-                raise ValueError("Każda scena musi wskazywać zdjęcie z tego projektu.")
-            photo_id = scene["photo_id"]
-            if photo_id in seen and not allow_duplicates and photo_id not in preexisting_duplicates:
-                raise ValueError("Każda scena musi wskazywać inne zdjęcie z tego projektu, chyba że powtórzenie zostało wybrane jawnie.")
-            seen.add(photo_id)
+            if not isinstance(scene, dict):
+                raise ValueError("Nieprawidłowa scena.")
+            scene_type = scene.get("scene_type", "photo")
+            if scene_type not in {"photo", "title_card"}:
+                raise ValueError("Nieznany typ sceny.")
+            photo_id = scene.get("photo_id")
+            if scene_type == "title_card":
+                if photo_id is not None:
+                    raise ValueError("Plansza musi mieć photo_id: null.")
+                duration = scene.get("duration_s", 2.5)
+                minimum, maximum = 0.5, 120
+            else:
+                if photo_id not in by_id:
+                    raise ValueError("Każda scena ze zdjęciem musi wskazywać zdjęcie z tego projektu.")
+                if photo_id in seen and not allow_duplicates and photo_id not in preexisting_duplicates:
+                    raise ValueError("Każda scena musi wskazywać inne zdjęcie z tego projektu, chyba że powtórzenie zostało wybrane jawnie.")
+                seen.add(photo_id)
+                duration = scene.get("duration_s", 5.0)
+                minimum, maximum = 2, 12
             caption = scene.get("caption", "")
-            duration = scene.get("duration_s", 5.0)
             if not isinstance(caption, str) or len(caption) > 500:
                 raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 2 <= float(duration) <= 12:
-                raise ValueError("Czas zdjęcia musi mieścić się w zakresie 2–12 sekund.")
-            cleaned.append({"scene_order": index, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []})
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not minimum <= float(duration) <= maximum:
+                raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
+            cleaned.append({"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []})
         saved_state = self._state(folder)
         title = storyboard.get("title") or saved_state.get("title") or saved_state.get("project_name") or project_id
         if not isinstance(title, str) or len(title) > 140:
@@ -754,10 +768,13 @@ class CreatorApp:
             if not isinstance(title, str) or not title.strip() or len(title) > 140:
                 raise ValueError("Tytuł filmu musi mieć od 1 do 140 znaków.")
             storyboard["title"] = title.strip()
-        elif action == "add":
-            photo_id = operation.get("photo_id")
+        elif action in {"add", "add-title-card"}:
             position = max(0, min(len(scenes), int(index) + 1 if isinstance(index, int) else len(scenes)))
-            scenes.insert(position, {"photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": 4.0, "facts_used": [], "uncertain": False})
+            if action == "add-title-card":
+                scenes.insert(position, {"scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 2.5, "facts_used": [], "uncertain": False})
+            else:
+                photo_id = operation.get("photo_id")
+                scenes.insert(position, {"scene_type": "photo", "photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": 4.0, "facts_used": [], "uncertain": False})
         else:
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(scenes):
                 raise ValueError("Nieprawidłowa scena.")
@@ -768,6 +785,8 @@ class CreatorApp:
                 if 0 <= target < len(scenes):
                     scenes[index], scenes[target] = scenes[target], scenes[index]
             elif action == "replace":
+                if scenes[index].get("scene_type", "photo") != "photo":
+                    raise ValueError("Planszy nie można podmienić zdjęciem.")
                 scenes[index]["photo_id"] = operation.get("photo_id")
             elif action == "update":
                 if "caption" in operation:
@@ -931,7 +950,7 @@ class CreatorApp:
                 message = message.replace(credential, "[ukryty klucz]")
         return message
 
-    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None) -> str:
+    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None, job_type: str | None = None) -> str:
         job_id = secrets.token_urlsafe(15)
         project_lock = self._project_lock(project_id) if project_id else None
         if project_lock:
@@ -940,7 +959,9 @@ class CreatorApp:
             with self._jobs_lock:
                 if project_id and project_id in self.active_project_jobs:
                     raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
-                self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time()}
+                self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time(), "kind": job_type}
+                if job_type == "render":
+                    self.active_render_jobs.add(job_id)
                 if project_id:
                     self.active_project_jobs[project_id] = job_id
         finally:
@@ -976,10 +997,10 @@ class CreatorApp:
                 with self._jobs_lock:
                     self.jobs[job_id].update({"status": "done", "message": "Gotowe.", "progress": 100, "result": result})
             finally:
-                if project_id:
-                    with self._jobs_lock:
-                        if self.active_project_jobs.get(project_id) == job_id:
-                            self.active_project_jobs.pop(project_id, None)
+                with self._jobs_lock:
+                    self.active_render_jobs.discard(job_id)
+                    if project_id and self.active_project_jobs.get(project_id) == job_id:
+                        self.active_project_jobs.pop(project_id, None)
 
         threading.Thread(target=worker, name=f"creator-{label[:20]}", daemon=True).start()
         return job_id
@@ -1111,7 +1132,7 @@ class CreatorApp:
                             current_scenes = current_storyboard.get("scenes", []) if isinstance(current_storyboard, dict) else []
                             active_ids = list(dict.fromkeys(
                                 scene.get("photo_id") for scene in current_scenes
-                                if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)
+                                if isinstance(scene, dict) and scene.get("scene_type", "photo") != "title_card" and isinstance(scene.get("photo_id"), str)
                             ))
                         except (OSError, ValueError, json.JSONDecodeError):
                             active_ids = []
@@ -1187,7 +1208,7 @@ class CreatorApp:
                 self.last_rendered_outputs[project_id] = path.name
                 self._write_text_atomic(folder / ".creator_last_output", path.name)
                 return {"output_name": path.name, "size_bytes": path.stat().st_size, "duration_s": result["duration_s"]}
-            return self._start_job("Przygotowuję render filmu…", do_render, project_id=project_id)
+            return self._start_job("Przygotowuję render filmu…", do_render, project_id=project_id, job_type="render")
 
 
     def start_models_job(self) -> str:
@@ -1440,6 +1461,11 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             try:
                 data = self.body()
                 if path == "/api/tts/preview":
+                    with app._jobs_lock:
+                        render_active = bool(app.active_render_jobs)
+                    if render_active:
+                        self.json_response(HTTPStatus.CONFLICT, {"error": "Trwa generowanie filmu — odsłuch próbki jest tymczasowo zablokowany."})
+                        return
                     self.send_bytes(200, app.tts_preview(data), "audio/wav")
                     return
                 if path == "/api/projects":

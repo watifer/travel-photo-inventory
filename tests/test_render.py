@@ -48,6 +48,7 @@ from photo_inventory.render import (
     RenderScene,
     AudioTrack,
     MusicPlan,
+    _build_music_filter_graph,
     _credit_duration,
     _credit_font_size,
     _credit_lead_gap,
@@ -56,6 +57,8 @@ from photo_inventory.render import (
     _combine_batch_plans,
     _forced_fade_indices,
     _pace_transition_seconds,
+    _load_project,
+    render_title_card_png,
     _split_render_plan,
     build_timeline_plan,
     inspect_image,
@@ -181,6 +184,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.last_scene_fade_out_s, 2.0)
         self.assertEqual(defaults.pre_credits_black_s, 1.0)
         self.assertEqual(defaults.outro_duration_s, 3.0)
+        self.assertEqual(defaults.music_fade_out_s, 3.0)
+
+        linked_fade_config = self.root / "linked-fade.yaml"
+        linked_fade_config.write_text("render:\n  outro_duration_s: 4.2\n", encoding="utf-8")
+        linked_settings, _profiles, _config_dir = load_render_config(linked_fade_config)
+        self.assertEqual(linked_settings.music_fade_out_s, 4.2)
 
         transition_config = self.root / "transitions.yaml"
         transition_config.write_text(
@@ -263,12 +272,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(plan.transition_frames, 30)
         self.assertEqual(len(plan.transitions), 6)
         self.assertEqual([item.offset_frame for item in plan.transitions], [90, 120, 240, 390, 420, 600])
-        self.assertEqual(plan.total_frames, 690)
+        self.assertEqual(plan.total_frames, 720)
         self.assertEqual(
             sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
             plan.total_frames,
         )
-        self.assertEqual(plan.duration_s, 23.0)
+        self.assertEqual(plan.duration_s, 24.0)
         self.assertEqual(plan.credits_line_count, 7)
         self.assertEqual(plan.segments[1].kind, "opening_black")
         self.assertEqual(plan.segments[1].duration_frames / profile.fps, 1.0)
@@ -433,9 +442,13 @@ class RendererTests(unittest.TestCase):
         config, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
 
         self.assertGreater(_credit_font_size("heading", 1.0), _credit_font_size("body", 1.0))
-        self.assertGreater(_credit_row_gap("heading", 44), _credit_row_gap("body", 30))
+        heading_under_gap = _credit_row_gap("heading", 44)
+        regular_line_gap = _credit_row_gap("body", 30)
+        next_section_gap = _credit_lead_gap("heading", "body", 44)
+        self.assertGreater(regular_line_gap, heading_under_gap)
+        self.assertAlmostEqual(heading_under_gap / regular_line_gap, 0.56, delta=0.05)
+        self.assertAlmostEqual((next_section_gap + regular_line_gap) / regular_line_gap, 1.95, delta=0.1)
         self.assertGreater(_credit_lead_gap("heading", "year", 44), _credit_row_gap("year", 27))
-        self.assertEqual(_credit_lead_gap("heading", "body", 44), 0)
         short_time = _credit_duration(short_layout, config, width=1920, height=1080)
         long_time = _credit_duration(long_layout, config, width=1920, height=1080)
         speed_1080 = config.credits_scroll_px_per_s
@@ -755,6 +768,30 @@ class RendererTests(unittest.TestCase):
         self.assertIn("old diagnostic 4", message)
         self.assertIn("[Parsed_xfade_66] The inputs needs to be a constant frame rate", message)
         self.assertIn("tail diagnostic 13", message)
+
+    def test_outro_has_full_configured_exposure_after_incoming_transition_and_music_fades_in_last_three_seconds(self):
+        profile = RenderProfile("draft", 320, 180, 30, "superfast", 25, "192k")
+        config = RenderConfig(transition_s=0.8, outro_duration_s=3.0, music_fade_out_s=3.0)
+        plan = build_timeline_plan(
+            [RenderScene(1, self.ids[0], "Początek", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)],
+            profile, config, credits_duration_s=6.0,
+        )
+        end = next(segment for segment in plan.segments if segment.kind == "end")
+        self.assertEqual(end.duration_frames - plan.transition_frames, round(3.0 * profile.fps))
+        self.assertEqual(config.music_fade_out_s, 3.0)
+
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 20, 48000),), 20, False, 0)
+        subtitle_graph = "\\n".join(_build_music_filter_graph(music, (7,), config, plan.duration_s))
+        voiceover_config = RenderConfig(music_fade_out_s=3.0)
+        _command, voiceover_graph = build_voiceover_mux_command(
+            "/mock/ffmpeg", self.root / "silent.mp4", self.root / "mixed.mp4", self.root / "filter.txt",
+            voiceover_path=None, music=music, config=voiceover_config, duration_s=plan.duration_s,
+            audio_bitrate="96k",
+        )
+        expected_start = plan.duration_s - 3.0
+        fade = f"afade=t=out:st={expected_start:.9f}:d=3.000000"
+        self.assertIn(fade, subtitle_graph)
+        self.assertIn(fade, voiceover_graph)
 
     def test_packaged_batches_conserve_frames_and_absorb_short_black_boundaries(self):
         profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
@@ -1135,6 +1172,102 @@ class RendererTests(unittest.TestCase):
         self.assertIn("19.50 s", output.getvalue())
 
 
+    def test_title_cards_load_with_legacy_defaults_and_render_static_black_fades(self):
+        storyboard_path = self.project / "storyboard.json"
+        old_doc = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        self.assertNotIn("scene_type", old_doc["scenes"][0])
+        _photos, legacy_scenes, _root, _title = _load_project("render-test", self.project)
+        self.assertEqual([scene["scene_type"] for scene in legacy_scenes], ["photo", "photo"])
+        old_doc["scenes"] = [
+            {"scene_order": 1, "scene_type": "title_card", "photo_id": None, "caption": "Dzień drugi\nW góry!"},
+            {"scene_order": 2, "scene_type": "title_card", "photo_id": None, "caption": ""},
+            {"scene_order": 3, "photo_id": self.ids[0], "caption": "Zdjęcie", "duration_s": 4.0},
+        ]
+        storyboard_path.write_text(json.dumps(old_doc), encoding="utf-8")
+        _photos, scenes, _root, _title = _load_project("render-test", self.project)
+        self.assertEqual([scene["scene_type"] for scene in scenes], ["title_card", "title_card", "photo"])
+        self.assertEqual([scene["duration_s"] for scene in scenes[:2]], [2.5, 2.5])
+        profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
+        model_scenes = [
+            RenderScene(index, None if card else self.ids[0], text, duration, None if card else self.source / "day 1.jpg", "Plansza" if card else "day 1.jpg", 0 if card else 80, 0 if card else 40, "title_card" if card else "photo")
+            for index, card, text, duration in [(1, True, "Rozdział", 2.5), (2, True, "", 2.5), (3, False, "Foto", 4.0)]
+        ]
+        config = RenderConfig(transitions=("smoothleft", "smoothright"))
+        plan = build_timeline_plan(model_scenes, profile, config, credits_duration_s=6.0)
+        self.assertGreater(plan.segments[2].duration_frames, plan.transition_frames)
+        self.assertEqual(plan.segments[2].scene.scene_type, "title_card")
+        self.assertTrue({1, 2}.issubset(_forced_fade_indices(plan)))
+        credits_layout = layout_credits("title", CreditsData(None, None, ()), width=320, font_path=_font_path())
+        assets = [SegmentAsset(self.source / "dummy.png", self.source / "dummy-credits.png") if segment.kind == "credits" else SegmentAsset(self.source / "dummy.png") for segment in plan.segments]
+        graph = _build_filter_graph(
+            plan, assets,
+            input_indexes=[(index, index + 20) if segment.kind == "credits" else (index,) for index, segment in enumerate(plan.segments)], audio_indexes=(), music=None,
+            config=config, credits_layout=credits_layout,
+        )
+        command, _graph = build_ffmpeg_command("/mock/ffmpeg", self.root / "out.mp4", self.root / "filters.txt", plan, assets, music=None, config=config, credits_layout=credits_layout)
+        title_segment_index = next(i for i, segment in enumerate(plan.segments) if segment.scene and segment.scene.scene_type == "title_card")
+        title_input_number = sum(1 + (assets[i].secondary is not None) for i in range(title_segment_index))
+        input_positions = [i for i, argument in enumerate(command) if argument == "-i"]
+        card_input_position = input_positions[title_input_number]
+        self.assertEqual(command[card_input_position - 4:card_input_position], ["-loop", "1", "-framerate", "24"])
+        self.assertEqual(graph.count("xfade=transition=fade"), 5)
+        self.assertIn("xfade=transition=smoothleft", graph)  # unrelated credits/outro transitions retain configured style
+        with tempfile.TemporaryDirectory() as temporary:
+            titled, blank = Path(temporary) / "title.png", Path(temporary) / "blank.png"
+            render_title_card_png("Rozdział\nPrzygody", titled, width=320, height=180, font_path=_font_path())
+            render_title_card_png("", blank, width=320, height=180, font_path=_font_path())
+            with Image.open(blank) as image:
+                self.assertEqual(image.convert("RGB").getpixel((160, 90)), (0, 0, 0))
+            with Image.open(titled) as image:
+                gray = image.convert("L")
+                self.assertIsNotNone(gray.getbbox())
+
+    def test_title_card_never_receives_tts_window_and_following_photo_stays_timed(self):
+        profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
+        scenes = [
+            RenderScene(1, None, "Tytuł", 2.5, None, "Plansza", 0, 0, "title_card"),
+            RenderScene(2, None, "Pauza", 2.5, None, "Plansza", 0, 0, "title_card"),
+            RenderScene(3, self.ids[0], "Czytany podpis", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+        ]
+        plan, _adjusted, windows, _extensions = fit_voiceover_timeline(
+            scenes, profile, RenderConfig(), credits_duration_s=6.0, credits_line_count=0,
+            speech_durations={1: 3.0, 2: 4.0, 3: 0.5}, lead_in_s=0.3, tail_margin_s=0.2,
+        )
+        self.assertEqual([window.scene_order for window in windows], [3])
+        card1, card2, photo = [segment for segment in plan.segments if segment.kind == "scene"]
+        self.assertLess(photo.start_frame / profile.fps, windows[0].start_s)
+        self.assertAlmostEqual(windows[0].start_s, photo.start_frame / profile.fps + max(0.3, plan.transition_frames / profile.fps / 2))
+        self.assertEqual(_extensions, [])
+
+
+    def test_voiceover_ignores_title_cards_and_keeps_title_text_with_music(self):
+        storyboard_path = self.project / "storyboard.json"
+        storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
+        storyboard["scenes"] = [
+            {"scene_order": 1, "photo_id": self.ids[0], "caption": "", "duration_s": 2.5},
+            {"scene_order": 2, "scene_type": "title_card", "photo_id": None, "caption": "Nowy rozdział", "duration_s": 2.5},
+            {"scene_order": 3, "scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 2.5},
+            {"scene_order": 4, "photo_id": self.ids[1], "caption": "", "duration_s": 2.5},
+        ]
+        storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        config_path = self.root / "voiceover-title-cards.yaml"
+        config_path.write_text(
+            "render:\n  narration_mode: voiceover\n  include_credits: false\n  intro_duration_s: 1\n  transition_s: 0.2\n  outro_duration_s: 1\n"
+            "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 25\n      preset: superfast\n      crf: 25\n      audio_bitrate: 96k\n",
+            encoding="utf-8",
+        )
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 30, 48000),), 30, False, 0)
+        def fake_execute(command, **_kwargs):
+            Path(command[-1]).write_bytes(b"synthetic-mp4")
+        output = self.project / "voiceover-title-cards.mp4"
+        with self._mock_binaries(), patch("photo_inventory.render._load_audio_tracks", return_value=music), patch("photo_inventory.render._execute_ffmpeg", side_effect=fake_execute), patch("photo_inventory.render.render_title_card_png", wraps=render_title_card_png) as paint, patch("photo_inventory.tts.prepare_tts_clip") as synth:
+            result = run_render("render-test", project_dir=self.project, config_path=config_path, output_path=output, music_path=self.root / "music.wav", force=True, stream=io.StringIO())
+        synth.assert_not_called()
+        self.assertFalse((self.project / "tts_cache").exists())
+        self.assertEqual(paint.call_count, 2)
+        self.assertTrue(Path(result["output"]).is_file())
+
+
 @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg not installed")
 class ZoompanIntegrationTests(unittest.TestCase):
     def test_single_still_zoompan_emits_all_frames_and_trim_boundaries_stay_contiguous(self):
@@ -1344,6 +1477,47 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertEqual(int(stream["nb_read_frames"]), result["total_frames"])
             self.assertEqual(stream["r_frame_rate"], "10/1")
             self.assertAlmostEqual(float(stream["duration"]), result["total_frames"] / 10, delta=1e-6)
+
+
+
+    def test_mixed_title_card_voiceover_music_real_ffmpeg_smoke(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            source.mkdir(); project.mkdir()
+            _write_jpeg(source / "first.jpg", size=(64, 36))
+            _write_jpeg(source / "last.jpg", size=(36, 64))
+            photo_ids = ["200000000001", "200000000002"]
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA, "project_id": "title-card-smoke", "source_root": str(source),
+                "photos": [{"photo_id": photo_ids[0], "relative_path": "first.jpg"}, {"photo_id": photo_ids[1], "relative_path": "last.jpg"}],
+            }), encoding="utf-8")
+            scenes = [
+                {"scene_order": 1, "photo_id": photo_ids[0], "caption": "", "duration_s": 1.2},
+                {"scene_order": 2, "scene_type": "title_card", "photo_id": None, "caption": "Nowy rozdział", "duration_s": 1.2},
+                {"scene_order": 3, "scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 1.2},
+                {"scene_order": 4, "photo_id": photo_ids[1], "caption": "", "duration_s": 1.2},
+            ]
+            (project / "storyboard.json").write_text(json.dumps({"schema_version": STORYBOARD_SCHEMA, "title": "Smoke test", "scenes": scenes}), encoding="utf-8")
+            music = root / "music.wav"
+            with wave.open(str(music), "wb") as audio:
+                audio.setnchannels(1); audio.setsampwidth(2); audio.setframerate(48000)
+                audio.writeframes(b"\0\0" * (48000 * 8))
+            config = root / "render.yaml"
+            config.write_text(
+                "render:\n  narration_mode: voiceover\n  include_credits: false\n  intro_duration_s: 0.5\n  transition_s: 0.2\n  pre_credits_black_s: 0.2\n  outro_duration_s: 0.5\n  first_scene_fade_in_s: 0.2\n  last_scene_fade_out_s: 0.2\n"
+                "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 10\n      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "mixed.mp4"
+            result = run_render("title-card-smoke", project_dir=project, config_path=config, output_path=output, music_path=music)
+            probe = subprocess.run([shutil.which("ffprobe"), "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(output)], check=True, capture_output=True, text=True)
+            streams = json.loads(probe.stdout)["streams"]
+            self.assertIn("video", [stream["codec_type"] for stream in streams])
+            self.assertIn("audio", [stream["codec_type"] for stream in streams])
+            # The end-card clip includes one incoming xfade in addition to its
+            # full 0.5 s readable exposure (0.2 s transition + 0.5 s outro).
+            self.assertAlmostEqual(result["duration_s"], 6.4, places=6)
 
 
 if __name__ == "__main__":

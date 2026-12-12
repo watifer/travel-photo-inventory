@@ -23,6 +23,7 @@ from photo_inventory.ai.pipeline import (
     VISION_NOTES_SCHEMA,
     FilmFacts,
     _story_prompt,
+    _validate_storyboard,
     api_metadata,
     run_concepts,
     run_describe,
@@ -1212,6 +1213,24 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertIn("vision_model", message)
                 self.assertIn("HTTP 429", message)
                 self.assertNotIn("TOPSECRET", message)
+
+    def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
+        photo_id = "0123456789ab"
+        response = {"title": "Podróż", "scenes": [
+            {"scene_order": 1, "scene_type": "title_card", "photo_id": None, "caption": "Nowy dzień"},
+            {"scene_order": 2, "photo_id": photo_id, "caption": "Widok", "duration_s": 4.0, "uncertain": False, "facts_used": []},
+            {"scene_order": 3, "scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 2.5, "uncertain": False, "facts_used": []},
+        ]}
+        result = _validate_storyboard(response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=5)
+        self.assertEqual([item["scene_type"] for item in result["scenes"]], ["title_card", "photo", "title_card"])
+        self.assertIsNone(result["scenes"][0]["photo_id"])
+        facts = FilmFacts("", frozenset(), None, None)
+        existing = {"scenes": [response["scenes"][0], response["scenes"][2]]}
+        prompt = _story_prompt("wyjazd", "ciepły", facts, [], min_scenes=1, max_scenes=5, pace="standard", feedback="zachowaj", existing_storyboard=existing, moments={}, ordering_mode="auto", focus_person=None, narrator_mode="auto", narrator_voice="", participants="", narration_mode="voiceover")
+        self.assertIn("0–4 czarne plansze", prompt)
+        self.assertIn("nigdy nie jest czytana przez lektora", prompt)
+        self.assertIn("Ręczne plansze użytkownika", prompt)
+        self.assertIn("Nowy dzień", prompt)
 
 
 if __name__ == "__main__":

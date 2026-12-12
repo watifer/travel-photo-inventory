@@ -19,7 +19,7 @@ from typing import Any, Callable, Protocol
 from .ai.client import AiError, call_with_retry, http_status_code
 from .ai.config import load_api_key
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 DEFAULT_SAMPLE_RATE = 24_000
 VOICE_PRESETS = {
     "marek": {"label": "Marek (głęboki, dokumentalny)", "gemini_voice": "Charon"},
@@ -179,6 +179,17 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
         retry_initial_delay_s=number("retry_initial_delay_s", 0.5, 0.01, 30.0),
         retry_max_delay_s=number("retry_max_delay_s", 4.0, 0.01, 120.0),
     )
+
+
+def is_spoken_scene(scene: Any) -> bool:
+    """Return whether a storyboard scene represents spoken photo narration."""
+    if isinstance(scene, dict):
+        scene_type = scene.get("scene_type", "photo")
+        caption = scene.get("caption", "")
+    else:
+        scene_type = getattr(scene, "scene_type", "photo")
+        caption = getattr(scene, "caption", "")
+    return scene_type != "title_card" and isinstance(caption, str) and bool(caption.strip())
 
 
 def normalize_text(text: str) -> str:
@@ -519,7 +530,7 @@ class GeminiTTSBackend:
         response = call_with_retry(
             lambda: self.client.models.generate_content(
                 model=model,
-                contents="Przeczytaj po polsku naturalnym, spokojnym głosem lektora podróżniczego: " + normalize_text(text),
+                contents=normalize_text(text),
                 config=generation_config,
             ),
             max_retries=self.max_retries,

@@ -306,6 +306,20 @@
         background: #e8ebee;
         border-radius: 8px;
       }
+      .title-card-thumb {
+        width: 155px;
+        height: 125px;
+        border-radius: 8px;
+        background: #050607;
+        color: #f2eee4;
+        display: grid;
+        place-items: center;
+        text-align: center;
+        padding: 12px;
+        box-sizing: border-box;
+        font-size: .9rem;
+        letter-spacing: .04em;
+      }
       .scene-actions {
         display: flex;
         gap: 6px;
@@ -548,7 +562,8 @@
         .scene-card {
           grid-template-columns: 1fr;
         }
-        .scene-thumb {
+        .scene-thumb,
+        .title-card-thumb {
           width: 100%;
           height: 190px;
         }
@@ -1358,6 +1373,50 @@
         const analysisComplete =
           pending === 0 && completed >= Number(project.selected_count || 0);
         const busy = !!project.busy || sceneEditInFlight;
+        if (busy) {
+          const audio = $("voicePreviewAudio");
+          audio.pause();
+          audio.currentTime = 0;
+          audio.removeAttribute("src");
+          audio.load();
+          audio.classList.add("hidden");
+          voicePreviewDataUrl = null;
+          $("voicePreviewStatus").textContent = "";
+        }
+        document
+          .querySelectorAll(
+            "#workspace button,#workspace input,#workspace select,#workspace textarea,#workspace audio,#workspace a,#workspace summary,#settingsBtn,#settingsModal button,#settingsModal input,#settingsModal select,#settingsModal textarea",
+          )
+          .forEach((el) => {
+            if (busy) {
+              if (!el.dataset.busyLockState) {
+                el.dataset.busyLockState = JSON.stringify({
+                  disabled: "disabled" in el ? el.disabled : null,
+                  ariaDisabled: el.getAttribute("aria-disabled"),
+                  tabIndex: el.getAttribute("tabindex"),
+                  pointerEvents: el.style.pointerEvents,
+                  inert: el.inert,
+                });
+              }
+              if ("disabled" in el) el.disabled = true;
+              else {
+                el.setAttribute("aria-disabled", "true");
+                el.tabIndex = -1;
+                el.style.pointerEvents = "none";
+                el.inert = true;
+              }
+            } else if (el.dataset.busyLockState) {
+              const previous = JSON.parse(el.dataset.busyLockState);
+              if (previous.disabled !== null) el.disabled = previous.disabled;
+              if (previous.ariaDisabled === null) el.removeAttribute("aria-disabled");
+              else el.setAttribute("aria-disabled", previous.ariaDisabled);
+              if (previous.tabIndex === null) el.removeAttribute("tabindex");
+              else el.setAttribute("tabindex", previous.tabIndex);
+              el.style.pointerEvents = previous.pointerEvents;
+              el.inert = previous.inert;
+              delete el.dataset.busyLockState;
+            }
+          });
         $("prepareBtn").classList.toggle("hidden", hasConcepts || resumeNeeded);
         $("resumeAnalysisBtn").classList.toggle(
           "hidden",
@@ -1763,6 +1822,7 @@
             voice_id: $("voiceId").value,
             voice_speed: $("voiceSpeed").value,
           });
+          if (project?.busy) return;
           voicePreviewDataUrl = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
@@ -1777,7 +1837,7 @@
         } catch (error) {
           status.textContent = error.message || "Nie udało się przygotować próbki.";
         } finally {
-          button.disabled = false;
+          button.disabled = !!project?.busy;
         }
       };
       async function persistProjectSettings() {
@@ -1909,6 +1969,7 @@
             bar.classList.remove("indeterminate");
             bar.style.width = "100%";
             await refreshProject();
+            project.busy = false;
             syncActions();
             if (button.id === "regenConcepts") {
               project.state.selected_concept = null;
@@ -1943,6 +2004,7 @@
             button.disabled = false;
             bar.classList.remove("indeterminate");
             await refreshProject();
+            project.busy = false;
             syncActions();
             if (
               button.id === "prepareBtn" ||
@@ -2157,89 +2219,92 @@
       function renderEditor(storyboard) {
         if (!storyboard?.scenes) return;
         if (step2Mode === "editor") $("editor").classList.remove("hidden");
-        $("storyboardTitle").value =
-          storyboard.title || project.state.title || "";
+        $("storyboardTitle").value = storyboard.title || project.state.title || "";
         $("scenes").replaceChildren();
         let total = 0;
+        let titleCards = 0;
         storyboard.scenes.forEach((scene, i) => {
-          total += Number(scene.duration_s) || 0;
+          const isTitleCard = (scene.scene_type || "photo") === "title_card";
+          if (isTitleCard) titleCards += 1;
+          total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
           const card = document.createElement("article");
-          card.className = "scene-card";
+          card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "");
           card.dataset.sceneIndex = String(i);
-          const img = document.createElement("img");
-          img.className = "scene-thumb";
-          setImage(
-            img,
-            "/api/projects/" +
-              encodeURIComponent(project.project_id) +
-              "/preview/" +
-              encodeURIComponent(scene.photo_id),
-          );
-          img.alt = "Zdjęcie sceny " + (i + 1);
-          img.title = "Kliknij, aby powiększyć zdjęcie";
-          img.style.cursor = "zoom-in";
-          img.onclick = () => openLightbox(scene.photo_id, i + 1);
+          let visual;
+          if (isTitleCard) {
+            visual = document.createElement("div");
+            visual.className = "title-card-thumb";
+            visual.textContent = scene.caption?.trim() ? "Plansza" : "Pauza";
+            visual.setAttribute("aria-label", scene.caption?.trim() ? "Czarna plansza rozdziałowa" : "Czarna pauza muzyczna");
+          } else {
+            visual = document.createElement("img");
+            visual.className = "scene-thumb";
+            setImage(visual, "/api/projects/" + encodeURIComponent(project.project_id) + "/preview/" + encodeURIComponent(scene.photo_id));
+            visual.alt = "Zdjęcie sceny " + (i + 1);
+            visual.title = "Kliknij, aby powiększyć zdjęcie";
+            visual.style.cursor = "zoom-in";
+            visual.onclick = () => openLightbox(scene.photo_id, i + 1);
+          }
           const body = document.createElement("div");
           const title = document.createElement("b");
           title.textContent = `Scena ${i + 1}`;
           const label = document.createElement("div");
           label.className = "muted";
-          label.textContent =
-            allPhotos.find((p) => p.photo_id === scene.photo_id)
-              ?.relative_path || scene.photo_id;
+          label.textContent = isTitleCard ? "Plansza rozdziałowa / pauza muzyczna" : (allPhotos.find((p) => p.photo_id === scene.photo_id)?.relative_path || scene.photo_id);
           const caption = document.createElement("textarea");
           caption.className = "scene-caption";
           caption.setAttribute("maxlength", "500");
           caption.value = scene.caption || "";
-          caption.placeholder = "Pusty podpis = wizualny oddech";
-          caption.onchange = () =>
-            editScene({ action: "update", index: i, caption: caption.value });
+          caption.placeholder = isTitleCard ? "Wyśrodkowany napis rozdziału (opcjonalnie) — puste = czarna pauza muzyczna" : "Pusty podpis = wizualny oddech";
+          caption.onchange = () => editScene({ action: "update", index: i, caption: caption.value });
           const time = document.createElement("input");
           time.className = "scene-time";
           time.type = "number";
-          time.min = "2";
-          time.max = "12";
+          time.min = isTitleCard ? "0.5" : "2";
+          time.max = isTitleCard ? "120" : "12";
           time.step = ".5";
-          time.value = scene.duration_s;
-          time.onchange = () =>
-            editScene({
-              action: "update",
-              index: i,
-              duration_s: Number(time.value),
-            });
+          time.value = scene.duration_s ?? (isTitleCard ? 2.5 : 4);
+          time.onchange = () => editScene({ action: "update", index: i, duration_s: Number(time.value) });
           const actions = document.createElement("div");
           actions.className = "scene-actions";
-          [
-            ["↑", "move-up"],
-            ["↓", "move-down"],
-            ["Inne ujęcia z tego momentu", "alternatives"],
-            ["Usuń", "delete"],
-          ].forEach(([text, action]) => {
+          const buttons = [["↑", "move-up"], ["↓", "move-down"]];
+          if (!isTitleCard) buttons.push(["Inne ujęcia z tego momentu", "alternatives"]);
+          buttons.push(["+ Plansza poniżej", "add-title-card"], ["Usuń", "delete"]);
+          buttons.forEach(([text, action]) => {
             const b = document.createElement("button");
             b.className = "btn secondary";
             b.textContent = text;
             b.onclick = () => {
-              if (action === "alternatives")
-                showAlternatives(i, scene.photo_id);
+              if (action === "alternatives") showAlternatives(i, scene.photo_id);
               else if (action === "delete") {
-                const prompt = `Czy na pewno usunąć Scenę ${i + 1}? Wskazówka: zamiast usuwać, możesz też podmienić zdjęcie na inne ujęcie z tego momentu albo wyczyścić sam podpis, żeby zostawić kadr jako oddech wizualny.`;
+                const prompt = `Czy na pewno usunąć Scenę ${i + 1}?`;
                 if (window.confirm(prompt)) editScene({ action, index: i });
-              } else editScene({ action, index: i });
+              } else if (action === "add-title-card") editScene({ action, index: i });
+              else editScene({ action, index: i });
             };
             actions.append(b);
           });
           body.append(title, label, caption, time, actions);
-          card.append(img, body);
+          card.append(visual, body);
           $("scenes").append(card);
         });
-        $("sceneCount").textContent = `${storyboard.scenes.length} scen`;
-        const estimated =
-          total +
-          (project.state.include_credits ? 29 : 5) -
-          storyboard.scenes.length;
+        const count = storyboard.scenes.length;
+        const sceneLabel = polishCount(count, "scena", "sceny", "scen");
+        const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
+        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}`;
+        const estimated = total + (project.state.include_credits ? 29 : 5) - count;
         $("filmDuration").textContent = fmt(estimated);
-        $("renderSummary").textContent =
-          `${storyboard.scenes.length} scen · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+      }
+
+      function polishCount(count, singular, plural, genitivePlural) {
+        const number = Math.abs(Number(count)) || 0;
+        const lastTwo = number % 100;
+        const last = number % 10;
+        if (number === 1) return singular;
+        if (last >= 2 && last <= 4 && !(lastTwo >= 12 && lastTwo <= 14))
+          return plural;
+        return genitivePlural;
       }
 
       function fmt(s) {
@@ -2277,7 +2342,7 @@
       function sceneNumberForPhoto(photoId, exceptIndex = -1) {
         const index =
           project?.storyboard?.scenes?.findIndex(
-            (scene, i) => i !== exceptIndex && scene.photo_id === photoId,
+            (scene, i) => i !== exceptIndex && (scene.scene_type || "photo") === "photo" && scene.photo_id === photoId,
           ) ?? -1;
         return index >= 0 ? index + 1 : null;
       }
@@ -2314,7 +2379,7 @@
       }
       function activeScenarioPhotoIds(exceptIndex = -1) {
         return [...new Set((project?.storyboard?.scenes || [])
-          .filter((scene, i) => i !== exceptIndex)
+          .filter((scene, i) => i !== exceptIndex && (scene.scene_type || "photo") === "photo")
           .map((scene) => scene.photo_id)
           .filter(Boolean))];
       }
