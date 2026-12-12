@@ -48,6 +48,7 @@ from photo_inventory.render import (
     RenderScene,
     AudioTrack,
     MusicPlan,
+    _build_music_filter_graph,
     _credit_duration,
     _credit_font_size,
     _credit_lead_gap,
@@ -183,6 +184,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.last_scene_fade_out_s, 2.0)
         self.assertEqual(defaults.pre_credits_black_s, 1.0)
         self.assertEqual(defaults.outro_duration_s, 3.0)
+        self.assertEqual(defaults.music_fade_out_s, 3.0)
+
+        linked_fade_config = self.root / "linked-fade.yaml"
+        linked_fade_config.write_text("render:\n  outro_duration_s: 4.2\n", encoding="utf-8")
+        linked_settings, _profiles, _config_dir = load_render_config(linked_fade_config)
+        self.assertEqual(linked_settings.music_fade_out_s, 4.2)
 
         transition_config = self.root / "transitions.yaml"
         transition_config.write_text(
@@ -265,12 +272,12 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(plan.transition_frames, 30)
         self.assertEqual(len(plan.transitions), 6)
         self.assertEqual([item.offset_frame for item in plan.transitions], [90, 120, 240, 390, 420, 600])
-        self.assertEqual(plan.total_frames, 690)
+        self.assertEqual(plan.total_frames, 720)
         self.assertEqual(
             sum(item.input_frames for item in plan.segments) - plan.transition_frames * len(plan.transitions),
             plan.total_frames,
         )
-        self.assertEqual(plan.duration_s, 23.0)
+        self.assertEqual(plan.duration_s, 24.0)
         self.assertEqual(plan.credits_line_count, 7)
         self.assertEqual(plan.segments[1].kind, "opening_black")
         self.assertEqual(plan.segments[1].duration_frames / profile.fps, 1.0)
@@ -435,9 +442,13 @@ class RendererTests(unittest.TestCase):
         config, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
 
         self.assertGreater(_credit_font_size("heading", 1.0), _credit_font_size("body", 1.0))
-        self.assertGreater(_credit_row_gap("heading", 44), _credit_row_gap("body", 30))
+        heading_under_gap = _credit_row_gap("heading", 44)
+        regular_line_gap = _credit_row_gap("body", 30)
+        next_section_gap = _credit_lead_gap("heading", "body", 44)
+        self.assertGreater(regular_line_gap, heading_under_gap)
+        self.assertAlmostEqual(heading_under_gap / regular_line_gap, 0.56, delta=0.05)
+        self.assertAlmostEqual((next_section_gap + regular_line_gap) / regular_line_gap, 1.95, delta=0.1)
         self.assertGreater(_credit_lead_gap("heading", "year", 44), _credit_row_gap("year", 27))
-        self.assertEqual(_credit_lead_gap("heading", "body", 44), 0)
         short_time = _credit_duration(short_layout, config, width=1920, height=1080)
         long_time = _credit_duration(long_layout, config, width=1920, height=1080)
         speed_1080 = config.credits_scroll_px_per_s
@@ -757,6 +768,30 @@ class RendererTests(unittest.TestCase):
         self.assertIn("old diagnostic 4", message)
         self.assertIn("[Parsed_xfade_66] The inputs needs to be a constant frame rate", message)
         self.assertIn("tail diagnostic 13", message)
+
+    def test_outro_has_full_configured_exposure_after_incoming_transition_and_music_fades_in_last_three_seconds(self):
+        profile = RenderProfile("draft", 320, 180, 30, "superfast", 25, "192k")
+        config = RenderConfig(transition_s=0.8, outro_duration_s=3.0, music_fade_out_s=3.0)
+        plan = build_timeline_plan(
+            [RenderScene(1, self.ids[0], "Początek", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)],
+            profile, config, credits_duration_s=6.0,
+        )
+        end = next(segment for segment in plan.segments if segment.kind == "end")
+        self.assertEqual(end.duration_frames - plan.transition_frames, round(3.0 * profile.fps))
+        self.assertEqual(config.music_fade_out_s, 3.0)
+
+        music = MusicPlan((AudioTrack(self.root / "music.wav", 20, 48000),), 20, False, 0)
+        subtitle_graph = "\\n".join(_build_music_filter_graph(music, (7,), config, plan.duration_s))
+        voiceover_config = RenderConfig(music_fade_out_s=3.0)
+        _command, voiceover_graph = build_voiceover_mux_command(
+            "/mock/ffmpeg", self.root / "silent.mp4", self.root / "mixed.mp4", self.root / "filter.txt",
+            voiceover_path=None, music=music, config=voiceover_config, duration_s=plan.duration_s,
+            audio_bitrate="96k",
+        )
+        expected_start = plan.duration_s - 3.0
+        fade = f"afade=t=out:st={expected_start:.9f}:d=3.000000"
+        self.assertIn(fade, subtitle_graph)
+        self.assertIn(fade, voiceover_graph)
 
     def test_packaged_batches_conserve_frames_and_absorb_short_black_boundaries(self):
         profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")

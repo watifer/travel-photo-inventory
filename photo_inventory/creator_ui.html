@@ -1373,6 +1373,50 @@
         const analysisComplete =
           pending === 0 && completed >= Number(project.selected_count || 0);
         const busy = !!project.busy || sceneEditInFlight;
+        if (busy) {
+          const audio = $("voicePreviewAudio");
+          audio.pause();
+          audio.currentTime = 0;
+          audio.removeAttribute("src");
+          audio.load();
+          audio.classList.add("hidden");
+          voicePreviewDataUrl = null;
+          $("voicePreviewStatus").textContent = "";
+        }
+        document
+          .querySelectorAll(
+            "#workspace button,#workspace input,#workspace select,#workspace textarea,#workspace audio,#workspace a,#workspace summary,#settingsBtn,#settingsModal button,#settingsModal input,#settingsModal select,#settingsModal textarea",
+          )
+          .forEach((el) => {
+            if (busy) {
+              if (!el.dataset.busyLockState) {
+                el.dataset.busyLockState = JSON.stringify({
+                  disabled: "disabled" in el ? el.disabled : null,
+                  ariaDisabled: el.getAttribute("aria-disabled"),
+                  tabIndex: el.getAttribute("tabindex"),
+                  pointerEvents: el.style.pointerEvents,
+                  inert: el.inert,
+                });
+              }
+              if ("disabled" in el) el.disabled = true;
+              else {
+                el.setAttribute("aria-disabled", "true");
+                el.tabIndex = -1;
+                el.style.pointerEvents = "none";
+                el.inert = true;
+              }
+            } else if (el.dataset.busyLockState) {
+              const previous = JSON.parse(el.dataset.busyLockState);
+              if (previous.disabled !== null) el.disabled = previous.disabled;
+              if (previous.ariaDisabled === null) el.removeAttribute("aria-disabled");
+              else el.setAttribute("aria-disabled", previous.ariaDisabled);
+              if (previous.tabIndex === null) el.removeAttribute("tabindex");
+              else el.setAttribute("tabindex", previous.tabIndex);
+              el.style.pointerEvents = previous.pointerEvents;
+              el.inert = previous.inert;
+              delete el.dataset.busyLockState;
+            }
+          });
         $("prepareBtn").classList.toggle("hidden", hasConcepts || resumeNeeded);
         $("resumeAnalysisBtn").classList.toggle(
           "hidden",
@@ -1778,6 +1822,7 @@
             voice_id: $("voiceId").value,
             voice_speed: $("voiceSpeed").value,
           });
+          if (project?.busy) return;
           voicePreviewDataUrl = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
@@ -1792,7 +1837,7 @@
         } catch (error) {
           status.textContent = error.message || "Nie udało się przygotować próbki.";
         } finally {
-          button.disabled = false;
+          button.disabled = !!project?.busy;
         }
       };
       async function persistProjectSettings() {
@@ -1924,6 +1969,7 @@
             bar.classList.remove("indeterminate");
             bar.style.width = "100%";
             await refreshProject();
+            project.busy = false;
             syncActions();
             if (button.id === "regenConcepts") {
               project.state.selected_concept = null;
@@ -1958,6 +2004,7 @@
             button.disabled = false;
             bar.classList.remove("indeterminate");
             await refreshProject();
+            project.busy = false;
             syncActions();
             if (
               button.id === "prepareBtn" ||
@@ -2242,10 +2289,22 @@
           $("scenes").append(card);
         });
         const count = storyboard.scenes.length;
-        $("sceneCount").textContent = `${count} scen${titleCards ? ` · ${titleCards} plansz` : ""}`;
+        const sceneLabel = polishCount(count, "scena", "sceny", "scen");
+        const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
+        $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}`;
         const estimated = total + (project.state.include_credits ? 29 : 5) - count;
         $("filmDuration").textContent = fmt(estimated);
-        $("renderSummary").textContent = `${count} scen${titleCards ? ` (w tym ${titleCards} plansz)` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""} · ok. ${fmt(estimated)} · muzyka ${project.state.music_path ? "dodana" : "brak"} · napisy końcowe ${project.state.include_credits ? "włączone" : "wyłączone"}`;
+      }
+
+      function polishCount(count, singular, plural, genitivePlural) {
+        const number = Math.abs(Number(count)) || 0;
+        const lastTwo = number % 100;
+        const last = number % 10;
+        if (number === 1) return singular;
+        if (last >= 2 && last <= 4 && !(lastTwo >= 12 && lastTwo <= 14))
+          return plural;
+        return genitivePlural;
       }
 
       function fmt(s) {

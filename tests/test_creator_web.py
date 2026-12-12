@@ -506,6 +506,23 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.save_project_state(self.project_id, {"narration_mode": "voice-magic"})
 
+    def test_tts_preview_is_rejected_with_409_during_an_active_render(self):
+        backend = Mock()
+        self.app.tts_backend = backend
+        self.app.active_render_jobs.add("active-render-test")
+        try:
+            status, _content_type, body = self.request(
+                "/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"},
+            )
+        finally:
+            self.app.active_render_jobs.discard("active-render-test")
+        self.assertEqual(status, 409)
+        self.assertEqual(
+            json.loads(body)["error"],
+            "Trwa generowanie filmu — odsłuch próbki jest tymczasowo zablokowany.",
+        )
+        backend.generate_audio.assert_not_called()
+
     def test_tts_preview_endpoint_returns_cached_synthetic_wav_offline(self):
         samples = (400).to_bytes(2, "little", signed=True) * 2400
         backend = Mock()
@@ -590,7 +607,10 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("max-height: 62vh", html)
         self.assertIn("Zamknij alternatywy", html)
         script = compact_script(html)
-        for marker in ("sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives"):
+        for marker in (
+            "sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives",
+            "busyLockState", "polishCount", "plansze", "sceny",
+        ):
             self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
         self.assertIn("Nie udało się wczytać alternatyw", html)

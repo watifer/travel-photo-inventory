@@ -80,7 +80,7 @@ class RenderConfig:
     credit_seconds_per_line: float = 0.7
     outro_duration_s: float = 3.0
     music_fade_in_s: float = 1.0
-    music_fade_out_s: float = 2.8
+    music_fade_out_s: float = 3.0
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
     narration_mode: str = "subtitles"
@@ -346,7 +346,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
     outro_duration_s = _config_float(section, "outro_duration_s", 3.0, 0.5, 30.0)
     music_fade_in_s = _config_float(section, "music_fade_in_s", 1.0, 0.0, 30.0)
-    music_fade_out_s = _config_float(section, "music_fade_out_s", 2.8, 0.0, 30.0)
+    music_fade_out_s = _config_float(section, "music_fade_out_s", outro_duration_s, 0.0, 30.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
     narration_mode = _config_text(section, "narration_mode", "subtitles") or "subtitles"
@@ -1001,14 +1001,19 @@ def _credit_font_size(kind: str, scale: float) -> int:
 
 
 def _credit_row_gap(kind: str, size: int) -> int:
-    # More air after headings separates each credit section at a glance.
-    factor = {"title": 0.9, "heading": 1.0, "body": 0.65, "spacer": 2.5}.get(kind, 0.45)
+    # Keep a heading visually attached to its first credit line; music-track
+    # spacers retain a larger gap between separate songs.
+    factor = {"title": 0.9, "heading": 0.25, "body": 0.65, "spacer": 2.5}.get(kind, 0.45)
     return round(size * factor)
 
 
 def _credit_lead_gap(kind: str, previous_kind: str | None, size: int) -> int:
     if kind == "heading" and previous_kind in {"title", "subtitle", "year"}:
         return round(size * 0.8)
+    if kind == "heading" and previous_kind is not None:
+        # Include the previous row's ordinary bottom gap: the combined blank
+        # space lands at roughly twice a regular body-row gap.
+        return round(size * 0.4)
     return 0
 
 
@@ -1090,7 +1095,11 @@ def build_timeline_plan(
     specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
     if config.include_credits:
         specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
-    specs.append(("THE END", "end", _round_frames(config.outro_duration_s, profile.fps), None))
+    # The incoming xfade uses the first transition window of this clip. Add that
+    # overlap before the full outro exposure so THE END stays fully readable for
+    # the configured outro duration after the transition has completed.
+    end_exposure_frames = _round_frames(config.outro_duration_s, profile.fps)
+    specs.append(("THE END", "end", end_exposure_frames + transition_frames, None))
     if any(
         duration_frames <= transition_frames and kind not in {"opening_black", "pre_credits_black"}
         for _label, kind, duration_frames, _scene in specs
@@ -1588,11 +1597,9 @@ def _build_filter_graph(
                     f"fade=t=out:st={max(0.0, intro_end_s - intro_fade_out):.6f}:"
                     f"d={intro_fade_out:.6f}:color=black"
                 )
-            else:
-                filters.append(f"fade=t=in:st=0:d={fade_duration:.6f}")
-                if index == len(plan.segments) - 1:
-                    fade_duration = min(0.8, visual_duration_frames / fps / 4)
-                    filters.append(f"fade=t=out:st={max(0.0, visual_duration_frames / fps - fade_duration):.6f}:d={fade_duration:.6f}")
+            # THE END's only entrance is the incoming xfade. Do not spend the
+            # configured exposure on another fade-in or an internal fade-out;
+            # its full visibility and the music fade are timed together at EOF.
             filters.extend([
                 "setsar=1",
                 "format=yuv420p",

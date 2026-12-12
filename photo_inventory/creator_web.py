@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 import webbrowser
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -171,6 +172,7 @@ class CreatorApp:
         self.jobs: dict[str, dict[str, Any]] = {}
         self._jobs_lock = threading.RLock()
         self.active_project_jobs: dict[str, str] = {}
+        self.active_render_jobs: set[str] = set()
         self.project_mutation_locks: dict[str, threading.RLock] = {}
         self.last_rendered_outputs: dict[str, str] = {}
 
@@ -948,7 +950,7 @@ class CreatorApp:
                 message = message.replace(credential, "[ukryty klucz]")
         return message
 
-    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None) -> str:
+    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None, job_type: str | None = None) -> str:
         job_id = secrets.token_urlsafe(15)
         project_lock = self._project_lock(project_id) if project_id else None
         if project_lock:
@@ -957,7 +959,9 @@ class CreatorApp:
             with self._jobs_lock:
                 if project_id and project_id in self.active_project_jobs:
                     raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
-                self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time()}
+                self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time(), "kind": job_type}
+                if job_type == "render":
+                    self.active_render_jobs.add(job_id)
                 if project_id:
                     self.active_project_jobs[project_id] = job_id
         finally:
@@ -993,10 +997,10 @@ class CreatorApp:
                 with self._jobs_lock:
                     self.jobs[job_id].update({"status": "done", "message": "Gotowe.", "progress": 100, "result": result})
             finally:
-                if project_id:
-                    with self._jobs_lock:
-                        if self.active_project_jobs.get(project_id) == job_id:
-                            self.active_project_jobs.pop(project_id, None)
+                with self._jobs_lock:
+                    self.active_render_jobs.discard(job_id)
+                    if project_id and self.active_project_jobs.get(project_id) == job_id:
+                        self.active_project_jobs.pop(project_id, None)
 
         threading.Thread(target=worker, name=f"creator-{label[:20]}", daemon=True).start()
         return job_id
@@ -1204,7 +1208,7 @@ class CreatorApp:
                 self.last_rendered_outputs[project_id] = path.name
                 self._write_text_atomic(folder / ".creator_last_output", path.name)
                 return {"output_name": path.name, "size_bytes": path.stat().st_size, "duration_s": result["duration_s"]}
-            return self._start_job("Przygotowuję render filmu…", do_render, project_id=project_id)
+            return self._start_job("Przygotowuję render filmu…", do_render, project_id=project_id, job_type="render")
 
 
     def start_models_job(self) -> str:
@@ -1457,6 +1461,11 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             try:
                 data = self.body()
                 if path == "/api/tts/preview":
+                    with app._jobs_lock:
+                        render_active = bool(app.active_render_jobs)
+                    if render_active:
+                        self.json_response(HTTPStatus.CONFLICT, {"error": "Trwa generowanie filmu — odsłuch próbki jest tymczasowo zablokowany."})
+                        return
                     self.send_bytes(200, app.tts_preview(data), "audio/wav")
                     return
                 if path == "/api/projects":

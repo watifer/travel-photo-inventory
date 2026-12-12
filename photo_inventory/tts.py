@@ -19,7 +19,7 @@ from typing import Any, Callable, Protocol
 from .ai.client import AiError, call_with_retry, http_status_code
 from .ai.config import load_api_key
 
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 DEFAULT_SAMPLE_RATE = 24_000
 VOICE_PRESETS = {
     "marek": {"label": "Marek (głęboki, dokumentalny)", "gemini_voice": "Charon"},
@@ -530,7 +530,7 @@ class GeminiTTSBackend:
         response = call_with_retry(
             lambda: self.client.models.generate_content(
                 model=model,
-                contents="Przeczytaj po polsku naturalnym, spokojnym głosem lektora podróżniczego: " + normalize_text(text),
+                contents=normalize_text(text),
                 config=generation_config,
             ),
             max_retries=self.max_retries,

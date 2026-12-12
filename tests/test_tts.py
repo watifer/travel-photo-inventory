@@ -81,8 +81,10 @@ class TtsTests(unittest.TestCase):
             response = SimpleNamespace(headers={})
         class FakeModels:
             calls = 0
-            def generate_content(self, **_kwargs):
+            requests = []
+            def generate_content(self, **kwargs):
                 self.calls += 1
+                self.requests.append(kwargs)
                 if self.calls == 1:
                     raise HttpFailure("rate limited")
                 part = SimpleNamespace(inline_data=SimpleNamespace(data=bytes((1, 0)), mime_type="audio/L16;rate=24000"))
@@ -103,9 +105,11 @@ class TtsTests(unittest.TestCase):
                 kwargs["on_retry"](429, 1, 0.01)
             return operation()
         with patch("photo_inventory.tts.call_with_retry", side_effect=retry_without_wait):
-            audio, mime = backend.generate_audio(model="tts-test", gemini_voice="Charon", text="Próbka")
+            audio, mime = backend.generate_audio(model="tts-test", gemini_voice="Charon", text="  Próbka \n ")
         self.assertEqual((audio, mime), (bytes((1, 0)), "audio/L16;rate=24000"))
         self.assertEqual(backend.client.models.calls, 2)
+        self.assertEqual(backend.client.models.requests[-1]["contents"], "Próbka")
+        self.assertNotIn("Przeczytaj", backend.client.models.requests[-1]["contents"])
         self.assertIn("Limit zapytań API", reports[0])
 
     def test_tts_four_xx_error_includes_scrubbed_api_message(self):
@@ -246,6 +250,7 @@ class TtsTests(unittest.TestCase):
         first = cache_key("tts-model", "Charon", "  Cześć\n  podróżniku! ")
         second = cache_key("tts-model", "Charon", "Cześć podróżniku!")
         self.assertEqual(first, second)
+        self.assertNotEqual(first, cache_key("tts-model", "Charon", "Cześć podróżniku!", prompt_version="v1"))
         self.assertNotEqual(first, cache_key("tts-model", "Orus", "Cześć podróżniku!"))
         self.assertEqual(canonical_factor(0.9), "0.9")
         base, slow = _cache_paths(Path("cache"), first, 0.9)

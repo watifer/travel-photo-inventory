@@ -104,7 +104,7 @@ render:
   credit_seconds_per_line: 0.7 # dodatkowe minimum zależne od liczby wierszy
   outro_duration_s: 3.0
   music_fade_in_s: 1.0
-  music_fade_out_s: 2.8
+  music_fade_out_s: 3.0 # końcowe 3 s muzyki wygasają wraz z pełną ekspozycją THE END
   music_volume: 0.2
   music_crossfade_s: 0.5
   narration_mode: subtitles # subtitles (domyślnie) albo voiceover
