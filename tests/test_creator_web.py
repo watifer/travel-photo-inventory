@@ -189,10 +189,20 @@ class CreatorWebTests(unittest.TestCase):
         status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{self.ids[0]}")
         self.assertEqual(json.loads(body)["photos"][0]["photo_id"], self.ids[1])
         self.assertIn("similar_photos", json.loads(body))
+        storyboard = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        storyboard["scenes"][0]["uncertain"] = True
+        storyboard["scenes"][0]["warnings"] = [
+            {"field": "caption", "message": "Stara uwaga o podpisie"},
+            {"field": "facts_used", "message": "Nieznany fakt"},
+        ]
+        (self.project / "storyboard.json").write_text(json.dumps(storyboard), encoding="utf-8")
         status, _type, body = self.request(f"/api/project/{self.project_id}/scene", data={"action": "update", "index": 0, "duration_s": 7, "caption": "Nad morzem"})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["total_duration_s"], 7)
-        self.assertEqual(self.app.project(self.project_id)["storyboard"]["scenes"][0]["caption"], "Nad morzem")
+        edited = self.app.project(self.project_id)["storyboard"]["scenes"][0]
+        self.assertEqual(edited["caption"], "Nad morzem")
+        self.assertFalse(edited["uncertain"])
+        self.assertEqual(edited["warnings"], [{"field": "facts_used", "message": "Nieznany fakt"}])
         status, preview_type, preview = self.request(f"/api/project/{self.project_id}/storyboard-preview")
         self.assertEqual(status, 200)
         self.assertIn("text/html", preview_type)
@@ -1069,6 +1079,18 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('do 100 scen (wskazówka)', page)
         self.assertIn('Maksimum scen (do 100, wskazówka)', page)
 
+    def test_ui_has_top_level_rescan_controls_and_no_uncertain_fallback_banner(self):
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertIn('id="rescanStep1Btn"', page)
+        self.assertIn('id="rescanStep2Btn"', page)
+        self.assertIn('$("rescanStep1Btn").onclick=()=>rescanProject($("rescanStep1Btn"))', script)
+        self.assertIn('$("rescanStep2Btn").onclick=()=>rescanProject($("rescanStep2Btn"))', script)
+        self.assertIn('allPhotos.some((media)=>media.media_type==="video")||aiVideoOptionTouched', script)
+        self.assertNotIn('if(scene.uncertain&&!advisoryWarnings.length)', script)
+        self.assertIn('scene.warnings.slice(0,5)', script)
+        self.assertIn('syncProjectMediaUi()', script)
+
     def test_caption_limit_is_500_and_501_is_rejected(self):
         self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
             {"photo_id": self.ids[0], "caption": "x" * 500, "duration_s": 5},
@@ -1561,6 +1583,9 @@ class CreatorWebTests(unittest.TestCase):
         return self.wait_job(result["job_id"])
 
     def test_rescan_adds_photo_and_video_without_touching_existing_project_assets(self):
+        self.app.save_project_state(self.project_id, {"notes": "Zmiana ustawień bez klipów."})
+        raw_state = json.loads((self.project / "creator_state.json").read_text(encoding="utf-8"))["state"]
+        self.assertNotIn("ai_include_videos", raw_state, "Do not persist a hidden false before clips exist")
         new_photo = self.root / "photos" / "day" / "new.jpg"
         Image.new("RGB", (90, 60), (150, 70, 40)).save(new_photo)
         new_video = self.root / "photos" / "day" / "new.mp4"
@@ -1610,6 +1635,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn(video_id, moments["photo_to_moment"])
         self.assertEqual(moments["moment_gap_minutes"], 75)
         self.assertEqual(moments["vision_photo_ids"], self.ids)
+        refreshed_state = self.app.project(self.project_id)["state"]
+        self.assertTrue(refreshed_state["ai_include_videos"], "A newly discovered clip enables the legacy default")
         groups = self.app.photo_groups(self.project_id)
         self.assertIn(video_id, {photo["photo_id"] for photo in groups["photos"]})
         self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [{
@@ -1617,6 +1644,37 @@ class CreatorWebTests(unittest.TestCase):
             "clip_start_s": 0, "clip_end_s": 2, "duration_s": 2, "video_audio": "on",
         }]})
         self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["scenes"][0]["photo_id"], video_id)
+
+    def test_rescan_preserves_explicit_video_opt_out(self):
+        old_video = self.root / "photos" / "day" / "old.mp4"
+        old_video.write_bytes(b"existing video")
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            "photo_id": "abcdef123456", "relative_path": "day/old.mp4", "media_type": "video",
+            "duration_s": 4.0, "width": 640, "height": 360, "has_audio": False,
+        })
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.app.save_project_state(self.project_id, {"ai_include_videos": False})
+        (self.root / "photos" / "day" / "new.mp4").write_bytes(b"new video")
+
+        def mock_video_preview(_source, target, **_kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (40, 30), (40, 80, 120)).save(target, format="JPEG")
+            return "ready", None
+
+        with (
+            patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+            patch("photo_inventory.project_scan._probe_video", return_value={
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": False, "taken_at": "2024-01-02T10:00:00",
+            }),
+            patch("photo_inventory.project_scan._write_video_preview", side_effect=mock_video_preview),
+        ):
+            job = self._start_rescan_http()
+        self.assertEqual(job["status"], "done", job)
+        self.assertEqual(job["result"]["added_videos"], 1)
+        self.assertFalse(self.app.project(self.project_id)["state"]["ai_include_videos"])
 
     def test_rescan_preserves_missing_storyboard_media_and_reports_warning(self):
         source_photo = self.root / "photos" / "day" / "0.jpg"

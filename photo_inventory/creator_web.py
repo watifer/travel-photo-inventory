@@ -358,7 +358,10 @@ class CreatorApp:
             return _clean_state({})
         if not path.is_file():
             state = _clean_state({})
-            state["ai_include_videos"] = _manifest_has_video(folder)
+            if _manifest_has_video(folder):
+                state["ai_include_videos"] = True
+            else:
+                state.pop("ai_include_videos", None)
             if (folder / "manifest.json").is_file() and not (folder / "manifest.json").is_symlink():
                 _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
             return state
@@ -372,18 +375,28 @@ class CreatorApp:
                     raw_state["project_name"] = raw_state.get("title", "")
                     raw_state["title"] = raw_state.get("subtitle", "")
                     raw_state["subtitle"] = ""
-                if "ai_include_videos" not in raw_state:
-                    raw_state["ai_include_videos"] = _manifest_has_video(folder)
+                if "ai_include_videos" not in raw_state and _manifest_has_video(folder):
+                    raw_state["ai_include_videos"] = True
                     _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
-                return _clean_state(raw_state)
+                state = _clean_state(raw_state)
+                if "ai_include_videos" not in raw_state:
+                    state.pop("ai_include_videos", None)
+                return state
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
         state = _clean_state({})
-        state["ai_include_videos"] = _manifest_has_video(folder)
+        if _manifest_has_video(folder):
+            state["ai_include_videos"] = True
+        else:
+            state.pop("ai_include_videos", None)
         return state
 
     def _save_state(self, folder: Path, changes: dict[str, Any]) -> dict[str, Any]:
-        state = _clean_state(changes, base=self._state(folder))
+        base_state = self._state(folder)
+        state = _clean_state(changes, base=base_state)
+        if ("ai_include_videos" not in changes and "ai_include_videos" not in base_state
+                and not _manifest_has_video(folder)):
+            state.pop("ai_include_videos", None)
         _atomic_write_json(folder / "creator_state.json", {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
         notes = state.get("notes", "")
         self._write_text_atomic(folder / "user_notes.txt", notes)
@@ -1246,6 +1259,14 @@ class CreatorApp:
                 else:
                     if "caption" in operation:
                         scenes[index]["caption"] = operation["caption"]
+                        warnings = scenes[index].get("warnings", [])
+                        if isinstance(warnings, list):
+                            remaining = [warning for warning in warnings if not (isinstance(warning, dict) and warning.get("field") == "caption")]
+                            if remaining:
+                                scenes[index]["warnings"] = remaining
+                            else:
+                                scenes[index].pop("warnings", None)
+                        scenes[index]["uncertain"] = False
                     if "duration_s" in operation:
                         scenes[index]["duration_s"] = operation["duration_s"]
             else:

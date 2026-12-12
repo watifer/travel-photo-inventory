@@ -834,7 +834,11 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Nie przenoś detali między zdjęciami", prompt)
             self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
             self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
-            self.assertIn("25–35% caption równych pustemu stringowi", prompt)
+            self.assertNotIn("25–35%", prompt)
+            self.assertIn("Nigdy dwa puste zdjęcia pod rząd", prompt)
+            self.assertIn("ani puste pierwsze/ostatnie zdjęcie", prompt)
+            self.assertIn("one są naturalnym oddechem", prompt)
+            self.assertIn("Każde zdjęcie domyślnie ma krótki, konkretny caption", prompt)
             self.assertNotIn("latitude_decimal_degrees", prompt)
             self.assertNotIn("longitude_decimal_degrees", prompt)
             self.assertNotIn("relative_path", prompt)
@@ -1329,13 +1333,23 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertIn("HTTP 429", message)
                 self.assertNotIn("TOPSECRET", message)
 
+    def test_uncertain_without_explicit_warnings_does_not_create_a_banner_warning(self):
+        photo_id = "0123456789ab"
+        result = _validate_storyboard({"title": "Wyjazd", "scenes": [{
+            "scene_order": 1, "photo_id": photo_id, "caption": "Poranek nad morzem.",
+            "duration_s": 4.0, "uncertain": True, "facts_used": [],
+        }]}, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=1)
+        scene = result["scenes"][0]
+        self.assertTrue(scene["uncertain"], "Preserve the legacy-compatible boolean metadata")
+        self.assertNotIn("warnings", scene)
+
     def test_storyboard_fact_mismatches_are_field_specific_nonblocking_warnings(self):
         photo_id = "0123456789ab"
         response = {"title": "Oman", "scenes": [{
             "scene_order": 1, "photo_id": photo_id,
             "caption": "Nadmorska droga w Omanie.", "duration_s": 4.0,
-            "uncertain": False, "facts_used": ["F404"],
-            "warnings": [{"field": "caption", "message": "Lokalizacja nie wynika z samych pikseli."}],
+            "uncertain": True, "facts_used": ["F404"],
+            "warnings": [{"field": "caption", "message": "Jawna sprzeczność: użytkownik podał inne miejsce."}],
         }]}
         result = _validate_storyboard(
             response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset({"F1"}),
@@ -1355,6 +1369,8 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("Nie wnioskuj, że Oman", prompt)
         self.assertIn("ostrzeżenie", prompt)
         self.assertIn("nie blokuj storyboardu", prompt)
+        self.assertIn("caption", result["scenes"][0]["warnings"][0]["field"])
+        self.assertEqual(result["scenes"][0]["warnings"][1]["field"], "facts_used")
 
     def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
         photo_id = "0123456789ab"
