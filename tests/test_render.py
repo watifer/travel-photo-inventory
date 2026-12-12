@@ -105,7 +105,7 @@ def _font_path() -> Path:
 class RendererTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.source = self.root / "originals"
         self.project = self.root / "project"
         self.source.mkdir()
@@ -1047,7 +1047,7 @@ class RendererTests(unittest.TestCase):
             )
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["scene_count"], 1)
-        self.assertEqual(result["output"], str(self.project / "output_draft.mp4"))
+        self.assertEqual(Path(result["output"]).resolve(), (self.project / "output_draft.mp4").resolve())
         self.assertIn("zdjęcia pionowe: 1", output.getvalue())
         self.assertIn("Sceny: 1", output.getvalue())
         self.assertIn("xfade INTRO → CZARNA KŁADKA OTWARCIA", output.getvalue())
@@ -1327,7 +1327,7 @@ class RendererTests(unittest.TestCase):
             ])
         self.assertEqual(code, 0)
         replace_file.assert_called_once()
-        self.assertEqual(Path(replace_file.call_args.args[1]), output_path)
+        self.assertEqual(Path(replace_file.call_args.args[1]).resolve(), output_path.resolve())
         self.assertEqual(output_path.read_bytes(), b"synthetic MP4 data")
 
         stderr = io.StringIO()
