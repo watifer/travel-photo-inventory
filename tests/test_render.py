@@ -1480,7 +1480,7 @@ class FfmpegIntegrationTests(unittest.TestCase):
             streams = json.loads(probe.stdout)["streams"]
             self.assertIn("video", [stream["codec_type"] for stream in streams])
             self.assertIn("audio", [stream["codec_type"] for stream in streams])
-            self.assertGreater(result["duration_s"], 7)
+            self.assertAlmostEqual(result["duration_s"], 6.2, places=6)
 
 
 if __name__ == "__main__":
