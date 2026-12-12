@@ -51,17 +51,35 @@ ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
 
+NARRATION_STYLE_RULES = """PRIORYTET: przy konflikcie wygrywają twarde fakty użytkownika/place_label, limity długości, reguły video/title_card i format odpowiedzi.
+Wszystkie przykłady w tych zasadach są wyłącznie ilustracją, nigdy szablonem do kopiowania.
+Widz widzi kadr: nie relacjonuj mechanicznie oczywistości („Na zdjęciu widać…”, „Oto…”).
+Podstawą caption photo jest samodzielny konkret: fakt/notatka lub place_label, czas taken_at albo widoczny szczegół z vision_notes.
+Caption photo ma zachować sens po przestawieniu/usunięciu sąsiada; kontrast z poprzednim kadrem jest tylko dodatkiem, nigdy warunkiem prawdy.
+Przykład samodzielny, bez domysłów, oparty na place_label, taken_at i świetle: „Poranek w Omanie, jeszcze w miękkim świetle”.
+Twarde miejsca, daty, osoby, trasa, niewidoczna pogoda, wydarzenia i przyczyny pochodzą wyłącznie z notatek użytkownika lub place_label.
+vision_notes są generowaną przez AI wskazówką wyłącznie o widocznych cechach; nie są autorytatywne dla miejsc, dat, pogody, wydarzeń ani przyczyn.
+Przy niepewności pomiń szczegół; nie zgaduj przeżyć, stanów ani przebiegu dnia (np. zmęczenia, upału, głodu czy godzin jazdy).
+Bez konkretu użyj krótkiego, neutralnego i prawdziwego caption albo zostaw go pusty (walidator dopuszcza pusty caption photo); nigdy nie zmyślaj.
+Narracyjny caption photo to domknięte gramatycznie zdanie lub kompletna fraza; nie rozcinaj go między kadry i pilnuj limitów długości.
+Unikaj klisz i synonimów („niezapomniana chwila”, „magiczne miejsce”, „zapierające dech”, „uczta dla oczu”, „prawdziwy raj”) oraz powtarzanych zastępników: „cisza”, „światło”, „wytchnienie”, „droga”.
+Pisz naturalnym, mówionym polskim dla lektora, bez nadęcia i reklamowego tonu.
+Antyklisze obejmują tytuły, plansze title_card, concepts (szczególnie „Zaskocz mnie” — wybierz konkretny kąt z materiału) i napisy końcowe generowane przez AI.
+Wymóg pełnej, samodzielnej wypowiedzi dotyczy tylko caption scen photo; video zachowuje caption="", a title_card — własny format i zasadę antyklisz."""
+
+EDIT_STYLE_OVERRIDE_RULE = """Wyraźna prośba użytkownika o styl, ton, konwencję lub długość ma pierwszeństwo przed domyślnymi wytycznymi stylistycznymi. Nigdy nie znosi to prawdziwości faktów (notatki/place_label), nieautorytatywności vision_notes, reguł video/title_card ani formatu odpowiedzi."""
+
 STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny, kreatywny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i notatek użytkownika.
 
 ŹRÓDŁA I LOKALIZACJE: Fakty oraz nazwy miejsc jawnie podane w facts_md, answers_to_questions lub user_feedback są wiarygodnym kontekstem użytkownika. place_label jest metadanymi projektu. Nie podważaj kraju ani miejsca wyłącznie dlatego, że skały, plaża lub pustynia nie wyglądają stereotypowo. Piksele nie potwierdzają ani nie obalają Omanu lub innej lokalizacji. Jeśli użytkownik podał Oman, użyj tej informacji, chyba że inne jawne dane użytkownika jej przeczą. vision_notes służą do opisu widocznych obiektów i pory dnia.
 
 OSTRZEŻENIA: Nie traktuj niepewności modelu jako dowodu fałszu ani jako powodu do przerwania generowania. uncertain=true oznacza tylko, że czegoś nie da się potwierdzić z pikseli. Jeśli widzisz rzeczywistą sprzeczność pomiędzy jawnie podanymi danymi a polem storyboardu, zachowaj scenę i dodaj warnings[] z dokładnym field (caption, facts_used, photo_id, duration_s lub scene_order) oraz krótkim message. Ostrzeżenia są informacyjne i nigdy nie blokują zapisu ani renderowania. Brak wizualnego potwierdzenia lokalizacji nie jest sprzecznością.
 
-Każdy podpis photo ma pasować do widocznych elementów i pory dnia; nie dodawaj obiektów, osób ani zdarzeń niewidocznych w kadrze i nie przenoś szczegółów między zdjęciami. Gdy brakuje kontekstu, pomiń go zamiast zgadywać. facts_used może zawierać wyłącznie istniejące identyfikatory [F1], [F2] itd. Plansza title_card to krótka etykieta rozdziału albo pusta pauza; nie opisuje zdjęcia i nie jest czytana przez lektora.
+Każdy podpis photo ma pasować do widocznych cech kadru; nie dodawaj obiektów, osób ani zdarzeń niewidocznych i nie przenoś detali między zdjęciami. facts_used może zawierać wyłącznie istniejące identyfikatory [F1], [F2] itd. Plansza title_card to krótka etykieta rozdziału albo pusta pauza; nie opisuje zdjęcia i nie jest czytana przez lektora.
 
-Zachowaj kreatywność, klimat i rytm opowieści; unikaj sztywnego inwentaryzowania kadrów, katalogowego lukru i frazesów. Celuj w 25–35% scen z caption dokładnie pustym stringiem, szczególnie w ujęciach detali. Maksymalnie 1–2 mosty narracyjne w całym filmie i tylko gdy zdjęcia naturalnie do siebie pasują. Zwróć wyłącznie strukturę zgodną ze schematem."""
+Unikaj inwentaryzowania kadrów, katalogowego tonu i frazesów. Caption photo ma być samodzielny — nie rozcinaj zdania ani myśli między sceny. Zwróć wyłącznie strukturę zgodną ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
-CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów; opieraj się tylko na obrazie. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem."""
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -952,13 +970,12 @@ def _story_prompt(
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
-        "facts_md, answers_to_questions i user_feedback to jawne dane użytkownika i są wiarygodnym źródłem nazw miejsc oraz kontekstu; nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Poza obrazami i jawnymi notatkami nie wymyślaj nazw, osób ani faktów. "
+        "Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md, answers_to_questions, user_feedback lub place_label; nie wnioskuj ich z pikseli ani vision_notes. Nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Nie wymyślaj nazw, osób ani faktów. "
         "Preferowany układ historii: auto proponuje różne ujęcia chronologiczne, tematyczne i skupione na klimacie/ludziach; chronological trzyma się czasu zdjęć; thematic grupuje tematy; person prowadzi narrację wokół focus_person. Zachowaj wskazaną preferencję. "
         "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
         'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
-        "Kadr bez podpisu trwa krócej. W całym filmie najwyżej 1–2 mosty narracyjne, tylko gdy kolejne zdjęcia naturalnie do siebie pasują; wzorzec: "
-        "scena A: ‘Ruszyliśmy za światłami, nie wiedząc jeszcze, że…’; scena B: ‘…prowadzą prosto do najlepszego widoku dnia.’ Nie używaj tej techniki częściej. "
+        "Kadr bez podpisu trwa krócej. Nie rozcinaj zdań ani myśli między sceny; każdy caption photo ma być samodzielny i zrozumiały bez sąsiednich kadrów. "
         f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption (może być pusty), uncertain, facts_used i opcjonalne warnings[]. "
         "Każde warnings[] ma wskazać field i krótkie message; ostrzeżenie jest informacyjne i nie blokuje zapisu ani renderowania. "
         "Jeśli lokalizacji/kontekstu nie da się potwierdzić wyłącznie z pikseli, uncertain=true, ale nie podważaj jawnej informacji użytkownika. JSON wejściowy:\n"
@@ -1607,7 +1624,10 @@ def run_storyboard(
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
-    request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, STORYBOARD_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
+    storyboard_system_instruction = STORYBOARD_SYSTEM_INSTRUCTION
+    if feedback_text:
+        storyboard_system_instruction += "\n\n" + EDIT_STYLE_OVERRIDE_RULE
+    request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, storyboard_system_instruction, config.storyboard_max_output_tokens)
     moments = _moments_prompt_data(
         moments_document,
         {photo["photo_id"] for photo in photos},

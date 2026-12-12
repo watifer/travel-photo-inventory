@@ -19,6 +19,10 @@ from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_fa
 from photo_inventory.cli import _configure_utf8_streams, main
 from photo_inventory.candidates import select_vision_candidates
 from photo_inventory.ai.pipeline import (
+    CONCEPTS_SYSTEM_INSTRUCTION,
+    EDIT_STYLE_OVERRIDE_RULE,
+    NARRATION_STYLE_RULES,
+    STORYBOARD_SYSTEM_INSTRUCTION,
     STORYBOARD_SCHEMA,
     VISION_NOTES_SCHEMA,
     FilmFacts,
@@ -572,6 +576,23 @@ class AiPipelineTests(unittest.TestCase):
             )
         self.assertEqual(requested_models, ["mock-model", "gemini-3.5-flash-lite"])
 
+    def test_narration_style_rules_are_compact_and_fact_grounded(self):
+        lines = [line for line in NARRATION_STYLE_RULES.splitlines() if line.strip()]
+        self.assertLessEqual(len(lines), 16)
+        self.assertIn("PRIORYTET:", lines[0])
+        for marker in (
+            "Wszystkie przykłady", "Na zdjęciu widać", "place_label", "taken_at",
+            "vision_notes", "nie są autorytatywne", "nigdy nie zmyślaj",
+            "Poranek w Omanie, jeszcze w miękkim świetle", "caption photo",
+            "video zachowuje caption=\"\"", "title_card", "Zaskocz mnie",
+        ):
+            self.assertIn(marker, NARRATION_STYLE_RULES)
+        self.assertEqual(STORYBOARD_RESPONSE_SCHEMA["properties"]["scenes"]["items"]["properties"]["caption"]["minLength"], 0)
+        for marker in ("pierwszeństwo", "Nigdy nie znosi", "vision_notes", "video/title_card", "formatu odpowiedzi"):
+            self.assertIn(marker, EDIT_STYLE_OVERRIDE_RULE)
+        self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, STORYBOARD_SYSTEM_INSTRUCTION)
+
     def test_storyboard_prompt_adds_voiceover_readability_only_when_selected(self):
         facts = FilmFacts("", frozenset(), None, None)
         subtitles = _story_prompt("podróż", "ciepło", facts, [], min_scenes=1, max_scenes=2)
@@ -801,7 +822,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
             self.assertIn("Zwróć od 1 do 1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
-            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+            self.assertIn("Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md", prompt)
             self.assertIn("Nie przenoś detali między zdjęciami", prompt)
             self.assertIn("Nie układaj obok siebie dwóch zdjęć z tym samym burst_id", prompt)
             self.assertIn("prawie identyczne duble z tej samej chwili są zabronione", prompt)
@@ -877,6 +898,9 @@ class AiPipelineTests(unittest.TestCase):
             ],
         }
         def concepts_response_for_project(kwargs, _call):
+            self.assertIn(NARRATION_STYLE_RULES, kwargs["config"].system_instruction)
+            self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["config"].system_instruction)
+            self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["contents"])
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
             self.assertEqual(payload["ordering_mode"], "auto")
@@ -901,6 +925,11 @@ class AiPipelineTests(unittest.TestCase):
         def story_response(kwargs, call):
             prompt = kwargs["contents"]
             prompts.append(prompt)
+            self.assertIn(NARRATION_STYLE_RULES, kwargs["config"].system_instruction)
+            if call == 1:
+                self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["config"].system_instruction)
+            else:
+                self.assertIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["config"].system_instruction)
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             if call == 1:
                 self.assertEqual(payload["selected_concept"]["id"], 2)
@@ -912,7 +941,7 @@ class AiPipelineTests(unittest.TestCase):
                 self.assertEqual(payload["narrator_voice"], "we")
                 self.assertEqual(payload["people_present"], "Ania i Tomek")
                 self.assertIn("nigdy nie przeskakuj na ja", prompt)
-                self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+                self.assertIn("Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md", prompt)
                 self.assertIn("Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością", prompt)
                 caption, duration = "", 2.8
             else:
@@ -1011,7 +1040,7 @@ class AiPipelineTests(unittest.TestCase):
             prompt = kwargs["contents"]
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             self.assertEqual(payload["facts_md"], notes_text)
-            self.assertIn("facts_md, answers_to_questions i user_feedback to jawne dane użytkownika", prompt)
+            self.assertIn("Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md", prompt)
             return SimpleNamespace(text=json.dumps({
                 "title": "Wiatr w górach",
                 "scenes": [{"scene_order": 1, "photo_id": photo_ids[0], "caption": "Wiatr zrobił z parasola bohatera dnia.", "duration_s": 5.0, "uncertain": False, "facts_used": []}],
@@ -1294,7 +1323,7 @@ class AiPipelineTests(unittest.TestCase):
             [{"photo_id": photo_id, "vision_notes": "jasna plaża i skały"}],
             min_scenes=1, max_scenes=1,
         )
-        self.assertIn("nie wnioskuj, że Oman", prompt)
+        self.assertIn("Nie wnioskuj, że Oman", prompt)
         self.assertIn("ostrzeżenie", prompt)
         self.assertIn("nie blokuj storyboardu", prompt)
 
