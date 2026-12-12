@@ -84,20 +84,27 @@ class CreatorWebTests(unittest.TestCase):
     def write_json(self, name, value):
         (self.project / name).write_text(json.dumps(value), encoding="utf-8")
 
-    def request(self, path, *, data=None, token=None, method=None):
+    def request(self, path, *, data=None, token=None, method=None, headers=None, return_headers=False):
         body = json.dumps(data).encode() if data is not None else None
         request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
         if body is not None:
             request.add_header("Content-Type", "application/json")
         request.add_header("X-Creator-Token", token or self.token)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
         try:
             with urlopen(request, timeout=4) as response:
                 content_type = response.headers.get("Content-Type", "")
                 content = response.read()
+                if return_headers:
+                    return response.status, content_type, content, response.headers
                 return response.status, content_type, content
         except HTTPError as exc:
             try:
-                return exc.code, exc.headers.get("Content-Type", ""), exc.read()
+                content = exc.read()
+                if return_headers:
+                    return exc.code, exc.headers.get("Content-Type", ""), content, exc.headers
+                return exc.code, exc.headers.get("Content-Type", ""), content
             finally:
                 exc.close()
 
@@ -611,6 +618,9 @@ class CreatorWebTests(unittest.TestCase):
             "deleteProjectModal", "Co zostanie trwale usunięte", "Co pozostaje bezpieczne",
             "Oryginalne zdjęcia i folder źródłowy", "Usuń projekt trwale",
             "project-month-group", "source-path-button", "Zamknij komunikat",
+            "Wszystkie", "Zdjęcia", "Wideo", "WIDEO ·",
+            "Ustaw początek z podglądu", "Ustaw koniec z podglądu",
+            "+ Kolejny fragment", "Dźwięk z wideo", "Plik nie ma ścieżki dźwiękowej",
         ):
             self.assertIn(marker, html)
         script = compact_script(html)
@@ -618,7 +628,8 @@ class CreatorWebTests(unittest.TestCase):
             "sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives",
             "busyLockState", "polishCount", "plansze", "sceny", "group_key",
             "open-source-folder", "resetTransientProjectUi", "clearTransientMessages",
-            "feedbackText",
+            "feedbackText", "scene-video-preview", "visual.controls = true",
+            "parseVideoTime", "formatVideoTime", "mediaFilter", "video_audio", "addVideoToStoryboard",
         ):
             self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
@@ -1091,6 +1102,102 @@ class CreatorWebTests(unittest.TestCase):
             gate.set()
         self.assertEqual(self.wait_job(job_id)["status"], "done")
         self.assertFalse(self.app.project(self.project_id)["busy"])
+
+    def _add_video_media(self, *, duration=240.0, has_audio=True, suffix=".mp4"):
+        video_path = self.root / "photos" / f"clip{suffix}"
+        video_path.write_bytes(bytes(range(256)) * 8)
+        video_id = "000000000003"
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            "photo_id": video_id, "media_type": "video", "relative_path": video_path.name,
+            "duration_s": duration, "width": 1920, "height": 1080, "fps": 30,
+            "has_audio": has_audio, "preview_path": f"previews/{video_id}.jpg",
+        })
+        (self.project / "previews" / f"{video_id}.jpg").write_bytes((self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes())
+        self.write_json("manifest.json", manifest)
+        return video_id, video_path
+
+    def test_video_scenes_allow_repeated_ids_long_clips_and_force_muted_without_audio(self):
+        video_id, _path = self._add_video_media(duration=240.0, has_audio=False)
+        saved = self.app.save_storyboard(self.project_id, {"title": "Video", "scenes": [
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 0, "clip_end_s": 180,
+             "duration_s": 180, "video_audio": "on", "caption": "must disappear"},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 190, "clip_end_s": 240,
+             "duration_s": 50, "video_audio": "muted", "caption": "also empty"},
+        ]})
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [video_id, video_id])
+        self.assertEqual(saved["scenes"][0]["duration_s"], 180)
+        self.assertEqual(saved["scenes"][0]["video_audio"], "muted")
+        self.assertEqual(saved["scenes"][0]["caption"], "")
+        self.assertEqual(saved["scenes"][1]["caption"], "")
+        with self.assertRaises(ValueError):
+            self.app.save_storyboard(self.project_id, {"title": "Bad", "scenes": [
+                {"scene_type": "video", "photo_id": video_id, "clip_start_s": 239.5, "clip_end_s": 240,
+                 "duration_s": 0.5},
+            ]})
+
+    def test_project_list_counts_unique_photo_and_video_ids(self):
+        video_id, _path = self._add_video_media()
+        self.app.save_storyboard(self.project_id, {"title": "Mixed", "scenes": [
+            {"scene_type": "photo", "photo_id": self.ids[0], "caption": "", "duration_s": 5},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 0, "clip_end_s": 5, "duration_s": 5},
+            {"scene_type": "video", "photo_id": video_id, "clip_start_s": 10, "clip_end_s": 15, "duration_s": 5},
+            {"scene_type": "title_card", "photo_id": None, "caption": "Rozdział", "duration_s": 2},
+        ]})
+        listed = next(item for item in self.app.list_projects() if item["project_id"] == self.project_id)
+        self.assertEqual(listed["total_photo_count"], 3)
+        self.assertEqual(listed["used_photo_count"], 2)
+
+    def test_video_original_endpoint_streams_single_ranges_and_ignores_multirange(self):
+        video_id, path = self._add_video_media()
+        expected = path.read_bytes()
+        status, content_type, body, headers = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}", return_headers=True,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "video/mp4")
+        self.assertEqual(body, expected)
+        self.assertEqual(headers.get("Accept-Ranges"), "bytes")
+        self.assertEqual(int(headers.get("Content-Length")), len(expected))
+
+        for range_header, start, end in (("bytes=10-", 10, len(expected) - 1),
+                                         ("bytes=10-19", 10, 19),
+                                         ("bytes=-7", len(expected) - 7, len(expected) - 1)):
+            with self.subTest(range=range_header):
+                status, _type, body, headers = self.request(
+                    f"/api/projects/{self.project_id}/original/{video_id}",
+                    headers={"Range": range_header}, return_headers=True,
+                )
+                self.assertEqual(status, 206)
+                self.assertEqual(body, expected[start:end + 1])
+                self.assertEqual(headers.get("Content-Range"), f"bytes {start}-{end}/{len(expected)}")
+                self.assertEqual(int(headers.get("Content-Length")), end - start + 1)
+
+        status, _type, body = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}",
+            headers={"Range": "bytes=0-10, 20-30"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, expected)
+        status, _type, _body, headers = self.request(
+            f"/api/projects/{self.project_id}/original/{video_id}",
+            headers={"Range": "bytes=999999-"}, return_headers=True,
+        )
+        self.assertEqual(status, 416)
+        self.assertEqual(headers.get("Content-Range"), f"bytes */{len(expected)}")
+
+    def test_streaming_response_quietly_handles_aborted_client(self):
+        _video_id, path = self._add_video_media()
+        handler = object.__new__(self.server.RequestHandlerClass)
+        handler.headers = {}
+        handler.wfile = Mock()
+        handler.wfile.write.side_effect = ConnectionAbortedError("client cancelled")
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        self.server.RequestHandlerClass.send_media_file(handler, path)
+        handler.send_response.assert_called_once_with(200)
+        handler.wfile.write.assert_called_once()
 
     def test_delete_project_endpoint_keeps_source_photos_and_rejects_traversal(self):
         original = self.root / "photos" / "day" / "0.jpg"
