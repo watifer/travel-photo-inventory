@@ -36,6 +36,23 @@ class VideoFramesOfflineTests(unittest.TestCase):
             for frame in frames:
                 frame.close()
 
+            temp_dirs = []
+            def one_bad_output(command, **_kwargs):
+                output = Path(command[-1])
+                temp_dirs.append(output.parent)
+                if len(temp_dirs) == 2:
+                    output.write_bytes(b"")  # FFmpeg sometimes exits zero but leaves an empty JPEG at EOF.
+                else:
+                    Image.new("RGB", (12, 8), "blue").save(output)
+                return subprocess.CompletedProcess(command, 0)
+            frames, warning = extract_video_keyframes(source, 10, "ffmpeg", fallback_thumb_path=thumb, runner=one_bad_output)
+            self.assertEqual(len(frames), 2)
+            self.assertIsNotNone(warning)
+            self.assertTrue(all(not directory.exists() for directory in temp_dirs))
+            for frame in frames:
+                frame.close()
+
+            self.assertEqual(_keyframe_times(0.3), [0.045, 0.15, 0.255])
             frames, warning = extract_video_keyframes(source, 10, "ffmpeg", fallback_thumb_path=thumb,
                 runner=lambda command, **_kwargs: subprocess.CompletedProcess(command, 1))
             self.assertEqual(len(frames), 1)

@@ -814,7 +814,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(set(payload), {
                 "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
                 "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
-                "ordering_mode", "focus_person", "narrator_mode", "narrator_voice", "people_present", "ai_include_videos",
+                "ordering_mode", "focus_person", "narrator_mode", "narrator_voice", "people_present", "ai_include_videos", "video_default_clip_s",
             })
             self.assertEqual(set(payload["vision_notes"][0]), {
                 "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
@@ -1343,18 +1343,21 @@ class AiPipelineTests(unittest.TestCase):
                 max_vision_photos=5, include_videos=True, execute=True, client=fake,
                 sleep=lambda _delay: None, stream=io.StringIO(),
             )
-            self.assertEqual(result["completed_count"], 5)
-            self.assertEqual(sheet.call_count, 4, "unused photo-selection seats are deterministically recovered for video candidates")
+            self.assertEqual(result["completed_count"], 2)
+            self.assertEqual(sheet.call_count, 1, "mixed projects reserve one video slot at a five-item budget")
             payloads = [
                 json.loads(part.text.removeprefix("PHOTO_METADATA "))
                 for part in fake.models.calls[0]["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
             video_metadata = [item for item in payloads if item["photo_id"] in video_ids]
-            self.assertEqual({item["photo_id"] for item in video_metadata}, set(video_ids))
-            self.assertTrue(all(item["media_type"] == "video" and item["has_audio"] for item in video_metadata))
+            self.assertEqual(len(video_metadata), 1)
+            self.assertIn(video_metadata[0]["photo_id"], video_ids)
+            self.assertTrue(video_metadata[0]["media_type"] == "video" and video_metadata[0]["has_audio"])
+            self.assertEqual(video_metadata[0]["orientation"], "landscape")
+            self.assertTrue(video_metadata[0]["relative_path"].endswith(".mp4"))
             notes = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
-            self.assertTrue(set(video_ids).issubset({item["photo_id"] for item in notes["photos"]}))
+            self.assertIn(video_metadata[0]["photo_id"], {item["photo_id"] for item in notes["photos"]})
             calls = len(fake.models.calls)
             resumed = run_describe(
                 "test-project", config_path=self.config, project_dir=self.project,
@@ -1363,6 +1366,56 @@ class AiPipelineTests(unittest.TestCase):
             )
             self.assertEqual(resumed["api_calls"], 0)
             self.assertEqual(len(fake.models.calls), calls)
+
+    def test_failed_selected_clip_releases_its_slot_to_next_candidate_within_global_limit(self):
+        self.write_project(1)
+        video_ids = ["abcdef123456", "abcdef123457"]
+        source = self.root / "source"; source.mkdir()
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8")); manifest["source_root"] = str(source)
+        for index, video_id in enumerate(video_ids):
+            filename = f"clip-{index}.mp4"
+            (source / filename).write_bytes(b"fake")
+            _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+            manifest["photos"].append({**_photo(video_id, index=index + 2), "relative_path": filename,
+                                        "media_type": "video", "duration_s": 12.0, "has_audio": False})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline._video_contact_sheet_bytes", side_effect=[None, b"replacement-contact-sheet"]) as sheet, patch(
+            "photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"
+        ):
+            result = run_describe("test-project", config_path=self.config, project_dir=self.project,
+                                  max_vision_photos=4, include_videos=True, execute=True, client=fake,
+                                  sleep=lambda _delay: None, stream=io.StringIO())
+        self.assertEqual(sheet.call_count, 2)
+        self.assertEqual(result["completed_count"], 2)
+        selected = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))["vision_photo_ids"]
+        self.assertEqual(len(selected), 2)
+        self.assertTrue(any(item in selected for item in video_ids))
+
+    def test_video_only_projects_obey_global_budget_and_zero_means_all(self):
+        self.write_project(1)
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"] = []
+        ids = []
+        for index in range(5):
+            video_id = f"{index + 100:012x}"
+            ids.append(video_id)
+            _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+            manifest["photos"].append({**_photo(video_id, index=index), "relative_path": f"clip-{index}.mp4",
+                                        "media_type": "video", "duration_s": 10 + index, "has_audio": False,
+                                        "taken_at": f"2026-04-0{index + 1}T12:00:00+00:00"})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        limited = run_describe("test-project", config_path=self.config, project_dir=self.project,
+                               max_vision_photos=3, include_videos=True, stream=io.StringIO())
+        self.assertEqual(limited["pending_count"], 3)
+        chosen = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))["vision_photo_ids"]
+        self.assertEqual(len(chosen), 3)
+        self.assertEqual(chosen, sorted(chosen, key=lambda pid: ids.index(pid)))
+        unlimited = run_describe("test-project", config_path=self.config, project_dir=self.project,
+                                 max_vision_photos=0, include_videos=True, stream=io.StringIO())
+        self.assertEqual(unlimited["pending_count"], 5)
 
     def test_unavailable_video_without_project_thumbnail_is_skipped_not_uploaded(self):
         self.write_project(1)
@@ -1404,11 +1457,15 @@ class AiPipelineTests(unittest.TestCase):
              "clip_start_s": 2, "clip_end_s": 5, "caption": "nie powinno zostać", "duration_s": 4},
             {"scene_order": 2, "scene_type": "video", "photo_id": video_id,
              "clip_start_s": 5, "clip_end_s": 8, "caption": "ignore", "facts_used": ["F1"]},
-        ]}, allowed_photo_ids=set(), allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=3,
+            {"scene_order": 3, "scene_type": "photo", "photo_id": video_id,
+             "clip_start_s": float("nan"), "clip_end_s": True, "duration_s": float("inf"), "caption": "ignore"},
+        ]}, allowed_photo_ids=set(), allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=4,
            allowed_video_media={video_id: {"duration_s": 10}}, include_videos=True)
-        self.assertEqual(len(generated["scenes"]), 2)
+        self.assertEqual(len(generated["scenes"]), 3)
         self.assertTrue(all(scene["scene_type"] == "video" for scene in generated["scenes"]))
-        self.assertEqual([scene["duration_s"] for scene in generated["scenes"]], [3.0, 3.0])
+        self.assertEqual([scene["duration_s"] for scene in generated["scenes"]], [5.0, 5.0, 5.0])
+        self.assertEqual((generated["scenes"][2]["clip_start_s"], generated["scenes"][2]["clip_end_s"]), (0.0, 5.0))
+        self.assertTrue(all(scene["video_audio"] == "muted" and scene["caption"] == "" and scene["facts_used"] == [] for scene in generated["scenes"]))
 
 
     def test_storyboard_ai_can_propose_normalized_video_scene_when_enabled(self):
@@ -1441,7 +1498,7 @@ class AiPipelineTests(unittest.TestCase):
                            sleep=lambda _delay: None, stream=io.StringIO())
         saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
         video_scene = next(scene for scene in saved["scenes"] if scene["scene_type"] == "video")
-        self.assertEqual((video_scene["clip_start_s"], video_scene["clip_end_s"], video_scene["duration_s"]), (3.0, 7.0, 4.0))
+        self.assertEqual((video_scene["clip_start_s"], video_scene["clip_end_s"], video_scene["duration_s"]), (0.0, 5.0, 5.0))
         self.assertEqual(video_scene["caption"], "")
         self.assertEqual(video_scene["facts_used"], [])
         self.assertEqual(video_scene["video_audio"], "muted")
@@ -1458,7 +1515,7 @@ class AiPipelineTests(unittest.TestCase):
             {"scene_order": 1, "scene_type": "photo", "photo_id": photo_ids[0], "caption": "A", "duration_s": 4, "facts_used": [], "uncertain": False},
             {"scene_order": 2, "scene_type": "video", "photo_id": video_id, "caption": "", "clip_start_s": 1.0, "clip_end_s": 3.0, "duration_s": 2.0, "video_audio": "muted", "facts_used": [], "uncertain": False},
             {"scene_order": 3, "scene_type": "photo", "photo_id": photo_ids[1], "caption": "B", "duration_s": 4, "facts_used": [], "uncertain": False},
-            {"scene_order": 4, "scene_type": "video", "photo_id": video_id, "caption": "", "clip_start_s": 8.0, "clip_end_s": 10.0, "duration_s": 2.0, "video_audio": "muted", "facts_used": [], "uncertain": False},
+            {"scene_order": 4, "scene_type": "video", "photo_id": video_id, "caption": "", "clip_start_s": 8.0, "clip_end_s": 10.0, "duration_s": 2.0, "video_audio": "on", "facts_used": [], "uncertain": False},
         ]}
         (self.project / "storyboard.json").write_text(json.dumps(existing), encoding="utf-8")
 
@@ -1466,10 +1523,14 @@ class AiPipelineTests(unittest.TestCase):
             prompt = kwargs["contents"]
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             refs = payload["existing_storyboard_to_revise"]["scenes"]
-            self.assertEqual([scene["scene_ref"] for scene in refs if scene["scene_type"] == "video"], ["video-cut-2", "video-cut-4"])
+            self.assertEqual([scene["scene_ref"] for scene in refs if scene["scene_type"] == "video"], ["S2", "S4"])
             return SimpleNamespace(text=json.dumps({"title": "Film po poprawie", "scenes": [
                 {"scene_order": 1, "scene_type": "photo", "photo_id": photo_ids[0], "caption": "A poprawione", "duration_s": 4, "uncertain": False, "facts_used": []},
                 {"scene_order": 2, "scene_type": "photo", "photo_id": photo_ids[1], "caption": "B poprawione", "duration_s": 4, "uncertain": False, "facts_used": []},
+                {"scene_order": 3, "scene_type": "video", "scene_ref": "unknown", "photo_id": video_id,
+                 "clip_start_s": 1.2, "clip_end_s": 3.1, "duration_s": 1.9, "video_audio": "muted"},
+                {"scene_order": 4, "scene_type": "video", "scene_ref": "unknown", "photo_id": video_id,
+                 "clip_start_s": 7.8, "clip_end_s": 10.2, "duration_s": 2.4, "video_audio": "muted"},
             ]}))
         fake = FakeClient(reply)
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
@@ -1479,7 +1540,8 @@ class AiPipelineTests(unittest.TestCase):
         saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
         video_scenes = [scene for scene in saved["scenes"] if scene["scene_type"] == "video"]
         self.assertEqual([(scene["clip_start_s"], scene["clip_end_s"]) for scene in video_scenes], [(1.0, 3.0), (8.0, 10.0)])
-        self.assertTrue(all("scene_ref" not in scene for scene in saved["scenes"]))
+        self.assertEqual([scene["video_audio"] for scene in video_scenes], ["muted", "on"])
+        self.assertTrue(all("scene_ref" not in scene and "_matched_scene_ref" not in scene for scene in saved["scenes"]))
 
 
 if __name__ == "__main__":

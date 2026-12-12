@@ -1030,10 +1030,6 @@
                 </select>
               </div>
               <div class="field">
-                <label><input id="aiIncludeVideos" type="checkbox" /> AI może proponować klipy wideo</label>
-                <div class="muted">Domyślnie włączone, gdy projekt zawiera klipy. Sceny wideo dodane ręcznie pozostają dostępne.</div>
-              </div>
-              <div class="field">
                 <label>Głośność muzyki</label
                 ><select id="musicVolume">
                   <option value="0.2">Cicho</option>
@@ -1088,6 +1084,10 @@
               <div class="progress-bar" id="progressBar"></div>
             </div>
             <div class="status" id="taskStatus"></div>
+            <div id="aiVideoOptionField" class="field hidden">
+              <label><input id="aiIncludeVideos" type="checkbox" /> Pozwól AI wstawiać klipy wideo do scenariusza</label>
+              <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
+            </div>
             <div class="row">
               <button class="btn large" id="prepareBtn">
                 Przeanalizuj zdjęcia i zaproponuj pomysły</button
@@ -2007,6 +2007,7 @@
         $("year").value = s.year || "";
         $("includeCredits").checked = s.include_credits !== false;
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
+        $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
         aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
           "hidden",
@@ -2132,6 +2133,8 @@
         return () => (stopped = true);
       }
       $("newBtn").onclick = () => {
+        allPhotos = [];
+        $("aiVideoOptionField").classList.add("hidden");
         clearTransientMessages();
         resetTransientProjectUi();
         $("createBtn").classList.remove("hidden");
@@ -2378,12 +2381,16 @@
         }
       };
       async function refreshProject() {
-        if (project)
+        if (project) {
           project = await api(
             "/api/project/" + encodeURIComponent(project.project_id),
             null,
             "GET",
           );
+          const mediaList = await api(`/api/project/${encodeURIComponent(project.project_id)}/photos`, null, "GET");
+          allPhotos = mediaList.photos || [];
+          $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
+        }
       }
       function showTaskButton(button, id, label) {
         const isRender = button.id === "renderBtn",
@@ -3791,6 +3798,8 @@
       $("homeBtn").onclick = async () => {
         clearTransientMessages();
         project = null;
+        allPhotos = [];
+        $("aiVideoOptionField").classList.add("hidden");
         resetTransientProjectUi();
         $("landing").append($("newForm"));
         $("newForm").classList.add("hidden");

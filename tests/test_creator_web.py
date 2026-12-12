@@ -524,13 +524,15 @@ class CreatorWebTests(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["photos"].append({"photo_id": "abcdef123456", "media_type": "video"})
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        self.assertTrue(self.app._state(self.project)["ai_include_videos"])
-        manifest["photos"] = [item for item in manifest["photos"] if item.get("media_type") != "video"]
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-        self.assertTrue(self.app._state(self.project)["ai_include_videos"], "reopen/rescan must not override the persisted choice")
+        self.assertTrue(self.app._state(self.project)["ai_include_videos"], "legacy projects derive the default when no choice is saved")
         saved = self.app.save_project_state(self.project_id, {"ai_include_videos": False})
         self.assertFalse(saved["ai_include_videos"])
+        manifest["photos"] = [item for item in manifest["photos"] if item.get("media_type") != "video"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         self.assertFalse(self.app._state(self.project)["ai_include_videos"])
+        manifest["photos"].append({"photo_id": "abcdef123456", "media_type": "video"})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertFalse(self.app._state(self.project)["ai_include_videos"], "rescan/reopen must preserve an explicitly saved false")
         with self.assertRaises(ValueError):
             self.app.save_project_state(self.project_id, {"ai_include_videos": "yes"})
 
@@ -655,7 +657,7 @@ class CreatorWebTests(unittest.TestCase):
             "project-month-group", "source-path-button", "Zamknij komunikat",
             "Wszystkie", "Zdjęcia", "Wideo", "WIDEO ·",
             "Ustaw początek z podglądu", "Ustaw koniec z podglądu",
-            "aiIncludeVideos", "AI może proponować klipy wideo", "Podmień scenę klipem wideo",
+            "aiIncludeVideos", "Pozwól AI wstawiać klipy wideo do scenariusza", "AI dobierze wstępne fragmenty na podstawie 3 klatek", "Podmień scenę klipem wideo",
             "+ Kolejny fragment", "Dźwięk z wideo", "Plik nie ma ścieżki dźwiękowej",
             "storyboard-warning", "Film można renderować mimo tej uwagi.",
         ):

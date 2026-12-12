@@ -101,6 +101,17 @@ def _rmtree_readonly_retry(function: Callable[..., Any], path: str, error_info: 
         raise error
 
 
+def _manifest_has_video(folder: Path) -> bool:
+    path = folder / "manifest.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        return any(isinstance(item, dict) and item.get("media_type") == "video" for item in manifest.get("photos", [])) if isinstance(manifest, dict) else False
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+
+
 def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -> dict[str, Any]:
     previous = dict(base or {})
     text_fields = {
@@ -347,14 +358,9 @@ class CreatorApp:
             return _clean_state({})
         if not path.is_file():
             state = _clean_state({})
-            manifest_path = folder / "manifest.json"
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() and not manifest_path.is_symlink() else {}
-                state["ai_include_videos"] = any(isinstance(item, dict) and item.get("media_type") == "video" for item in manifest.get("photos", [])) if isinstance(manifest, dict) else False
-                if manifest_path.is_file():
-                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                pass
+            state["ai_include_videos"] = _manifest_has_video(folder)
+            if (folder / "manifest.json").is_file() and not (folder / "manifest.json").is_symlink():
+                _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
             return state
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -367,20 +373,14 @@ class CreatorApp:
                     raw_state["title"] = raw_state.get("subtitle", "")
                     raw_state["subtitle"] = ""
                 if "ai_include_videos" not in raw_state:
-                    manifest_path = folder / "manifest.json"
-                    try:
-                        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() and not manifest_path.is_symlink() else {}
-                        raw_state["ai_include_videos"] = any(
-                            isinstance(item, dict) and item.get("media_type") == "video"
-                            for item in manifest.get("photos", [])
-                        ) if isinstance(manifest, dict) else False
-                    except (OSError, UnicodeError, json.JSONDecodeError):
-                        raw_state["ai_include_videos"] = False
+                    raw_state["ai_include_videos"] = _manifest_has_video(folder)
                     _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
                 return _clean_state(raw_state)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
-        return _clean_state({})
+        state = _clean_state({})
+        state["ai_include_videos"] = _manifest_has_video(folder)
+        return state
 
     def _save_state(self, folder: Path, changes: dict[str, Any]) -> dict[str, Any]:
         state = _clean_state(changes, base=self._state(folder))
@@ -1633,6 +1633,7 @@ class CreatorApp:
                     participants=payload.get("participants", state.get("credit_people", "")),
                     narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
                     include_videos=state.get("ai_include_videos", False),
+                    video_default_clip_s=self._video_default_clip_s(),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
