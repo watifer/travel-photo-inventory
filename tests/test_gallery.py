@@ -192,7 +192,7 @@ class GalleryStoreTests(unittest.TestCase):
                 self.assertTrue(store.thumbnail_dir.is_relative_to(unsafe_root.resolve()))
 
                 subprocess.run(
-                    ["git", "-C", str(repo), "add", "-f", store.state_path.relative_to(repo).as_posix()],
+                    ["git", "-C", str(repo), "add", "-f", store.state_path.resolve().relative_to(repo.resolve()).as_posix()],
                     check=True,
                 )
                 original_state = store.state_path.read_bytes()
