@@ -1411,6 +1411,41 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual([scene["duration_s"] for scene in generated["scenes"]], [3.0, 3.0])
 
 
+    def test_storyboard_ai_can_propose_normalized_video_scene_when_enabled(self):
+        photo_ids = self.write_project(1, with_vision_notes=True)
+        video_id = "abcdef123456"
+        _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"].append({**_photo(video_id, index=2), "relative_path": "clip.mp4", "media_type": "video", "duration_s": 12.0, "has_audio": True})
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        notes_path = self.project / "vision_notes.json"
+        notes = json.loads(notes_path.read_text(encoding="utf-8"))
+        notes["photos"].append({"photo_id": video_id, "media_type": "video", "duration_s": 12.0,
+                                "has_audio": True, "taken_at": None, "folder_tags": [], "place_label": None,
+                                "vision_notes": "Ruchliwa ulica z samochodami."})
+        notes_path.write_text(json.dumps(notes), encoding="utf-8")
+        def reply(kwargs, _call):
+            prompt = kwargs["contents"]
+            payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+            self.assertTrue(payload["ai_include_videos"])
+            self.assertIn(video_id, [item["photo_id"] for item in payload["vision_notes"]])
+            return SimpleNamespace(text=json.dumps({"title": "Klip w mieście", "scenes": [
+                {"scene_order": 1, "scene_type": "photo", "photo_id": photo_ids[0], "caption": "Początek", "duration_s": 4, "uncertain": False, "facts_used": []},
+                {"scene_order": 2, "scene_type": "video", "photo_id": video_id, "clip_start_s": 3, "clip_end_s": 7,
+                 "duration_s": 999, "video_audio": "on", "caption": "powinno być puste", "facts_used": ["F1"]},
+            ]}))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_storyboard("test-project", config_path=self.config, project_dir=self.project,
+                           include_videos=True, execute=True, force=True, client=FakeClient(reply),
+                           sleep=lambda _delay: None, stream=io.StringIO())
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        video_scene = next(scene for scene in saved["scenes"] if scene["scene_type"] == "video")
+        self.assertEqual((video_scene["clip_start_s"], video_scene["clip_end_s"], video_scene["duration_s"]), (3.0, 7.0, 4.0))
+        self.assertEqual(video_scene["caption"], "")
+        self.assertEqual(video_scene["facts_used"], [])
+        self.assertEqual(video_scene["video_audio"], "muted")
+
     def test_feedback_preserves_multiple_noncontiguous_manual_video_cuts_when_ai_videos_off(self):
         photo_ids = self.write_project(2, with_vision_notes=True)
         video_id = "abcdef123456"
