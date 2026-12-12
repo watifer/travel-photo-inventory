@@ -208,12 +208,137 @@
       .choice:hover {
         border-color: var(--accent);
       }
+      .project-grid {
+        display: block;
+      }
+      .project-month-group + .project-month-group {
+        margin-top: 22px;
+      }
+      .project-month-heading {
+        margin: 0 0 10px;
+        color: #34444c;
+        font-size: 1.08rem;
+      }
+      .project-month-cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+        gap: 12px;
+      }
+      .project-card {
+        min-width: 0;
+        display: grid;
+        gap: 8px;
+        border: 1px solid var(--line);
+        border-radius: 13px;
+        background: #fff;
+        padding: 12px;
+        cursor: pointer;
+      }
+      .project-card:hover {
+        border-color: var(--accent);
+      }
+      .project-card-top {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+      }
       .project-cover {
-        height: 120px;
-        width: 100%;
+        height: 92px;
+        min-width: 0;
+        flex: 1;
         object-fit: cover;
         background: #e7e9e4;
         border-radius: 9px;
+      }
+      .project-card-delete {
+        padding: 5px 8px;
+        color: #765c5b;
+        border: 1px solid #e3d7d5;
+        background: #fff;
+        font-size: 0.8rem;
+      }
+      .project-card-delete:hover {
+        color: #a12e33;
+        border-color: #d98787;
+        background: #fff6f5;
+      }
+      .project-card-open {
+        width: 100%;
+        border: 0;
+        padding: 0;
+        color: inherit;
+        background: transparent;
+        text-align: left;
+        cursor: pointer;
+      }
+      .project-card-open:hover .project-title {
+        color: #226e67;
+      }
+      .project-card-date {
+        font-size: 0.78rem;
+      }
+      .project-card-status {
+        color: #43625f;
+        font-size: 0.84rem;
+      }
+      .source-path-button {
+        width: 100%;
+        padding: 0;
+        overflow: hidden;
+        border: 0;
+        color: #526d8c;
+        background: transparent;
+        text-align: left;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        cursor: pointer;
+        font: inherit;
+        font-size: 0.78rem;
+      }
+      .source-path-button:hover {
+        color: #245c9a;
+        text-decoration: underline;
+      }
+      .notice {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .notice-message {
+        min-width: 0;
+      }
+      .notice-close {
+        flex: 0 0 auto;
+        padding: 0 4px;
+        border: 0;
+        color: inherit;
+        background: transparent;
+        cursor: pointer;
+        font-size: 1.2rem;
+        line-height: 1;
+      }
+      .delete-project-details {
+        padding: 13px;
+        margin: 14px 0;
+        border-radius: 10px;
+        background: #f5f6f5;
+      }
+      .delete-project-details.safe {
+        border: 1px solid #a8d7c5;
+        background: #f1faf6;
+      }
+      .delete-project-details ul {
+        margin-bottom: 0;
+        padding-left: 22px;
+      }
+      .btn.danger {
+        color: #fff;
+        border-color: #a92d34;
+        background: #b6383e;
+      }
+      .btn.danger:hover {
+        background: #98272d;
       }
       .project-title {
         font-weight: 750;
@@ -1102,6 +1227,33 @@
         <div class="status" id="settingsStatus"></div>
       </div>
     </div>
+    <div class="modal hidden" id="deleteProjectModal" role="dialog" aria-modal="true" aria-labelledby="deleteProjectHeading">
+      <div class="modal-box">
+        <div class="modal-head">
+          <h2 id="deleteProjectHeading">Usunąć projekt?</h2>
+          <button class="btn ghost" id="closeDeleteProject" type="button" aria-label="Zamknij">×</button>
+        </div>
+        <p id="deleteProjectIdentity" class="muted"></p>
+        <div class="delete-project-details">
+          <strong>Co zostanie trwale usunięte</strong>
+          <ul>
+            <li>scenariusz i opcje projektu,</li>
+            <li>miniatury podglądu,</li>
+            <li>lokalny indeks wyszukiwania ONNX,</li>
+            <li>cache lektora TTS,</li>
+            <li>wyrenderowane pliki MP4 zapisane w folderze projektu.</li>
+          </ul>
+        </div>
+        <div class="delete-project-details safe">
+          <strong>Co pozostaje bezpieczne</strong>
+          <p>Oryginalne zdjęcia i folder źródłowy na dysku nie zostaną zmienione ani usunięte.</p>
+        </div>
+        <div class="row" style="justify-content: flex-end">
+          <button class="btn secondary" id="cancelDeleteProject" type="button">Anuluj</button>
+          <button class="btn danger" id="confirmDeleteProject" type="button">Usuń projekt trwale</button>
+        </div>
+      </div>
+    </div>
     <div class="toast hidden" id="toast"></div>
     <div
       class="modal hidden"
@@ -1154,7 +1306,8 @@
         step2Mode = "concepts",
         conceptAnswerMap = {},
         previousConceptId = null,
-        voicePreviewDataUrl = null;
+        voicePreviewDataUrl = null,
+        pendingDeleteProject = null;
       const $ = (id) => document.getElementById(id);
       let toastTimer;
       async function api(path, body = null, method = null) {
@@ -1205,16 +1358,85 @@
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => $("toast").classList.add("hidden"), 3000);
       }
+      function clearTransientMessages() {
+        $("notice").classList.add("hidden");
+        $("notice").replaceChildren();
+        $("toast").classList.add("hidden");
+        clearTimeout(toastTimer);
+      }
       function showNotice(text, action = false) {
-        $("notice").textContent = text;
-        $("notice").classList.remove("hidden");
+        const notice = $("notice");
+        notice.replaceChildren();
+        const message = document.createElement("span");
+        message.className = "notice-message";
+        message.textContent = text;
+        notice.append(message);
         if (action) {
           const b = document.createElement("button");
           b.className = "btn secondary";
           b.textContent = "Otwórz Ustawienia";
-          b.onclick = () => $("settingsModal").classList.remove("hidden");
-          $("notice").append(" ", b);
+          b.onclick = () => {
+            clearTransientMessages();
+            $("settingsModal").classList.remove("hidden");
+          };
+          notice.append(b);
         }
+        const close = document.createElement("button");
+        close.className = "notice-close";
+        close.type = "button";
+        close.setAttribute("aria-label", "Zamknij komunikat");
+        close.title = "Zamknij komunikat";
+        close.textContent = "×";
+        close.onclick = clearTransientMessages;
+        notice.append(close);
+        notice.classList.remove("hidden");
+      }
+      function resetTransientProjectUi() {
+        $("feedbackText").value = "";
+        $("feedbackBox").classList.add("hidden");
+        $("photoPicker").replaceChildren();
+        $("photoPicker").classList.add("hidden");
+        document.querySelectorAll(".alt-panel").forEach((node) => node.remove());
+        document.querySelectorAll(".alt-search input").forEach((input) => {
+          input.value = "";
+        });
+        $("questions").replaceChildren();
+        $("concepts").replaceChildren();
+        $("scenes").replaceChildren();
+        $("selectionInfo").classList.add("hidden");
+        $("taskStatus").textContent = "";
+        $("createStatus").textContent = "";
+        $("renderStatus").textContent = "";
+        $("renderSummary").textContent = "";
+        $("sceneCount").textContent = "0 scen";
+        $("filmDuration").textContent = "0:00";
+        $("feedbackStatus").textContent = "";
+        $("renderBar").style.width = "0%";
+        $("progressBar").style.width = "0%";
+        $("feedbackBar").style.width = "0%";
+        selectedConcept = null;
+        conceptAnswerMap = {};
+        previousConceptId = null;
+        allPhotos = [];
+        step2Mode = "concepts";
+        renderTaskId = null;
+        taskId = null;
+        const preview = $("voicePreviewAudio");
+        preview.pause();
+        preview.currentTime = 0;
+        preview.removeAttribute("src");
+        preview.load();
+        preview.classList.add("hidden");
+        voicePreviewDataUrl = null;
+        $("voicePreviewStatus").textContent = "";
+        selectedProfile = "draft";
+        document.querySelectorAll("[data-profile]").forEach((button) => {
+          button.classList.toggle("selected", button.dataset.profile === "draft");
+        });
+        $("settingsModal").classList.add("hidden");
+        $("deleteProjectModal").classList.add("hidden");
+        pendingDeleteProject = null;
+        closePhotoLightbox();
       }
       function humanError(e) {
         const text =
@@ -1227,6 +1449,7 @@
       }
       function setStep(n) {
         if (n === 3 && !project?.storyboard) return;
+        clearTransientMessages();
         document
           .querySelectorAll(".step")
           .forEach((s) =>
@@ -1470,6 +1693,36 @@
           $("taskStatus").textContent =
             `Zapisano bezpiecznie ${completed} z ${completed + pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`;
       }
+      function formatProjectDate(projectData) {
+        if (projectData.created_at_label) return projectData.created_at_label;
+        const date = new Date(projectData.created_at);
+        if (!Number.isFinite(date.getTime())) return "Bez daty";
+        return new Intl.DateTimeFormat("pl-PL", {
+          day: "2-digit", month: "2-digit", year: "numeric",
+          hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        }).format(date).replace(",", " ·");
+      }
+      function projectMonthLabel(groupKey) {
+        if (!/^\d{4}-\d{2}$/.test(groupKey || "")) return "Bez daty";
+        const date = new Date(`${groupKey}-01T12:00:00`);
+        const label = new Intl.DateTimeFormat("pl-PL", {
+          month: "long", year: "numeric",
+        }).format(date);
+        return label.charAt(0).toLocaleUpperCase("pl-PL") + label.slice(1);
+      }
+      function openDeleteProjectModal(projectData) {
+        clearTransientMessages();
+        pendingDeleteProject = projectData;
+        $("deleteProjectIdentity").textContent =
+          `${projectData.title} · ${formatProjectDate(projectData)} · ID: ${projectData.project_id}`;
+        $("deleteProjectModal").classList.remove("hidden");
+        $("cancelDeleteProject").focus();
+      }
+      function closeDeleteProjectModal() {
+        pendingDeleteProject = null;
+        $("deleteProjectModal").classList.add("hidden");
+        clearTransientMessages();
+      }
       async function refreshProjects() {
         const r = await api("/api/projects", null, "GET");
         const root = $("recent");
@@ -1479,25 +1732,104 @@
             '<div class="empty">Nie ma jeszcze projektów. Kliknij „Nowy film”, aby zacząć.</div>';
           return;
         }
-        for (const p of r.projects) {
-          const c = document.createElement("button");
-          c.className = "project-card";
-          c.type = "button";
-          const img = document.createElement("img");
-          img.className = "project-cover";
-          if (p.cover_url) setImage(img, p.cover_url);
-          img.alt = "";
-          const title = document.createElement("div");
-          title.className = "project-title";
-          title.textContent = p.title;
-          const meta = document.createElement("div");
-          meta.className = "muted";
-          meta.textContent = `${p.photo_count} zdjęć · ${stageLabel(p.stage)}`;
-          c.append(img, title, meta);
-          c.onclick = () => openProject(p.project_id);
-          root.append(c);
+        const groups = new Map();
+        for (const item of r.projects) {
+          const key = item.group_key || "";
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(item);
+        }
+        for (const [groupKey, items] of groups) {
+          const section = document.createElement("section");
+          section.className = "project-month-group";
+          const heading = document.createElement("h3");
+          heading.className = "project-month-heading";
+          heading.textContent = projectMonthLabel(groupKey);
+          const cards = document.createElement("div");
+          cards.className = "project-month-cards";
+          for (const p of items) {
+            const card = document.createElement("article");
+            card.className = "project-card";
+            const top = document.createElement("div");
+            top.className = "project-card-top";
+            const img = document.createElement("img");
+            img.className = "project-cover";
+            if (p.cover_url) setImage(img, p.cover_url);
+            img.alt = "";
+            const remove = document.createElement("button");
+            remove.className = "btn project-card-delete";
+            remove.type = "button";
+            remove.textContent = "Usuń";
+            remove.setAttribute("aria-label", `Usuń projekt ${p.title}`);
+            remove.onclick = (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openDeleteProjectModal(p);
+            };
+            top.append(img, remove);
+            const open = document.createElement("button");
+            open.className = "project-card-open";
+            open.type = "button";
+            const date = document.createElement("div");
+            date.className = "muted project-card-date";
+            date.textContent = formatProjectDate(p);
+            const title = document.createElement("div");
+            title.className = "project-title";
+            title.textContent = p.title;
+            const status = document.createElement("div");
+            status.className = "project-card-status";
+            status.textContent = `${Number(p.used_photo_count || 0)}/${Number(p.total_photo_count ?? p.photo_count ?? 0)} zdjęć · ${p.stage === "film" ? "Film gotowy" : "Szkic"}`;
+            open.append(date, title, status);
+            open.onclick = (event) => {
+              event.stopPropagation();
+              openProject(p.project_id);
+            };
+            card.onclick = (event) => {
+              if (!event.target.closest("button")) openProject(p.project_id);
+            };
+            const source = document.createElement("button");
+            source.type = "button";
+            source.className = "source-path-button";
+            source.textContent = p.source_root || "Folder źródłowy niedostępny";
+            source.title = p.source_root || "Brak zapisanej ścieżki źródłowej";
+            source.onclick = async (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              try {
+                await api(`/api/project/${encodeURIComponent(p.project_id)}/open-source-folder`, {}, "POST");
+                toast("Otworzono katalog źródłowy.");
+              } catch (error) {
+                showNotice(error.message || "Nie można otworzyć katalogu źródłowego.");
+              }
+            };
+            card.append(top, open, source);
+            cards.append(card);
+          }
+          section.append(heading, cards);
+          root.append(section);
         }
       }
+      $("closeDeleteProject").onclick = closeDeleteProjectModal;
+      $("cancelDeleteProject").onclick = closeDeleteProjectModal;
+      $("deleteProjectModal").onclick = (event) => {
+        if (event.target === $("deleteProjectModal")) closeDeleteProjectModal();
+      };
+      $("confirmDeleteProject").onclick = async () => {
+        if (!pendingDeleteProject) return;
+        const projectId = pendingDeleteProject.project_id;
+        const button = $("confirmDeleteProject");
+        button.disabled = true;
+        try {
+          await api(`/api/project/${encodeURIComponent(projectId)}`, null, "DELETE");
+          closeDeleteProjectModal();
+          await refreshProjects();
+          toast("Projekt został trwale usunięty.");
+        } catch (error) {
+          closeDeleteProjectModal();
+          showNotice(error.message || "Nie udało się usunąć projektu.");
+        } finally {
+          button.disabled = false;
+        }
+      };
       function normalizeQuestionText(text) {
         return String(text || "")
           .trim()
@@ -1624,6 +1956,8 @@
         updateCustomScenes();
       }
       async function openProject(id) {
+        clearTransientMessages();
+        resetTransientProjectUi();
         try {
           project = await api(
             "/api/project/" + encodeURIComponent(id),
@@ -1709,6 +2043,8 @@
         return () => (stopped = true);
       }
       $("newBtn").onclick = () => {
+        clearTransientMessages();
+        resetTransientProjectUi();
         $("createBtn").classList.remove("hidden");
         $("saveProjectSettings").classList.add("hidden");
         $("sourcePath").disabled = false;
@@ -1736,7 +2072,13 @@
         $("motion").value = "standard";
         $("portrait").value = "blur";
         $("captionStyle").value = "cinema";
+        $("videoEncoder").value = "auto";
         $("musicVolume").value = "0.4";
+        $("narrationMode").value = "subtitles";
+        $("voiceId").value = "marek";
+        $("voiceSpeed").value = "normal";
+        $("voiceoverOptions").classList.add("hidden");
+        document.querySelectorAll("#newForm details").forEach((details) => { details.open = false; });
         $("minScenes").value = 25;
         $("maxScenes").value = 35;
         document
@@ -1750,7 +2092,13 @@
       $("cancelNew").onclick = () => {
         if (project) {
           setStep(2);
-        } else $("newForm").classList.add("hidden");
+        } else {
+          clearTransientMessages();
+          resetTransientProjectUi();
+          ["sourcePath", "musicPath", "projectName", "filmTitle", "notes", "subtitle", "year", "focusPerson", "creditPeople", "creditPlaces", "creditOther"].forEach((id) => { $(id).value = ""; });
+          $("createStatus").textContent = "";
+          $("newForm").classList.add("hidden");
+        }
       };
       $("pickSource").onclick = () => pick("folder", "sourcePath");
       $("pickMusic").onclick = () => pick("music", "musicPath");
@@ -1995,6 +2343,7 @@
               status.textContent =
                 "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
             } else if (isFeedback) {
+              $("feedbackText").value = "";
               status.textContent =
                 "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
             }
@@ -2919,6 +3268,7 @@
         };
       }
       function closePhotoLightbox() {
+        clearTransientMessages();
         $("photoLightbox").classList.add("hidden");
         lightboxPhotoId = null;
         lightboxPrimaryHandler = null;
@@ -2935,7 +3285,16 @@
       $("photoLightbox").onclick = (e) => {
         if (e.target === $("photoLightbox")) closePhotoLightbox();
       };
+      document.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (!$("deleteProjectModal").classList.contains("hidden")) closeDeleteProjectModal();
+        else if (!$("settingsModal").classList.contains("hidden")) {
+          $("settingsModal").classList.add("hidden");
+          clearTransientMessages();
+        } else if (!$("photoLightbox").classList.contains("hidden")) closePhotoLightbox();
+      });
       async function openLightbox(photoId, label, actions = null) {
+        clearTransientMessages();
         lightboxPhotoId = photoId;
         lightboxPrimaryHandler = actions?.primary?.run || null;
         lightboxSecondaryHandler = actions?.secondary?.run || null;
@@ -3059,6 +3418,9 @@
           { profile: selectedProfile },
         ).catch(humanError);
       $("homeBtn").onclick = async () => {
+        clearTransientMessages();
+        project = null;
+        resetTransientProjectUi();
         $("landing").append($("newForm"));
         $("newForm").classList.add("hidden");
         $("workspace").classList.add("hidden");
@@ -3108,6 +3470,7 @@
         }
       };
       $("settingsBtn").onclick = async () => {
+        clearTransientMessages();
         try {
           const s = await api("/api/settings", null, "GET");
           $("keyStatus").textContent = s.key.masked
@@ -3124,8 +3487,16 @@
           toast(e.message);
         }
       };
-      $("closeSettings").onclick = () =>
+      $("closeSettings").onclick = () => {
         $("settingsModal").classList.add("hidden");
+        clearTransientMessages();
+      };
+      $("settingsModal").onclick = (event) => {
+        if (event.target === $("settingsModal")) {
+          $("settingsModal").classList.add("hidden");
+          clearTransientMessages();
+        }
+      };
       $("clearKey").onclick = async () => {
         try {
           const s = await api("/api/settings", { clear_key: true });

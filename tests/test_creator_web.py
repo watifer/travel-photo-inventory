@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime
 import wave
 import yaml
 from contextlib import redirect_stdout
@@ -83,9 +84,9 @@ class CreatorWebTests(unittest.TestCase):
     def write_json(self, name, value):
         (self.project / name).write_text(json.dumps(value), encoding="utf-8")
 
-    def request(self, path, *, data=None, token=None):
+    def request(self, path, *, data=None, token=None, method=None):
         body = json.dumps(data).encode() if data is not None else None
-        request = Request(self.base + path, data=body, method="POST" if data is not None else "GET")
+        request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
         if body is not None:
             request.add_header("Content-Type", "application/json")
         request.add_header("X-Creator-Token", token or self.token)
@@ -606,10 +607,18 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("max-height:92vh", compact_style(html))
         self.assertIn("max-height: 62vh", html)
         self.assertIn("Zamknij alternatywy", html)
+        for marker in (
+            "deleteProjectModal", "Co zostanie trwale usunięte", "Co pozostaje bezpieczne",
+            "Oryginalne zdjęcia i folder źródłowy", "Usuń projekt trwale",
+            "project-month-group", "source-path-button", "Zamknij komunikat",
+        ):
+            self.assertIn(marker, html)
         script = compact_script(html)
         for marker in (
             "sceneNumberForPhoto", "sceneEditInFlight", "conflictDisabled", "showAlternatives",
-            "busyLockState", "polishCount", "plansze", "sceny",
+            "busyLockState", "polishCount", "plansze", "sceny", "group_key",
+            "open-source-folder", "resetTransientProjectUi", "clearTransientMessages",
+            "feedbackText",
         ):
             self.assertIn(marker, script)
         self.assertIn("Nie udało się zapisać zmiany", html)
@@ -678,6 +687,9 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(self.wait_job(job_id)["status"], "done")
         self.assertEqual(image.read_bytes(), original)
         self.assertTrue((self.app.project_root / project_id / "creator_state.json").is_file())
+        created_state = json.loads((self.app.project_root / project_id / "creator_state.json").read_text(encoding="utf-8"))["state"]
+        parsed_created = datetime.fromisoformat(created_state["created_at"])
+        self.assertIsNotNone(parsed_created.tzinfo)
         self.assertTrue((self.app.project_root / project_id / "user_notes.txt").is_file())
 
     def test_creator_ai_jobs_receive_saved_notes_and_story_preferences(self):
@@ -1079,6 +1091,147 @@ class CreatorWebTests(unittest.TestCase):
             gate.set()
         self.assertEqual(self.wait_job(job_id)["status"], "done")
         self.assertFalse(self.app.project(self.project_id)["busy"])
+
+    def test_delete_project_endpoint_keeps_source_photos_and_rejects_traversal(self):
+        original = self.root / "photos" / "day" / "0.jpg"
+        self.assertTrue(original.is_file())
+        internal_link = self.project / "external-source-link"
+        try:
+            internal_link.symlink_to(self.root / "photos", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pass
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}", method="DELETE",
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        self.assertFalse(self.project.exists())
+        self.assertTrue(original.is_file(), "Deleting project data must never touch source photos")
+
+        status, _content_type, body = self.request("/api/project/%2E%2E", method="DELETE")
+        self.assertEqual(status, 400)
+        self.assertTrue(original.is_file())
+
+    def test_delete_project_rejects_active_jobs_and_symlink_targets(self):
+        gate = threading.Event()
+        job_id = self.app._start_job(
+            "Analiza", lambda _progress: (gate.wait(4), {"ok": True})[1],
+            project_id=self.project_id,
+        )
+        try:
+            deadline = time.monotonic() + 2
+            while self.app.job(job_id)["status"] != "running" and time.monotonic() < deadline:
+                time.sleep(.01)
+            status, _content_type, body = self.request(
+                f"/api/project/{self.project_id}", method="DELETE",
+            )
+            self.assertEqual(status, 409)
+            self.assertIn("Trwa generowanie filmu", json.loads(body)["error"])
+            self.assertTrue(self.project.is_dir())
+        finally:
+            gate.set()
+        self.assertEqual(self.wait_job(job_id)["status"], "done")
+
+        external = self.root / "protected-source"
+        external.mkdir()
+        (external / "keep.txt").write_text("safe", encoding="utf-8")
+        alias = self.app.project_root / "linked-project"
+        try:
+            alias.symlink_to(external, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlink creation is not permitted on this platform")
+        status, _content_type, body = self.request("/api/project/linked-project", method="DELETE")
+        self.assertEqual(status, 400)
+        self.assertTrue((external / "keep.txt").is_file())
+
+    def test_list_projects_includes_safe_metadata_and_sorts_by_created_at(self):
+        old_date = "2025-11-05T08:15:00+00:00"
+        self.write_json("manifest.json", {
+            "project_id": self.project_id,
+            "source_root": str(self.root / "detached-drive" / "old-trip"),
+            "photos": [{"photo_id": self.ids[0]}, {"photo_id": self.ids[1]}],
+            "summary": {"scanned_at": old_date},
+        })
+        self.write_json("storyboard.json", {"scenes": [
+            {"photo_id": self.ids[0], "caption": "legacy photo"},
+            {"scene_type": "title_card", "photo_id": None, "caption": "Section"},
+            {"scene_type": "photo", "photo_id": self.ids[1], "caption": "photo"},
+        ]})
+
+        newer = self.app.project_root / "newer-trip"
+        newer.mkdir()
+        (newer / "manifest.json").write_text(json.dumps({
+            "project_id": "newer-trip", "source_root": r"Z:\Missing drive\trip",
+            "photos": [{"photo_id": "100000000001"}],
+            "summary": {"scanned_at": "2026-12-12T10:30:00+00:00"},
+        }), encoding="utf-8")
+        (newer / "creator_state.json").write_text(json.dumps({
+            "schema_version": "creator-state-v1",
+            "state": {"project_name": "Nowszy", "created_at": "2026-12-12T10:31:00+00:00"},
+        }), encoding="utf-8")
+        (newer / "storyboard.json").write_text(json.dumps({"scenes": [
+            {"scene_type": "title_card", "photo_id": None, "caption": "Intro"},
+        ]}), encoding="utf-8")
+
+        listed = self.app.list_projects()
+        self.assertEqual([item["project_id"] for item in listed[:2]], ["newer-trip", self.project_id])
+        recent, legacy = listed[:2]
+        self.assertEqual(recent["used_photo_count"], 0)
+        self.assertEqual(recent["total_photo_count"], 1)
+        self.assertEqual(recent["source_root"], r"Z:\Missing drive\trip")
+        self.assertEqual(recent["created_at"], "2026-12-12T10:31:00+00:00")
+        self.assertEqual(recent["group_key"], "2026-12")
+        self.assertEqual(legacy["used_photo_count"], 2)
+        self.assertEqual(legacy["total_photo_count"], 2)
+        self.assertEqual(legacy["source_root"], str(self.root / "detached-drive" / "old-trip"))
+        self.assertEqual(legacy["created_at"], old_date)
+
+    def test_legacy_project_without_any_date_uses_folder_timestamp(self):
+        item = next(project for project in self.app.list_projects() if project["project_id"] == self.project_id)
+        parsed = datetime.fromisoformat(item["created_at"])
+        self.assertIsNotNone(parsed.tzinfo)
+        self.assertRegex(item["group_key"], r"^\d{4}-\d{2}$")
+
+    def test_open_source_folder_uses_manifest_path_and_handles_missing_or_offline_drives(self):
+        opened = []
+        self.app.source_folder_opener = opened.append
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/open-source-folder",
+            data={"source_root": str(self.root)},
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        self.assertEqual(opened, [(self.root / "photos").resolve()])
+
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        manifest["source_root"] = str(self.root / "missing-source")
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/open-source-folder", data={},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("dysk", json.loads(body)["error"].lower())
+        self.assertEqual(len(opened), 1)
+
+        manifest["source_root"] = r"Z:\Offline\Trip"
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with patch("photo_inventory.creator_web.os.path.exists", side_effect=PermissionError("offline drive")):
+            status, _content_type, body = self.request(
+                f"/api/project/{self.project_id}/open-source-folder", data={},
+            )
+        self.assertEqual(status, 400)
+        self.assertIn(r"Z:\Offline\Trip", json.loads(body)["error"])
+
+        symlink_path = self.root / "source-link"
+        try:
+            symlink_path.symlink_to(self.root / "photos", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return
+        manifest["source_root"] = str(symlink_path)
+        (self.project / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        status, _content_type, body = self.request(
+            f"/api/project/{self.project_id}/open-source-folder", data={},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(len(opened), 1)
 
     def test_open_folder_uses_final_render_and_falls_back_to_project_dir(self):
         (self.project / "output_final.mp4").write_bytes(b"final")
