@@ -147,6 +147,30 @@ class VisionIndexOfflineTests(unittest.TestCase):
             rebuilt_index = vision_index.load_embedding_index(folder / "embeddings.npz", model_id="synthetic-v2")
             self.assertEqual(rebuilt_index["photo_ids"].tolist(), ["bbbbbbbbbbbb"])
 
+    def test_legacy_embedding_index_without_fingerprints_is_rebuilt(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "previews").mkdir()
+            photo_id = "aaaaaaaaaaaa"
+            Image.new("RGB", (8, 8), "orange").save(folder / "previews" / f"{photo_id}.jpg")
+            (folder / "manifest.json").write_text(json.dumps({"photos": [{"photo_id": photo_id}]}), encoding="utf-8")
+            np.savez_compressed(folder / "embeddings.npz", schema_version=np.asarray(vision_index.INDEX_SCHEMA),
+                                model_id=np.asarray("legacy-mock"), photo_ids=np.asarray([photo_id]),
+                                vectors=np.asarray([[0.0, 1.0]], dtype=np.float16))
+            class MockEmbedder:
+                model_id = "legacy-mock"
+                def __init__(self): self.calls = 0
+                def encode_images(self, paths):
+                    self.calls += 1
+                    return np.asarray([[1.0, 0.0] for _ in paths], dtype=np.float32)
+            embedder = MockEmbedder()
+            vision_index.build_project_index(folder, embedder=embedder)
+            self.assertEqual(embedder.calls, 1)
+            migrated = vision_index.load_embedding_index(folder / "embeddings.npz")
+            self.assertEqual(len(migrated["fingerprints"]), 1)
+            self.assertNotEqual(migrated["vectors"][0].tolist(), [0.0, 1.0])
+
     def test_video_index_averages_separate_frames_fingerprints_and_drops_orphans(self):
         import numpy as np
         from PIL import Image
