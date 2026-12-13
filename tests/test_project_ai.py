@@ -596,7 +596,7 @@ class AiPipelineTests(unittest.TestCase):
             "Captiony photo prowadzą wspólny wątek", "pełnym, gramatycznie domkniętym",
             "urwanych zawieszeń/wielokropków", "powtarzanych otwarć",
             "2–3 sąsiednich photo", "0–3 na film", "1 na ok. 15 scen",
-            "video/title_card", "3–7 słów", "czas lektury",
+            "video/title_card", "3–7 słów", "czasu lektury",
             "video zachowuje caption=\"\"", "title_card", "Zaskocz mnie",
         ):
             self.assertIn(marker, NARRATION_STYLE_RULES)
