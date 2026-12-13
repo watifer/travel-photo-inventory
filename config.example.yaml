@@ -83,8 +83,9 @@ tts:
 
 # Renderer FFmpeg: python -m photo_inventory render --project-id ID
 render:
-  # blur zachowuje całe zdjęcie na rozmytym tle; fill kadruje zdjęcia 4:3/3:2 do 16:9.
-  landscape_fit: blur
+  # fill celowo wypełnia 16:9 kosztem ucięcia ok. 25% wysokości zdjęcia 4:3; nie gwarantuje zachowania całej postaci.
+  # blur pokazuje całe zdjęcie na rozmytym tle, gdy ważne jest zachowanie całego kadru.
+  landscape_fit: fill
   # Pionowe kadry w trybie fill: rozmyte tło z tego samego zdjęcia albo czarne pasy.
   portrait_background: blur
   caption_style: cinema # cinema (domyślnie), adaptive, shadow albo box
@@ -94,9 +95,13 @@ render:
   year: ""
   # transition_s: 1.0 # opcjonalne jawne nadpisanie tempa storyboardu
   transitions: [fade, smoothleft, fade, smoothright] # cyklicznie stosowane przejścia xfade
-  # Lokalne jawne wartości ken_burns_zoom / ken_burns_pan nadpisują presety Kreatora.
+  # Ken Burns w fill: zoom-out / pan L→P / zoom-in / pan P→L; blur zachowuje własne amplitudy.
+  # W CLI lokalne jawne ken_burns_zoom / ken_burns_pan nadpisują domyślne amplitudy.
+  # Standard: pan ma stałe przybliżenie 1 + ken_burns_zoom (np. 1.15×). pan_scale > 1 może je podnieść do 1.20×, po czym nasyca się przy ok. +30–35% zamiast dążyć do 2×.
   ken_burns_zoom: 0.15 # standard; soft: 0.06, off: 0.0; zakres dozwolony 0.0–0.5
-  ken_burns_pan: 0.60 # standard; soft: 0.30, off: 0.0; zakres dozwolony 0.0–1.0
+  ken_burns_pan: 0.95 # standard; soft: 0.55, off: 0.0; zakres dozwolony 0.0–1.0
+  ken_burns_zoom_scale: 1.0 # mnożnik wyłącznie amplitudy zoom w fill; dozwolone 0.25–2.0
+  ken_burns_pan_scale: 1.0 # mnożnik wyłącznie dystansu i zapasu pan w fill; dozwolone 0.25–2.0
   ken_burns_supersample: 2 # supersampling ruchu Ken Burns; dozwolone 1–3, dodatkowo ograniczony do 7680 px szerokości
   crop_vertical_bias: 0.38 # pozycja kadrowania pionowego; działa wyłącznie w landscape_fit: fill
   include_credits: true # wyłącz przez --no-credits albo ustaw false

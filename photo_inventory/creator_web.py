@@ -204,7 +204,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("transitions", "mixed")
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
-    previous.setdefault("landscape_fit", "blur")
+    previous.setdefault("landscape_fit", "fill")
     previous.setdefault("caption_style", "cinema")
     previous.setdefault("narration_mode", "subtitles")
     previous.setdefault("voice_id", "marek")
@@ -253,6 +253,18 @@ class CreatorApp:
         self.project_mutation_locks: dict[str, threading.RLock] = {}
         self.last_rendered_outputs: dict[str, str] = {}
         self.source_folder_opener = folder_opener or _open_folder_in_file_manager
+
+    def _default_landscape_fit(self) -> str:
+        try:
+            import yaml
+            if self.config_path.is_file() and not self.config_path.is_symlink():
+                document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+                render = document.get("render", {}) if isinstance(document, dict) else {}
+                value = render.get("landscape_fit", "fill") if isinstance(render, dict) else "fill"
+                return value if value in {"blur", "fill"} else "fill"
+        except Exception:
+            pass
+        return "fill"
 
     def _project_lock(self, project_id: str) -> threading.RLock:
         with self._jobs_lock:
@@ -372,10 +384,11 @@ class CreatorApp:
 
     def _state(self, folder: Path) -> dict[str, Any]:
         path = folder / "creator_state.json"
+        default_state = {"landscape_fit": self._default_landscape_fit()}
         if path.is_symlink():
-            return _clean_state({})
+            return _clean_state({}, base=default_state)
         if not path.is_file():
-            state = _clean_state({})
+            state = _clean_state({}, base=default_state)
             if _manifest_has_video(folder):
                 state["ai_include_videos"] = True
             else:
@@ -396,13 +409,13 @@ class CreatorApp:
                 if "ai_include_videos" not in raw_state and _manifest_has_video(folder):
                     raw_state["ai_include_videos"] = True
                     _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
-                state = _clean_state(raw_state)
+                state = _clean_state(raw_state, base=default_state)
                 if "ai_include_videos" not in raw_state:
                     state.pop("ai_include_videos", None)
                 return state
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
-        state = _clean_state({})
+        state = _clean_state({}, base=default_state)
         if _manifest_has_video(folder):
             state["ai_include_videos"] = True
         else:
@@ -471,24 +484,39 @@ class CreatorApp:
             "dynamic": ["fade", "wipeleft", "fade", "zoomin"],
         }[state.get("transitions", "mixed")]
         motion = state.get("motion", "standard")
-        motion_defaults = {
-            "soft": (0.06, 0.30),
-            "standard": (0.15, 0.60),
-            "off": (0.0, 0.0),
-        }[motion]
+        configured_fit = base_render.get("landscape_fit", "fill")
+        if configured_fit not in {"blur", "fill"}:
+            configured_fit = "fill"
+        effective_fit = state.get("landscape_fit", configured_fit)
+        if effective_fit not in {"blur", "fill"}:
+            effective_fit = configured_fit
+        motion_defaults = (
+            {
+                "soft": (0.06, 0.55),
+                "standard": (0.15, 0.95),
+                "off": (0.0, 0.0),
+            }
+            if effective_fit == "fill"
+            else {
+                "soft": (0.06, 0.30),
+                "standard": (0.15, 0.60),
+                "off": (0.0, 0.0),
+            }
+        )[motion]
         render_values = {
             **base_render,
             "include_credits": bool(state.get("include_credits", True)),
             "portrait_background": state.get("portrait_background", "blur"),
-            "landscape_fit": state.get("landscape_fit", "blur"),
+            "landscape_fit": state.get("landscape_fit", configured_fit),
             "caption_style": state.get("caption_style", "cinema"),
             "video_encoder": state.get("video_encoder", "auto"),
             "subtitle": state.get("subtitle") or "",
             "year": state.get("year") or "",
             "transitions": transitions,
-            # Explicit config.yaml values intentionally take precedence over the UI preset.
-            "ken_burns_zoom": base_render.get("ken_burns_zoom", motion_defaults[0]),
-            "ken_burns_pan": base_render.get("ken_burns_pan", motion_defaults[1]),
+            # The Creator preset selects its base amplitudes; fill-only scales
+            # from config.yaml are retained above and applied by the renderer.
+            "ken_burns_zoom": motion_defaults[0],
+            "ken_burns_pan": motion_defaults[1],
             "music_volume": normalize_music_volume(state.get("music_volume", 0.4)),
             "narration_mode": state.get("narration_mode", "subtitles"),
             "voice_id": state.get("voice_id", "marek"),
@@ -1355,12 +1383,24 @@ class CreatorApp:
             tts_model = "gemini-2.5-flash-preview-tts"
         if isinstance(rpm, bool) or not isinstance(rpm, (int, float)) or not math.isfinite(float(rpm)) or rpm < 0:
             rpm = 9.0
+        render_options = raw.get("render", {})
+        if not isinstance(render_options, dict):
+            render_options = {}
+        landscape_fit_default = render_options.get("landscape_fit", "fill")
+        if landscape_fit_default not in {"blur", "fill"}:
+            landscape_fit_default = "fill"
+        tail_margin_s = tts_options.get("tail_margin_s", 1.5)
+        if (isinstance(tail_margin_s, bool) or not isinstance(tail_margin_s, (int, float))
+                or not math.isfinite(float(tail_margin_s)) or not 0 <= float(tail_margin_s) <= 60):
+            tail_margin_s = 1.5
         return {
             "key": self._mask_key(),
             "model": normalize_model_name(model) if isinstance(model, str) else "",
             "vision_model": normalize_model_name(vision_model) if isinstance(vision_model, str) else "",
             "tts_model": tts_model.strip(),
             "tts_max_requests_per_minute": float(rpm),
+            "tts_tail_margin_s": float(tail_margin_s),
+            "landscape_fit_default": landscape_fit_default,
             "use_folder_tags": use_folder_tags is True,
         }
 
@@ -1565,7 +1605,7 @@ class CreatorApp:
             initial["project_name"] = name.strip()
         initial["source_dir"] = str(source_path)
         initial["created_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-        state = _clean_state(initial)
+        state = _clean_state(initial, base={"landscape_fit": self._default_landscape_fit()})
         self._save_state(project_dir, state)
 
         def scan(update: Callable[[int, int, str], None]) -> dict[str, Any]:

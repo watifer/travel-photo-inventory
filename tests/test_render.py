@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 from photo_inventory.cli import main
 from photo_inventory.render_voiceover import (
@@ -259,7 +259,15 @@ class RendererTests(unittest.TestCase):
 
     def test_landscape_fit_validation_and_frame_cache_fingerprint(self):
         defaults, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
-        self.assertEqual(defaults.landscape_fit, "blur")
+        self.assertEqual(defaults.landscape_fit, "fill")
+        self.assertEqual(RenderConfig().landscape_fit, "fill")
+        self.assertEqual(RenderConfig().ken_burns_pan, 0.95)
+        self.assertEqual(RenderConfig(landscape_fit="blur").ken_burns_pan, 0.60)
+        default_frame = prepare_scene_frame(self.source / "day 1.jpg", 320, 180)
+        explicit_fill = prepare_scene_frame(self.source / "day 1.jpg", 320, 180, landscape_fit="fill")
+        self.assertEqual(default_frame.tobytes(), explicit_fill.tobytes())
+        default_frame.close()
+        explicit_fill.close()
         with self.assertRaisesRegex(RenderError, "landscape_fit"):
             prepare_scene_frame(self.source / "synthetic.jpg", 320, 180, landscape_fit="crop")
         invalid = self.root / "invalid-landscape-fit.yaml"
@@ -273,6 +281,38 @@ class RendererTests(unittest.TestCase):
         self.assertNotEqual(blur_key, fill_key)
         self.assertNotEqual(blur_key, motion_key)
 
+    def test_fill_cli_amplitudes_and_independent_scales_load_and_apply(self):
+        config_path = self.root / "fill-motion-config.yaml"
+        config_path.write_text(
+            "render:\n  landscape_fit: fill\n  ken_burns_zoom: 0.15\n  ken_burns_pan: 0.95\n"
+            "  ken_burns_zoom_scale: 1.8\n  ken_burns_pan_scale: 1.7\n",
+            encoding="utf-8",
+        )
+        config, _profiles, _directory = load_render_config(config_path)
+        self.assertEqual((config.ken_burns_zoom, config.ken_burns_pan), (0.15, 0.95))
+        self.assertEqual((config.ken_burns_zoom_scale, config.ken_burns_pan_scale), (1.8, 1.7))
+        zoom_graph = _zoompan_filter(
+            motion_index=0, render_frames=180, motion_frames=150, width=320, height=180,
+            fps=30, zoom=config.ken_burns_zoom, pan=config.ken_burns_pan,
+            supersample=2, crop_vertical_bias=0.38, zoom_scale=config.ken_burns_zoom_scale,
+            pan_scale=config.ken_burns_pan_scale,
+        )
+        pan_graph = _zoompan_filter(
+            motion_index=1, render_frames=180, motion_frames=150, width=320, height=180,
+            fps=30, zoom=config.ken_burns_zoom, pan=config.ken_burns_pan,
+            supersample=2, crop_vertical_bias=0.38, zoom_scale=config.ken_burns_zoom_scale,
+            pan_scale=config.ken_burns_pan_scale,
+        )
+        self.assertIn("z='1+0.270000*", zoom_graph)
+        self.assertIn("z='1+0.200000':x='(iw-iw/zoom)*1.000000*", pan_graph)
+        config_path.write_text(
+            "render:\n  landscape_fit: blur\n  ken_burns_zoom_scale: 0.25\n  ken_burns_pan_scale: 2.0\n",
+            encoding="utf-8",
+        )
+        blur_config, _profiles, _directory = load_render_config(config_path)
+        self.assertEqual(blur_config.ken_burns_pan, 0.60)
+        self.assertEqual((blur_config.ken_burns_zoom_scale, blur_config.ken_burns_pan_scale), (0.25, 2.0))
+
     def test_video_render_config_values_are_strictly_validated(self):
         cases = [
             ("video_default_clip_s", 0.49), ("video_default_clip_s", True),
@@ -282,6 +322,8 @@ class RendererTests(unittest.TestCase):
             ("video_audio_target_rms_dbfs", -41), ("video_audio_max_gain_db", 24.1),
             ("video_audio_peak_ceiling_dbfs", 0), ("video_audio_min_active_rms_dbfs", -81),
             ("crop_vertical_bias", -0.01), ("crop_vertical_bias", 1.01),
+            ("ken_burns_zoom_scale", 0.249), ("ken_burns_zoom_scale", 2.001),
+            ("ken_burns_pan_scale", 0.249), ("ken_burns_pan_scale", 2.001),
             ("landscape_fit", "invalid"),
         ]
         for index, (field, invalid) in enumerate(cases):
@@ -299,9 +341,11 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.transition_s, 1.0)
         self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
         self.assertEqual(defaults.caption_style, "cinema")
-        self.assertEqual(defaults.landscape_fit, "blur")
+        self.assertEqual(defaults.landscape_fit, "fill")
         self.assertEqual(defaults.ken_burns_zoom, 0.15)
-        self.assertEqual(defaults.ken_burns_pan, 0.60)
+        self.assertEqual(defaults.ken_burns_pan, 0.95)
+        self.assertEqual(defaults.ken_burns_zoom_scale, 1.0)
+        self.assertEqual(defaults.ken_burns_pan_scale, 1.0)
         self.assertEqual(defaults.ken_burns_supersample, 2)
         self.assertEqual(defaults.crop_vertical_bias, 0.38)
         self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
@@ -479,13 +523,158 @@ class RendererTests(unittest.TestCase):
             self.assertEqual(graph.count("xfade=transition="), len(plan.transitions))
             self.assertIn("format=yuv444p", graph)
             self.assertIn(f"zoompan=z='1+0.100000*(1-(min(1,max(0,on/{denominator}))", graph)
-            self.assertIn(f"zoompan=z='1+0.025000':x='(iw-iw/zoom)*0.400000*(min(1,max(0,on/{denominator}))", graph)
+            self.assertIn(f"zoompan=z='1+0.100000':x='(iw-iw/zoom)*0.400000*(min(1,max(0,on/{denominator}))", graph)
             self.assertIn(f"zoompan=z='1+0.100000*(min(1,max(0,on/{denominator}))", graph)
-            self.assertIn(f"zoompan=z='1+0.025000':x='(iw-iw/zoom)*0.400000*(1-(min(1,max(0,on/{denominator}))", graph)
+            self.assertIn(f"zoompan=z='1+0.100000':x='(iw-iw/zoom)*0.400000*(1-(min(1,max(0,on/{denominator}))", graph)
             self.assertIn("y='(ih-ih/zoom)*0.380000'", graph)
             for scene in (segment for segment in plan.segments if segment.kind == "scene"):
                 self.assertEqual(scene.motion_index, scenes[scene.scene.scene_order - 1].scene_order - 1)
                 self.assertEqual(scene.input_frames, scene.duration_frames + plan.transition_frames)
+
+    def test_global_photo_motion_cycle_skips_cards_and_video_and_survives_batches(self):
+        scenes = [
+            RenderScene(1, None, "Rozdział", 2.5, None, "", 0, 0, scene_type="title_card"),
+            RenderScene(2, self.ids[0], "Poziome", 2.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+            RenderScene(3, self.ids[1], "Klip", 2.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40, scene_type="video"),
+            RenderScene(4, self.ids[0], "Pionowe", 2.5, self.source / "day 1.jpg", "day 1.jpg", 40, 80),
+            RenderScene(5, self.ids[1], "Trzecie", 2.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40),
+            RenderScene(6, self.ids[0], "Czwarte", 2.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+        ]
+        profile = RenderProfile("draft", 320, 180, 10, "superfast", 25, "96k")
+        for preset, zoom, pan in (("standard", 0.15, 0.95), ("soft", 0.06, 0.55)):
+            plan = build_timeline_plan(
+                scenes, profile,
+                RenderConfig(landscape_fit="fill", transition_s=0.5, ken_burns_zoom=zoom, ken_burns_pan=pan),
+                credits_duration_s=1,
+            )
+            scene_segments = [segment for segment in plan.segments if segment.kind == "scene"]
+            self.assertEqual([segment.motion_index for segment in scene_segments], [None, 0, None, 1, 2, 3])
+            self.assertEqual(plan.total_motion_count, 4)
+            self.assertEqual([segment.scene.scene_type for segment in scene_segments if segment.motion_index is not None],
+                             ["photo", "photo", "photo", "photo"])
+            batches = _split_render_plan(plan, 4)
+            self.assertTrue(all(batch.plan.total_motion_count == 4 for batch in batches))
+            by_order = {}
+            for batch in batches:
+                for segment in batch.plan.segments:
+                    if segment.kind == "scene" and segment.scene is not None:
+                        by_order.setdefault(segment.scene.scene_order, set()).add(segment.motion_index)
+            self.assertEqual([by_order[index] for index in range(1, 7)],
+                             [{None}, {0}, {None}, {1}, {2}, {3}])
+            filters = [
+                _zoompan_filter(
+                    motion_index=index, render_frames=160, motion_frames=150,
+                    width=320, height=180, fps=30, zoom=zoom, pan=pan,
+                    supersample=2, crop_vertical_bias=0.38,
+                )
+                for index in range(4)
+            ]
+            self.assertIn(f"zoompan=z='1+{zoom:.6f}*(1-", filters[0])
+            self.assertIn(f"zoompan=z='1+{zoom:.6f}':x='(iw-iw/zoom)*{pan:.6f}*", filters[1])
+            self.assertIn(f"zoompan=z='1+{zoom:.6f}*(min", filters[2])
+            self.assertIn(f"zoompan=z='1+{zoom:.6f}':x='(iw-iw/zoom)*{pan:.6f}*(1-", filters[3])
+            self.assertEqual(len(filters), 4)
+
+        off_plan = build_timeline_plan(
+            [scenes[1]], profile,
+            RenderConfig(landscape_fit="fill", ken_burns_zoom=0.0, ken_burns_pan=0.0,
+                         transition_s=0.5, first_scene_fade_in_s=0, last_scene_fade_out_s=0),
+            credits_duration_s=1,
+        )
+        self.assertEqual(off_plan.segments[2].motion_index, 0)
+        off_filters = [
+            _zoompan_filter(
+                motion_index=index, render_frames=30, motion_frames=25, width=320, height=180,
+                fps=30, zoom=0.0, pan=0.0, supersample=2, crop_vertical_bias=0.38,
+            )
+            for index in range(4)
+        ]
+        self.assertTrue(all("z='1+0.000000" in expression for expression in off_filters))
+        self.assertTrue(all("*0.000000*" in expression for expression in off_filters[1::2]))
+
+    def test_fill_scale_multipliers_are_independent_and_capped(self):
+        def graph(phase, z=0.15, p=0.95, zoom_scale=1.0, pan_scale=1.0):
+            return _zoompan_filter(
+                motion_index=phase, render_frames=180, motion_frames=150,
+                width=320, height=180, fps=30, zoom=z, pan=p,
+                supersample=2, crop_vertical_bias=0.38,
+                zoom_scale=zoom_scale, pan_scale=pan_scale,
+            )
+
+        base = [graph(phase) for phase in range(4)]
+        zoom_scaled = [graph(phase, zoom_scale=2.0) for phase in range(4)]
+        pan_scaled = [graph(phase, pan_scale=2.0) for phase in range(4)]
+        self.assertIn("z='1+0.300000*", zoom_scaled[0])
+        self.assertIn("z='1+0.300000*", zoom_scaled[2])
+        self.assertEqual(zoom_scaled[1], base[1])
+        self.assertEqual(zoom_scaled[3], base[3])
+        self.assertEqual(pan_scaled[0], base[0])
+        self.assertEqual(pan_scaled[2], base[2])
+        self.assertIn("z='1+0.200000':x='(iw-iw/zoom)*1.000000*", pan_scaled[1])
+        self.assertIn("z='1+0.200000':x='(iw-iw/zoom)*1.000000*(1-", pan_scaled[3])
+        self.assertIn("*0.400000*", graph(1, p=0.8, pan_scale=0.5))
+        self.assertIn("z='1+0.150000'", graph(1, p=0.4, pan_scale=1.5))
+        capped_zoom = graph(2, z=0.5, zoom_scale=2.0)
+        capped_pan = graph(1, z=0.5, pan_scale=2.0)
+        self.assertIn("z='1+0.500000*", capped_zoom)
+        self.assertIn("z='1+0.500000':x='(iw-iw/zoom)*1.000000*", capped_pan)
+        no_zoom_pan = graph(1, z=0.0, p=0.95, pan_scale=2.0)
+        self.assertIn("z='1+0.000000':x='(iw-iw/zoom)*1.000000*", no_zoom_pan)
+        for phase in (0, 2):
+            self.assertIn("on/149", graph(phase, z=0.15))
+        self.assertIn("/1))", _zoompan_filter(
+            motion_index=0, render_frames=8, motion_frames=2, width=320, height=180,
+            fps=30, zoom=0.15, pan=0.95, supersample=2, crop_vertical_bias=0.38,
+        ))
+
+    def test_fill_last_photo_without_outgoing_xfade_finishes_before_fade(self):
+        profile = RenderProfile("draft", 320, 180, 30, "superfast", 25, "96k")
+        scene = RenderScene(1, self.ids[0], "Ostatnie", 5.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+        segment = TimelineSegment("last-photo", "scene", 0, 150, 150, scene, 0)
+        plan = RenderPlan(profile, (segment,), (), 30, 150, 0, total_scene_count=1, total_motion_count=1)
+        config = RenderConfig(
+            landscape_fit="fill", include_credits=False, first_scene_fade_in_s=0,
+            last_scene_fade_out_s=1.0, ken_burns_zoom=0.15, ken_burns_pan=0.95,
+        )
+        graph = _build_filter_graph(
+            plan, [SegmentAsset(self.source / "day 1.jpg")], input_indexes=[(0,)],
+            audio_indexes=(), music=None, config=config, credits_layout=CreditsLayout((), (), 0, 0),
+        )
+        # Four seconds of visible camera motion finish at frame 119; the fade
+        # begins at frame 120 and the clamped image stays settled through EOF.
+        self.assertIn("zoompan=z='1+0.150000*(1-(min(1,max(0,on/119))", graph)
+        self.assertIn("fade=t=out:st=4.000000:d=1.000000", graph)
+
+    def test_subtitle_overlay_is_after_camera_motion_for_fill_and_blur(self):
+        profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "96k")
+        for fit in ("fill", "blur"):
+            scene = RenderScene(1, self.ids[0], "Napisy", 3.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            config = RenderConfig(
+                landscape_fit=fit, include_credits=False, intro_duration_s=1, transition_s=0.25,
+                first_scene_fade_in_s=0, last_scene_fade_out_s=0,
+            )
+            plan = build_timeline_plan([scene], profile, config, credits_duration_s=1)
+            caption = self.root / f"caption-{fit}.png"
+            Image.new("RGBA", (320, 180), (255, 255, 255, 0)).save(caption)
+            assets = [
+                SegmentAsset(self.source / "day 1.jpg", caption if segment.kind == "scene" else None)
+                for segment in plan.segments
+            ]
+            indexes = [(2 * index, 2 * index + 1) for index in range(len(assets))]
+            graph = _build_filter_graph(
+                plan, assets, input_indexes=indexes, audio_indexes=(), music=None,
+                config=config, credits_layout=CreditsLayout((), (), 0, 0),
+            )
+            camera_at = graph.index("zoompan=")
+            subtitle_at = graph.index("[base2][caption2]overlay")
+            self.assertLess(camera_at, subtitle_at, fit)
+            if fit == "blur":
+                scaled_config = replace(config, ken_burns_zoom_scale=2.0, ken_burns_pan_scale=2.0)
+                scaled_graph = _build_filter_graph(
+                    plan, assets, input_indexes=indexes, audio_indexes=(), music=None,
+                    config=scaled_config, credits_layout=CreditsLayout((), (), 0, 0),
+                )
+                self.assertEqual(graph, scaled_graph, "Fill-only motion scales do not alter blur output")
 
     def test_chunked_scene_fades_only_at_movie_boundaries(self):
         profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
@@ -807,6 +996,24 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(prepared.size, expected_size)
                     if fit == "blur":
                         self.assertEqual(prepared.size[0] / prepared.size[1], 4 / 3)
+
+        portrait_path = self.root / "portrait-motion-source.png"
+        Image.new("RGB", (300, 400), (20, 100, 180)).save(portrait_path)
+        portrait_scene = RenderScene(1, self.ids[0], "", 2.0, portrait_path, portrait_path.name, 300, 400)
+        fill_config = RenderConfig(
+            landscape_fit="fill", portrait_background="blur", include_credits=False,
+            intro_duration_s=1, transition_s=0.25, outro_duration_s=1,
+        )
+        portrait_plan = build_timeline_plan([portrait_scene], profile, fill_config, credits_duration_s=1)
+        self.assertEqual(portrait_plan.segments[2].motion_index, 0)
+        with tempfile.TemporaryDirectory() as temporary:
+            assets = _prepare_assets(
+                portrait_plan, title="Test", subtitle=None, year=None,
+                credits_layout=CreditsLayout((), (), 1, 0), config=fill_config,
+                font_path=_font_path(), temporary_dir=Path(temporary),
+            )
+            with Image.open(assets[2].primary) as prepared:
+                self.assertEqual(prepared.size, (320, 180))
 
     def test_voiceover_caption_layers_are_omitted_but_subtitle_mode_keeps_them(self):
         plan = build_timeline_plan(
@@ -2120,6 +2327,55 @@ class ZoompanIntegrationTests(unittest.TestCase):
                     check=False, capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+    def test_fill_standard_pan_tracks_linear_screen_motion_at_30_fps(self):
+        ffmpeg = shutil.which("ffmpeg")
+        assert ffmpeg is not None
+        fps, width, height = 30, 320, 180
+        motion_frames, transition_frames = 5 * fps, fps
+        render_frames = motion_frames + transition_frames
+        marker = (250, 80, 15)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = Image.new("RGB", (width * 2, height * 2), (80, 100, 120))
+            draw = ImageDraw.Draw(source)
+            draw.rectangle((440, 150, 479, 209), fill=marker)
+            source_path = root / "pan-reference.png"
+            source.save(source_path)
+            source.close()
+            graph = _zoompan_filter(
+                motion_index=1, render_frames=render_frames, motion_frames=motion_frames,
+                width=width, height=height, fps=fps, zoom=0.15, pan=0.95,
+                supersample=2, crop_vertical_bias=0.38,
+            )
+            pattern = root / "pan-%03d.png"
+            subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(source_path),
+                 "-vf", graph, "-frames:v", str(render_frames), str(pattern)],
+                check=True, capture_output=True,
+            )
+            positions = []
+            for index in range(1, render_frames + 1):
+                with Image.open(root / f"pan-{index:03d}.png") as frame:
+                    raw = frame.convert("RGB").tobytes()
+                xs = [
+                    offset // 3 % width
+                    for offset in range(0, len(raw), 3)
+                    if max(abs(raw[offset + channel] - marker[channel]) for channel in range(3)) <= 35
+                ]
+                self.assertGreater(len(xs), 100, index)
+                positions.append(sum(xs) / len(xs))
+
+            active = positions[:motion_frames]
+            steps = [right - left for left, right in zip(active, active[1:])]
+            self.assertLess(active[-1], active[0] - 20, "camera pans left-to-right; scene content travels right-to-left")
+            self.assertTrue(all(step <= 0.2 for step in steps), steps)
+            expected = []
+            for index in range(motion_frames):
+                t = index / (motion_frames - 1)
+                eased = t * t * (3 - 2 * t)
+                expected.append(active[0] + (active[-1] - active[0]) * eased)
+            self.assertLessEqual(max(abs(actual - target) for actual, target in zip(active, expected)), 1.0)
+            self.assertTrue(all(abs(position - active[-1]) <= 0.2 for position in positions[motion_frames:]))
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")
