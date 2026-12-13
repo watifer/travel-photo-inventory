@@ -1095,6 +1095,7 @@ class CreatorApp:
         storyboard: dict[str, Any],
         *,
         allow_duplicates: bool = False,
+        preserve_plan_checks: bool = False,
     ) -> dict[str, Any]:
         folder, manifest, _moments = self._project_photos(project_id)
         photos = manifest["photos"]
@@ -1173,6 +1174,9 @@ class CreatorApp:
             if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
             cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            beat_index = scene.get("beat_index")
+            if isinstance(beat_index, int) and not isinstance(beat_index, bool) and 1 <= beat_index <= 5:
+                cleaned_scene["beat_index"] = beat_index
             raw_warnings = scene.get("warnings", [])
             clean_warnings = []
             if isinstance(raw_warnings, list):
@@ -1195,6 +1199,18 @@ class CreatorApp:
                 result[key] = storyboard[key]
             elif isinstance(old, dict) and key in old:
                 result[key] = old[key]
+        story_plan = storyboard.get("story_plan", old.get("story_plan") if isinstance(old, dict) else None)
+        if isinstance(story_plan, list):
+            result["story_plan"] = [
+                {"beat_index": item["beat_index"], "title": item["title"],
+                 "moment_ids": [value for value in (item.get("moment_ids") if isinstance(item.get("moment_ids"), list) else []) if isinstance(value, str)],
+                 "note": item.get("note", "") if isinstance(item.get("note", ""), str) else ""}
+                for item in story_plan[:5]
+                if isinstance(item, dict) and isinstance(item.get("beat_index"), int)
+                and not isinstance(item.get("beat_index"), bool) and isinstance(item.get("title"), str)
+            ]
+        if preserve_plan_checks and isinstance(storyboard.get("plan_checks"), dict):
+            result["plan_checks"] = storyboard["plan_checks"]
         _atomic_write_json(folder / "storyboard.json", result)
         from .ai.pipeline import _write_storyboard_preview
         _write_storyboard_preview(folder, result, photos)
@@ -1735,7 +1751,7 @@ class CreatorApp:
                             storyboard_doc["concept_title"] = concept["working_title"][:200]
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
-                self.save_storyboard(project_id, storyboard_doc)
+                self.save_storyboard(project_id, storyboard_doc, preserve_plan_checks=True)
                 return {"scene_count": result.get("scene_count", 0)}
             return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id, job_type="storyboard")
         if action == "render":

@@ -32,9 +32,27 @@ STORY_CONCEPTS_RESPONSE_SCHEMA = {
                     "id": {"type": "integer"},
                     "working_title": {"type": "string"},
                     "narrative_approach": {"type": "string"},
+                    "beats": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "beat_index": {"type": "integer", "minimum": 1, "maximum": 5},
+                                "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                                "summary": {"type": "string", "minLength": 1, "maxLength": 240},
+                                "moment_ids": {"type": "array", "items": {"type": "string"}},
+                            },
+                            "required": ["beat_index", "title", "summary", "moment_ids"],
+                            "additionalProperties": False,
+                            "propertyOrdering": ["beat_index", "title", "summary", "moment_ids"],
+                        },
+                    },
                 },
                 "required": ["id", "working_title", "narrative_approach"],
                 "additionalProperties": False,
+                "propertyOrdering": ["id", "working_title", "narrative_approach", "beats"],
             },
         },
     },
@@ -46,6 +64,22 @@ STORYBOARD_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
         "title": {"type": "string"},
+        "story_plan": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "beat_index": {"type": "integer", "minimum": 1, "maximum": 5},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "moment_ids": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string", "maxLength": 300},
+                },
+                "required": ["beat_index", "title", "moment_ids", "note"],
+                "additionalProperties": False,
+                "propertyOrdering": ["beat_index", "title", "moment_ids", "note"],
+            },
+        },
         "scenes": {
             "type": "array",
             "items": {
@@ -53,6 +87,7 @@ STORYBOARD_RESPONSE_SCHEMA = {
                 "properties": {
                     "scene_order": {"type": "integer"},
                     "scene_type": {"type": "string", "enum": ["photo", "title_card", "video"]},
+                    "beat_index": {"type": "integer", "minimum": 1, "maximum": 5},
                     "photo_id": {"type": ["string", "null"]},
                     "caption": {"type": "string", "minLength": 0},
                     "duration_s": {"type": "number"},
@@ -73,16 +108,17 @@ STORYBOARD_RESPONSE_SCHEMA = {
                             "additionalProperties": False,
                         },
                     },
-                    "facts_used": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
+                    "facts_used": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["scene_order", "photo_id"],
                 "additionalProperties": False,
+                "propertyOrdering": ["scene_order", "scene_type", "beat_index", "photo_id", "caption", "duration_s", "clip_start_s", "clip_end_s", "video_audio", "scene_ref", "uncertain", "warnings", "facts_used"],
             },
         },
     },
     "required": ["title", "scenes"],
     "additionalProperties": False,
+    # Gemini JSON Schema uses the API spelling propertyOrdering (camelCase).
+    # Ordering improves generation stability; it does not establish story logic.
+    "propertyOrdering": ["title", "story_plan", "scenes"],
 }
