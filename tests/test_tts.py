@@ -185,11 +185,17 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(config.speeds["slow"]["factor"], 0.9)
         self.assertEqual(config.speeds["normal"]["factor"], 1.0)
         self.assertEqual(config.speeds["fast"]["factor"], 1.12)
-        self.assertEqual(config.tail_margin_s, 0.5)
+        self.assertEqual(config.tail_margin_s, 1.5)
+        self.assertIsNone(config.duck_merge_gap_s)
         self.assertEqual(config.duck_level, 0.28)
         self.assertEqual(config.max_requests_per_minute, 9.0)
         self.assertEqual(config.max_retries, 5)
         with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "override.yaml"
+            path.write_text("tts:\n  tail_margin_s: 2.25\n  duck_merge_gap_s: 2.75\n", encoding="utf-8")
+            overridden = load_tts_config(path)
+            self.assertEqual(overridden.tail_margin_s, 2.25)
+            self.assertEqual(overridden.duck_merge_gap_s, 2.75)
             path = Path(temporary) / "bad.yaml"
             path.write_text("tts:\n  duck_level: 0\n", encoding="utf-8")
             with self.assertRaisesRegex(TTSError, "duck_level"):

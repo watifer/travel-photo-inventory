@@ -28,7 +28,9 @@ from photo_inventory.render_voiceover import (
     build_video_audio_track,
     normalize_video_audio_samples,
     compose_voiceover_track,
+    default_duck_merge_gap_s,
     fit_voiceover_timeline,
+    merge_duck_windows,
 )
 from photo_inventory.render import (
     MANIFEST_SCHEMA,
@@ -542,6 +544,68 @@ class RendererTests(unittest.TestCase):
         self.assertAlmostEqual(windows[0].start_s, 4.5, places=2)
         self.assertAlmostEqual(windows[1].start_s, 8.7, places=2)
 
+    def test_default_duck_merge_tracks_real_adjacent_voice_gaps_and_keeps_long_pauses_open(self):
+        from photo_inventory.tts import TTSConfig
+
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        tts_defaults = TTSConfig()
+        self.assertEqual(tts_defaults.tail_margin_s, 1.5)
+        tail_margin_s = tts_defaults.tail_margin_s
+        for transition_s in (0.2, 1.0, 2.4):
+            config = RenderConfig(
+                include_credits=False, intro_duration_s=3.0, transition_s=transition_s,
+                pre_credits_black_s=0.2, outro_duration_s=0.5,
+            )
+            scenes = [
+                RenderScene(1, self.ids[0], "Pierwsze zdanie.", 0.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+                RenderScene(2, self.ids[1], "Drugie zdanie.", 0.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40),
+            ]
+            plan, _fitted, windows, _extensions = fit_voiceover_timeline(
+                scenes, profile, config, credits_duration_s=1, credits_line_count=0,
+                speech_durations={1: 0.5, 2: 0.5}, lead_in_s=0.35, tail_margin_s=tail_margin_s,
+            )
+            actual_transition_s = plan.transition_frames / profile.fps
+            merge_gap_s = default_duck_merge_gap_s(
+                lead_in_s=0.35, tail_margin_s=tail_margin_s, transition_s=actual_transition_s,
+            )
+            scene_segments = {
+                segment.scene.scene_order: segment for segment in plan.segments
+                if segment.kind == "scene" and segment.scene is not None
+            }
+            outgoing = {transition.after_label: transition for transition in plan.transitions}
+            for window in windows:
+                segment = scene_segments[window.scene_order]
+                outgoing_start = outgoing[segment.label].offset_frame / profile.fps
+                self.assertGreaterEqual(outgoing_start - window.end_s, tail_margin_s - 1e-9)
+            actual_gap_s = windows[1].start_s - windows[0].end_s
+            self.assertLessEqual(actual_gap_s, merge_gap_s)
+            merged = merge_duck_windows(
+                windows, merge_gap_s=merge_gap_s, fade_down_s=0.35, fade_up_s=0.5,
+            )
+            self.assertEqual(len(merged), 1, f"adjacent speech should stay ducked at transition {transition_s}s")
+
+        transition_s = 0.4
+        config = RenderConfig(
+            include_credits=False, intro_duration_s=3.0, transition_s=transition_s,
+            pre_credits_black_s=0.2, outro_duration_s=0.5,
+        )
+        paused_scenes = [
+            RenderScene(1, self.ids[0], "Pierwsze zdanie.", 0.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+            RenderScene(2, None, "Nowy rozdział", 3.0, None, "title-card", 0, 0, scene_type="title_card"),
+            RenderScene(3, self.ids[1], "Drugie zdanie.", 0.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40),
+        ]
+        plan, _fitted, paused_windows, _extensions = fit_voiceover_timeline(
+            paused_scenes, profile, config, credits_duration_s=1, credits_line_count=0,
+            speech_durations={1: 0.5, 3: 0.5}, lead_in_s=0.35, tail_margin_s=tail_margin_s,
+        )
+        pause_threshold = default_duck_merge_gap_s(
+            lead_in_s=0.35, tail_margin_s=tail_margin_s, transition_s=plan.transition_frames / profile.fps,
+        )
+        self.assertGreater(paused_windows[1].start_s - paused_windows[0].end_s, pause_threshold)
+        self.assertEqual(len(merge_duck_windows(
+            paused_windows, merge_gap_s=pause_threshold, fade_down_s=0.35, fade_up_s=0.5,
+        )), 2, "a long intervening title card should let music recover")
+
     def test_voiceover_pcm_track_has_exact_film_sample_count_and_places_clips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -655,7 +719,9 @@ class RendererTests(unittest.TestCase):
         self.assertIn("-filter_complex_script", commands[1])
         self.assertIn("-map", commands[1])
         caption.assert_not_called()
-        self.assertIn("Scena 1 wydłużona", log.getvalue())
+        self.assertIn("Sceny wydłużone:", log.getvalue())
+        self.assertIn("łączny przyrost czasu", log.getvalue())
+        self.assertNotIn("Scena 1 wydłużona", log.getvalue())
         self.assertIn("z cache: 0 · wygenerowane: 2", log.getvalue())
         self.assertGreater(result["duration_s"], 10)
         self.assertTrue(output.is_file())

@@ -1593,10 +1593,11 @@ def _print_plan(
     if narration_mode == "voiceover":
         print(f"Lektor: {voice_label.split(' (', 1)[0]} · tempo: {voice_speed_label.casefold()}", file=stream)
         print(f"Sceny z lektorem: {voice_clip_count} · z cache: {voice_cached_count} · wygenerowane: {voice_generated_count}.", file=stream)
-        for extension in scene_extensions:
+        extensions = list(scene_extensions)
+        if extensions:
+            total_growth_s = sum(max(0.0, item.new_s - item.previous_s) for item in extensions)
             print(
-                f"Scena {extension.scene_order} wydłużona: {extension.previous_s:.2f} s → "
-                f"{extension.new_s:.2f} s (lektor {extension.speech_s:.2f} s)",
+                f"Sceny wydłużone: {len(extensions)} · łączny przyrost czasu {total_growth_s:.2f} s.",
                 file=stream,
             )
     else:
@@ -2903,7 +2904,9 @@ def run_render(
                 _execute_ffmpeg(command, stage=stage, progress_callback=direct_progress)
 
             if has_video_audio or (config.narration_mode == "voiceover" and (voiceover_track_path is not None or music is not None)):
-                from .render_voiceover import build_duck_envelope, build_voiceover_mux_command
+                from .render_voiceover import (
+                    build_duck_envelope, build_voiceover_mux_command, default_duck_merge_gap_s,
+                )
                 video_only_path = temp_output
                 descriptor, mux_name = tempfile.mkstemp(
                     prefix=f".{output_file.stem}.voiceover-", suffix=".mp4", dir=output_file.parent,
@@ -2919,7 +2922,15 @@ def run_render(
                         duck_level=tts_config.duck_level,
                         fade_down_s=tts_config.duck_fade_down_s,
                         fade_up_s=tts_config.duck_fade_up_s,
-                        merge_gap_s=tts_config.duck_merge_gap_s,
+                        merge_gap_s=(
+                            tts_config.duck_merge_gap_s
+                            if tts_config.duck_merge_gap_s is not None
+                            else default_duck_merge_gap_s(
+                                lead_in_s=tts_config.lead_in_s,
+                                tail_margin_s=tts_config.tail_margin_s,
+                                transition_s=plan.transition_frames / render_profile.fps,
+                            )
+                        ),
                     )
                 mux_command, _audio_graph = build_voiceover_mux_command(
                     ffmpeg,

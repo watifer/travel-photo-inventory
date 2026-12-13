@@ -66,6 +66,7 @@ class RequestRateLimiter:
 
 
 _DEFAULT_TTS_RATE_LIMITER = RequestRateLimiter()
+DEFAULT_TAIL_MARGIN_S = 1.50
 
 
 @dataclass(frozen=True)
@@ -74,11 +75,11 @@ class TTSConfig:
     voices: dict[str, dict[str, str]] | None = None
     speeds: dict[str, dict[str, Any]] | None = None
     lead_in_s: float = 0.35
-    tail_margin_s: float = 0.50
+    tail_margin_s: float = DEFAULT_TAIL_MARGIN_S
     duck_level: float = 0.28
     duck_fade_down_s: float = 0.35
     duck_fade_up_s: float = 0.50
-    duck_merge_gap_s: float = 1.00
+    duck_merge_gap_s: float | None = None
     silence_trim_threshold: int = 120
     silence_trim_margin_s: float = 0.05
     target_rms_dbfs: float = -18.0
@@ -161,12 +162,17 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
     duck_level = number("duck_level", 0.28, 0.000001, 1.0)
     down = number("duck_fade_down_s", 0.35, 0.000001, 60.0)
     up = number("duck_fade_up_s", 0.50, 0.000001, 60.0)
+    duck_merge_gap = (
+        None if raw.get("duck_merge_gap_s") is None
+        else number("duck_merge_gap_s", 0.0, 0.0, 60.0)
+    )
     return TTSConfig(
         model=model.strip(),
         voices=voices, speeds=speeds,
-        lead_in_s=number("lead_in_s", 0.35, 0.0, 60.0), tail_margin_s=number("tail_margin_s", 0.50, 0.0, 60.0),
+        lead_in_s=number("lead_in_s", 0.35, 0.0, 60.0),
+        tail_margin_s=number("tail_margin_s", DEFAULT_TAIL_MARGIN_S, 0.0, 60.0),
         duck_level=duck_level, duck_fade_down_s=down, duck_fade_up_s=up,
-        duck_merge_gap_s=number("duck_merge_gap_s", 1.0, 0.0, 60.0),
+        duck_merge_gap_s=duck_merge_gap,
         silence_trim_threshold=integer("silence_trim_threshold", 120, 0, 32767),
         silence_trim_margin_s=number("silence_trim_margin_s", 0.05, 0.0, 10.0),
         target_rms_dbfs=number("target_rms_dbfs", -18.0, -90.0, 0.0),

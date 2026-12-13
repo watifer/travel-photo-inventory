@@ -68,11 +68,12 @@ tts:
     normal: {label: "Normalna", factor: 1.00}
     fast: {label: "Trochę szybciej", factor: 1.12}
   lead_in_s: 0.35
-  tail_margin_s: 0.50
+  tail_margin_s: 1.50
   duck_level: 0.28
   duck_fade_down_s: 0.35
   duck_fade_up_s: 0.50
-  duck_merge_gap_s: 1.00
+  # Domyślnie: tail_margin_s + max(lead_in_s, transition_s / 2) + 0.20 s.
+  # Opcjonalnie ustaw jawnie, np. duck_merge_gap_s: 2.20
   silence_trim_threshold: 120
   silence_trim_margin_s: 0.05
   target_rms_dbfs: -18.0
