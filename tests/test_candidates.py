@@ -4,7 +4,10 @@ import csv
 import hashlib
 import io
 import re
+import random
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -17,6 +20,7 @@ from photo_inventory.candidates import (
     CSV_SCHEMA_VERSION,
     FIELDS,
     REQUIRED_FIELDS,
+    _cosine,
     _csv_escape_cell,
     _csv_unescape_cell,
     _is_formula_like,
@@ -48,6 +52,121 @@ class CandidateReportTests(unittest.TestCase):
             self.assertEqual(len(selected), 2)
             self.assertIn(ids[2], selected_ids)
             self.assertFalse({ids[0], ids[1]} <= selected_ids)
+
+    def test_incremental_mmr_matches_reference_with_deduplication_and_episode_balance(self) -> None:
+        from photo_inventory.candidates import select_vision_candidates
+
+        rng = random.Random(4917)
+        photos = [{"photo_id": f"{index + 1:012x}", "relative_path": f"{index}.jpg"} for index in range(28)]
+        episodes = []
+        embeddings = {}
+        for episode_index in range(4):
+            ids = [photo["photo_id"] for photo in photos[episode_index * 7:(episode_index + 1) * 7]]
+            episodes.append({
+                "moment_id": f"episode-{episode_index}",
+                "photo_ids": ids,
+                "bursts": [{"burst_id": f"burst-{episode_index}", "photo_ids": ids[:2]}],
+            })
+            for offset, photo_id in enumerate(ids):
+                if offset == 1:
+                    embeddings[photo_id] = list(embeddings[ids[0]])
+                else:
+                    embeddings[photo_id] = [rng.uniform(-1, 1) for _ in range(32)]
+        moments = {"episodes": episodes}
+        tech_scores = {photo["photo_id"]: (index * 13 % 31) / 31 for index, photo in enumerate(photos)}
+        preview_root = Path("unused-preview-root")
+
+        def old_select() -> list[str]:
+            by_id = {photo["photo_id"]: photo for photo in photos}
+            episode_for = {}
+            for episode in episodes:
+                for photo_id in episode["photo_ids"]:
+                    if photo_id in by_id:
+                        episode_for.setdefault(photo_id, episode["moment_id"])
+            for photo in photos:
+                episode_for.setdefault(photo["photo_id"], f"unassigned:{photo['photo_id']}")
+            technical = dict(tech_scores)
+            low, high = min(technical.values()), max(technical.values())
+            tech_norm = {photo_id: (score - low) / (high - low) for photo_id, score in technical.items()}
+            pending = list(photos)
+            chosen = []
+            selected_vectors = []
+            while pending and len(chosen) < 18:
+                unique, duplicates = [], []
+                for order, candidate in enumerate(pending):
+                    photo_id = candidate["photo_id"]
+                    vector = embeddings.get(photo_id)
+                    similarity = max((_cosine(vector, selected) for selected in selected_vectors if vector is not None), default=-1.0)
+                    if vector is not None and similarity >= 0.94:
+                        duplicates.append(candidate)
+                        continue
+                    novelty = max(0.0, min(1.0, 1.0 - similarity)) if similarity >= 0 else 0.5
+                    episode_count = sum(1 for item in chosen if episode_for[item["photo_id"]] == episode_for[photo_id])
+                    score = 0.38 * tech_norm[photo_id] + 0.62 * novelty + 0.12 / (episode_count + 1)
+                    unique.append((score, -order, candidate))
+                if unique:
+                    _score, _order, best = max(unique, key=lambda item: (item[0], item[1]))
+                elif duplicates:
+                    best = duplicates[0]
+                else:
+                    break
+                pending.remove(best)
+                chosen.append(best)
+                vector = embeddings.get(best["photo_id"])
+                if vector is not None:
+                    selected_vectors.append(vector)
+            return [photo["photo_id"] for photo in chosen]
+
+        with patch("photo_inventory.candidates._technical_photo_score", side_effect=lambda path: tech_scores[path.stem]):
+            expected = old_select()
+            actual = select_vision_candidates(
+                photos, moments, max_photos=18, preview_root=preview_root,
+                embeddings=embeddings, duplicate_threshold=0.94,
+            )
+            self.assertEqual([photo["photo_id"] for photo in actual], expected)
+            # Exercise the no-NumPy path too; it must make exactly the same choices.
+            with patch.dict(sys.modules, {"numpy": None}):
+                fallback = select_vision_candidates(
+                    photos, moments, max_photos=18, preview_root=preview_root,
+                    embeddings=embeddings, duplicate_threshold=0.94,
+                )
+            self.assertEqual([photo["photo_id"] for photo in fallback], expected)
+        chosen_ids = {photo["photo_id"] for photo in actual}
+        for episode in episodes:
+            self.assertGreaterEqual(sum(photo_id in chosen_ids for photo_id in episode["photo_ids"]), 2)
+        for episode in episodes:
+            first, duplicate = episode["photo_ids"][:2]
+            self.assertFalse(first in chosen_ids and duplicate in chosen_ids)
+
+    def test_incremental_mmr_scales_to_350_vectors(self) -> None:
+        from photo_inventory.candidates import select_vision_candidates
+
+        rng = random.Random(89)
+        photos = [{"photo_id": f"{index + 1:012x}", "relative_path": f"{index}.jpg"} for index in range(350)]
+        embeddings = {photo["photo_id"]: [rng.uniform(-1, 1) for _ in range(256)] for photo in photos}
+        moments = {"episodes": [{
+            "moment_id": f"episode-{index // 35}",
+            "photo_ids": [photo["photo_id"] for photo in photos[index:index + 35]],
+            "bursts": [],
+        } for index in range(0, len(photos), 35)]}
+        with patch("photo_inventory.candidates._technical_photo_score", return_value=0.5):
+            started = time.perf_counter()
+            selected = select_vision_candidates(
+                photos, moments, max_photos=150, preview_root=Path("unused-preview-root"),
+                embeddings=embeddings, duplicate_threshold=0.9999,
+            )
+            elapsed = time.perf_counter() - started
+            with patch.dict(sys.modules, {"numpy": None}):
+                fallback_started = time.perf_counter()
+                fallback = select_vision_candidates(
+                    photos, moments, max_photos=150, preview_root=Path("unused-preview-root"),
+                    embeddings=embeddings, duplicate_threshold=0.9999,
+                )
+                fallback_elapsed = time.perf_counter() - fallback_started
+        self.assertEqual(len(selected), 150)
+        self.assertEqual([photo["photo_id"] for photo in fallback], [photo["photo_id"] for photo in selected])
+        self.assertLess(elapsed, 2.0, f"MMR took {elapsed:.3f}s for 350 vectors")
+        self.assertLess(fallback_elapsed, 2.0, f"Python fallback took {fallback_elapsed:.3f}s for 350 vectors")
 
     @staticmethod
     def _save(path: Path, *, exif: Image.Exif | None = None, color=(18, 74, 132)) -> None:

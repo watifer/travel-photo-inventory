@@ -613,9 +613,15 @@ class CreatorWebTests(unittest.TestCase):
             {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
             {"scene_type": "title_card", "photo_id": None, "caption": "Nowy dzień", "duration_s": 2.5},
         ]})
+        progress_seen_before_storyboard = []
+        def fake_storyboard(*_args, **_kwargs):
+            active_job_id = self.app.active_project_jobs[self.project_id]
+            progress_seen_before_storyboard.append(self.app.job(active_job_id)["message"])
+            return {"scene_count": 1}
+
         with (
             patch("photo_inventory.ai.pipeline.run_describe", return_value={"completed_count": 1}) as describe,
-            patch("photo_inventory.ai.pipeline.run_storyboard", return_value={"scene_count": 1}) as storyboard,
+            patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard,
         ):
             job_id = self.app.start_ai_job(self.project_id, "storyboard", {
                 "feedback": "Popraw podpisy zgodnie ze zdjęciami.",
@@ -626,6 +632,32 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(describe.call_args.kwargs["photo_ids"], [self.ids[0]])
         self.assertTrue(describe.call_args.kwargs["execute"])
         self.assertTrue(storyboard.called)
+        self.assertEqual(progress_seen_before_storyboard, ["Poprawiam scenariusz…"])
+
+    def test_storyboard_does_not_reanalyze_already_described_videos(self):
+        video_id, _video_path = self._add_video_media()
+        self.app.save_project_state(self.project_id, {"ai_include_videos": True})
+        self.write_json("vision_notes.json", {
+            "schema_version": "vision-notes-v1",
+            "photos": [{"photo_id": video_id, "vision_notes": "Trzy klatki pokazują klip z podróży."}],
+        })
+        progress_seen_before_storyboard = []
+
+        def fake_storyboard(*_args, **_kwargs):
+            active_job_id = self.app.active_project_jobs[self.project_id]
+            progress_seen_before_storyboard.append(self.app.job(active_job_id)["message"])
+            return {"scene_count": 1}
+
+        with (
+            patch("photo_inventory.ai.pipeline.run_describe") as describe,
+            patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard,
+        ):
+            job_id = self.app.start_ai_job(self.project_id, "storyboard", {})
+            job = self.wait_job(job_id)
+        self.assertEqual(job["status"], "done", job["message"])
+        describe.assert_not_called()
+        self.assertTrue(storyboard.called)
+        self.assertEqual(progress_seen_before_storyboard, ["Układam scenariusz…"])
 
     def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
         status, _content_type, page = self.request("/")
@@ -1096,6 +1128,10 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("awaitcallback(job)", script)
         self.assertIn("watchActiveProjectJob(project.active_job_id)", script)
         self.assertIn("active_job_id", script)
+        self.assertIn("maxConsecutiveFailures=15", script)
+        self.assertIn("status>=400&&status<500", script)
+        self.assertIn("activeJobPollStops", script)
+        self.assertIn("for(conststopof[...activeJobPollStops])stop()", script)
         self.assertIn('class="video-option-label"', page)
         self.assertIn('class="video-option-checkbox"', page)
         self.assertIn('width: 1.5em', page)

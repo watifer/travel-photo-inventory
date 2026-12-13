@@ -1425,6 +1425,7 @@
         voicePreviewDataUrl = null,
         pendingDeleteProject = null,
         activeProjectJobPollStop = null,
+        activeJobPollStops = new Set(),
         refreshPhotoPickerAfterRescan = null;
       const $ = (id) => document.getElementById(id);
       function draftStorageKey(id = project?.project_id) { return id ? `creator-drafts:${id}` : null; }
@@ -1525,7 +1526,8 @@
         notice.classList.remove("hidden");
       }
       function resetTransientProjectUi() {
-        if (activeProjectJobPollStop) activeProjectJobPollStop();
+        for (const stop of [...activeJobPollStops]) stop();
+        activeJobPollStops.clear();
         activeProjectJobPollStop = null;
         refreshPhotoPickerAfterRescan = null;
         $("rescanStep1Btn").classList.add("hidden");
@@ -2172,11 +2174,42 @@
           );
         }
       }
-      function pollJob(id, callback) {
+      function pollJob(id, callback, { unlockProjectOnFailure = false } = {}) {
         let stopped = false;
-        let pollingErrorShown = false;
+        let timer = null;
+        let consecutiveFailures = 0;
+        const maxConsecutiveFailures = 15;
+        const stop = () => {
+          if (stopped) return;
+          stopped = true;
+          if (timer !== null) clearTimeout(timer);
+          timer = null;
+          activeJobPollStops.delete(stop);
+        };
+        const schedule = (delay) => {
+          if (!stopped) timer = setTimeout(run, delay);
+        };
+        const releaseProjectUi = () => {
+          if (!unlockProjectOnFailure || !project) return;
+          project.busy = false;
+          project.busy_message = "";
+          project.active_job_id = null;
+          syncActions();
+        };
+        const reportPollingFailure = async (message) => {
+          stop();
+          const failedJob = { status: "error", message, error: message, phase: "poll", polling_error: true };
+          try {
+            await callback(failedJob);
+          } catch (error) {
+            toast(error.message || "Nie udało się odświeżyć widoku po utracie zadania.");
+          } finally {
+            releaseProjectUi();
+          }
+        };
         const run = async () => {
           if (stopped) return;
+          timer = null;
           let job;
           try {
             job = await api(
@@ -2185,22 +2218,40 @@
               "GET",
             );
           } catch (error) {
-            if (!pollingErrorShown) toast(`Nie udało się sprawdzić postępu zadania: ${error.message}`);
-            pollingErrorShown = true;
-            setTimeout(run, 1200);
+            if (stopped) return;
+            const status = Number(error.status || 0);
+            if (status >= 400 && status < 500) {
+              await reportPollingFailure(status === 404
+                ? "Nie odnaleziono zadania (404). Serwer mógł zostać uruchomiony ponownie; otwórz projekt ponownie."
+                : `Nie można sprawdzić zadania (HTTP ${status}): ${error.message || "żądanie odrzucone"}`);
+              return;
+            }
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= maxConsecutiveFailures) {
+              await reportPollingFailure(`Nie udało się sprawdzić postępu po ${maxConsecutiveFailures} próbach. Sprawdź połączenie i otwórz projekt ponownie.`);
+              return;
+            }
+            if (consecutiveFailures === 1) toast(`Chwilowy problem z połączeniem; ponawiam sprawdzanie zadania (${error.message || "błąd sieci"}).`);
+            schedule(1200);
             return;
           }
-          pollingErrorShown = false;
+          if (stopped) return;
+          consecutiveFailures = 0;
           try {
             await callback(job);
           } catch (error) {
             toast(error.message || "Nie udało się odświeżyć widoku po zadaniu.");
           }
-          if (job.status === "done" || job.status === "error") return;
-          setTimeout(run, 700);
+          if (job.status === "done" || job.status === "error") {
+            stop();
+            releaseProjectUi();
+            return;
+          }
+          schedule(700);
         };
+        activeJobPollStops.add(stop);
         run();
-        return () => (stopped = true);
+        return stop;
       }
       function watchActiveProjectJob(jobId) {
         if (activeProjectJobPollStop) activeProjectJobPollStop();
@@ -2238,7 +2289,7 @@
             }
             activeProjectJobPollStop = null;
           }
-        });
+        }, { unlockProjectOnFailure: true });
       }
       $("newBtn").onclick = () => {
         clearProjectDraft(project?.project_id); project = null;
@@ -2485,7 +2536,7 @@
               $("createStatus").textContent = j.message;
               $("createBtn").disabled = false;
             }
-          });
+          }, { unlockProjectOnFailure: true });
         } catch (e) {
           humanError(e);
           $("createStatus").textContent = e.message;
@@ -2653,7 +2704,7 @@
               syncActions();
             }
           }
-        });
+        }, { unlockProjectOnFailure: true });
       }
       async function startTask(endpoint, button, label, body = {}) {
         try {
@@ -3558,7 +3609,7 @@
                   }
                   humanError({ message: job.message });
                 }
-              });
+              }, { unlockProjectOnFailure: true });
             } catch (error) {
               indexButton.disabled = false;
               indexButton.textContent = "Ponów indeksowanie lokalne";

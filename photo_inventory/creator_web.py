@@ -1671,14 +1671,43 @@ class CreatorApp:
                             progress_callback=update, include_videos=state.get("ai_include_videos", False),
                         )
                         update(len(missing_ids), len(missing_ids), "Nowe zdjęcia opisane; poprawiam scenariusz…")
-                if state.get("ai_include_videos", False):
-                    from .ai.pipeline import run_describe
-                    update(0, 1, "Sprawdzam brakujące opisy klipów wideo…")
-                    run_describe(
-                        project_id, project_dir=folder, config_path=self.config_path,
-                        include_videos=True, execute=True, stream=io.StringIO(), progress_callback=update,
-                    )
+                include_videos = state.get("ai_include_videos", False)
+                if include_videos:
+                    manifest_photos = self._manifest(folder).get("photos", [])
+                    video_ids = [
+                        item.get("photo_id") for item in manifest_photos
+                        if isinstance(item, dict) and item.get("media_type") == "video"
+                        and isinstance(item.get("photo_id"), str)
+                    ]
+                    if video_ids:
+                        video_described_ids: set[str] = set()
+                        notes_path = folder / "vision_notes.json"
+                        if notes_path.is_file() and not notes_path.is_symlink():
+                            try:
+                                notes_doc = self._read_json(notes_path, "opisów zdjęć")
+                                notes_items = (
+                                    notes_doc.get("photos", [])
+                                    if isinstance(notes_doc, dict) and notes_doc.get("schema_version") == "vision-notes-v1"
+                                    else []
+                                )
+                                video_described_ids = {
+                                    item.get("photo_id") for item in notes_items
+                                    if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+                                    and isinstance(item.get("vision_notes"), str) and item["vision_notes"].strip()
+                                } if isinstance(notes_items, list) else set()
+                            except (OSError, ValueError, json.JSONDecodeError):
+                                video_described_ids = set()
+                        missing_video_ids = [photo_id for photo_id in video_ids if photo_id not in video_described_ids]
+                        if missing_video_ids:
+                            from .ai.pipeline import run_describe
+                            update(0, len(missing_video_ids), f"Opisuję {len(missing_video_ids)} klipów bez analizy wizualnej…")
+                            run_describe(
+                                project_id, project_dir=folder, config_path=self.config_path,
+                                photo_ids=missing_video_ids, include_videos=True, execute=True,
+                                stream=io.StringIO(), progress_callback=update,
+                            )
                 from .ai.pipeline import run_storyboard
+                update(0, 1, "Poprawiam scenariusz…" if payload.get("feedback") else "Układam scenariusz…")
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
                     project_dir=folder, concept=payload.get("concept"), answers=payload.get("answers"),
