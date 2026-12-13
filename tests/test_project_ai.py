@@ -27,6 +27,7 @@ from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISION_NOTES_SCHEMA,
     FilmFacts,
+    filter_creator_models,
     _story_prompt,
     _sort_chronological_scenes,
     _build_plan_checks,
@@ -713,6 +714,26 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn(hint, voiceover)
         self.assertIn("ukośników i nawiasów", voiceover)
 
+    def test_story_prompt_video_opt_in_is_optional_and_respects_episode_context(self):
+        facts = FilmFacts("", frozenset(), None, None)
+        prompt = _story_prompt(
+            "podróż", "ciepło", facts, [], min_scenes=1, max_scenes=10,
+            include_videos=True,
+        )
+        for guidance in (
+            "daje prawo, nie obowiązek, proponowania nowych klipów",
+            "0 nowych scen video jest w pełni dopuszczalne",
+            "Ta swoboda dotyczy wyłącznie nowych klipów",
+            "zachowaj istniejące ręczne sceny video użytkownika",
+            "odrębny epizod w moments.json jako ważniejszy od samej daty kalendarzowej",
+            "w ramach tego samego nocnego epizodu nie czyni klipu obcym",
+            "bez towarzyszących zdjęć",
+            "nie pasują do sąsiednich scen ani aktywnego beatu",
+            "oddziel title_card jako osobny epilog",
+            "koncepcja celowo zakłada kontrast tematyczny albo układ nieliniowy",
+        ):
+            self.assertIn(guidance, prompt)
+
     def test_story_prompt_encodes_micro_sequences_and_ordering_hierarchy(self):
         facts = FilmFacts("", frozenset(), None, None)
         prompt = _story_prompt(
@@ -1372,6 +1393,41 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("relative_path", filtered)
         self.assertNotIn("preview_path", filtered)
 
+    def test_creator_model_filter_uses_exact_tokens_and_preserves_multimodal_gemini(self):
+        accepted = (
+            "models/gemini-2.5-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-4-neon",
+            "gemini-imagehelper-flash",
+            "gemini-embeddingish-flash",
+            "gemini-liveliness-flash",
+            "gemini-robotic-club-flash",
+            "gemini-nano-bananaish-flash",
+            "gemini-computer-useful-preview",
+            "gemini-native-audiox-preview",
+        )
+        rejected = (
+            "gemini-2.0-image",
+            "imagen-4",
+            "veo-3",
+            "lyria-2",
+            "gemini-2.5-flash-preview-tts",
+            "text-embedding-004",
+            "gemini-live-2.5",
+            "gemini-robotics-er",
+            "gemini-aqa",
+            "gemini-nano-banana-pro",
+            "gemini-native-audio",
+            "gemini-computer-use-preview",
+            "GEMINI-2.5-IMAGE",
+        )
+        listed = [(name, None, None, None) for name in (*accepted, *rejected)]
+        self.assertEqual(
+            [row[0] for row in filter_creator_models(listed)],
+            list(accepted),
+        )
+
     def test_model_listing_uses_only_mocked_sdk(self):
         calls = []
 
@@ -1400,6 +1456,16 @@ class AiPipelineTests(unittest.TestCase):
                         output_token_limit=400,
                         supported_actions=["generateContent"],
                     ),
+                    SimpleNamespace(
+                        name="models/generation-method",
+                        display_name="Generation Method",
+                        supported_generation_methods=["generateContent"],
+                    ),
+                    SimpleNamespace(name="models/legacy", display_name="Legacy"),
+                    SimpleNamespace(
+                        name="models/unsupported-method",
+                        supported_generation_methods=["embedContent"],
+                    ),
                 ]
 
         client = SimpleNamespace(models=Models())
@@ -1407,7 +1473,10 @@ class AiPipelineTests(unittest.TestCase):
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             models = run_list_models(client=client, stream=output, sleep=lambda _delay: None)
         self.assertEqual(calls, [1000])
-        self.assertEqual([model[0] for model in models], ["models/alpha", "models/zeta"])
+        self.assertEqual(
+            [model[0] for model in models],
+            ["models/alpha", "models/generation-method", "models/legacy", "models/zeta"],
+        )
         self.assertIn("models/alpha", output.getvalue())
         self.assertNotIn("embedding-only", output.getvalue())
 

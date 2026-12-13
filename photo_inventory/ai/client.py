@@ -229,8 +229,15 @@ def list_generate_content_models(
     )
     results: list[tuple[str, str | None, int | None, int | None]] = []
     for model in models:
-        actions = getattr(model, "supported_actions", None) or []
-        if actions and "generateContent" not in actions:
+        capabilities = []
+        for field in ("supported_actions", "supported_generation_methods"):
+            value = getattr(model, field, None)
+            if isinstance(value, (list, tuple, set)) and value:
+                capabilities.append({str(item).casefold() for item in value})
+        if capabilities and not any(
+            "generatecontent" in values or "generate_content" in values
+            for values in capabilities
+        ):
             continue
         name = getattr(model, "name", None)
         if not isinstance(name, str) or not name:

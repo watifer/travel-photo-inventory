@@ -1002,8 +1002,20 @@ def _story_prompt(
         "W aktywnym trybie lektora podpisy mają brzmieć naturalnie czytane na głos; unikaj skrótów, ukośników i nawiasów. "
         if narration_mode == "voiceover" else ""
     )
+    if include_videos:
+        video_guidance = (
+            "Włączone include_videos daje prawo, nie obowiązek, proponowania nowych klipów z puli; 0 nowych scen video jest w pełni dopuszczalne, gdy żaden klip nie pasuje. "
+            "Ta swoboda dotyczy wyłącznie nowych klipów: w trybie poprawy zachowaj istniejące ręczne sceny video użytkownika wraz z scene_ref, photo_id, zakresem i video_audio, chyba że feedback wyraźnie prosi o ich usunięcie lub zmianę; scene_ref służy tylko do parowania i nie trafia do pliku końcowego. "
+            "Przy dopasowaniu klipu traktuj odrębny epizod w moments.json jako ważniejszy od samej daty kalendarzowej: przeskok przez północ w ramach tego samego nocnego epizodu nie czyni klipu obcym. "
+            "Jeśli nowy klip należy do odizolowanego epizodu z innego dnia bez towarzyszących zdjęć, a jego vision_notes nie pasują do sąsiednich scen ani aktywnego beatu, pomiń go albo wyraźnie oddziel title_card jako osobny epilog, zamiast wciskać w niepowiązany akt. Sama inna data lub epizod nie dyskwalifikuje klipu, gdy wybrana koncepcja celowo zakłada kontrast tematyczny albo układ nieliniowy. "
+            "Dla każdego nowego klipu ustaw clip_start_s=0.0 i clip_end_s=min(media.duration_s, video_default_clip_s); zawsze video_audio=muted, caption=\"\" i facts_used=[]. Klip nie ma napisów ani lektora; zdanie przed klipem domknij w całości. Wielokrotne nieciągłe cięcia jednego photo_id są dozwolone. "
+        )
+    else:
+        video_guidance = (
+            "Nie dodawaj nowych scen wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy i video_audio; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
+        )
     return (
-        action + voiceover_guidance + ("Używaj klipów jako naturalnych, dynamicznych wstawek w chronologicznym miejscu, nie wciskaj wszystkich na siłę. Dla nowych ujęć wideo ustaw clip_start_s=0.0 i clip_end_s=min(media.duration_s, video_default_clip_s); zawsze video_audio=muted, caption=\"\" i facts_used=[]. Klip nie ma napisów ani lektora; zdanie przed klipem domknij w całości. Wielokrotne nieciągłe cięcia jednego photo_id są dozwolone. W poprawie zachowaj scene_ref, photo_id, zakres i video_audio istniejących ręcznych cięć, chyba że feedback wyraźnie prosi o zmianę; scene_ref służy do parowania i nie trafia do pliku końcowego. " if include_videos else "Nie dodawaj nowych scen wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy i video_audio; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. ") + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
@@ -2051,6 +2063,40 @@ def run_storyboard(
         "api_calls": 1,
         "storyboard_preview": str(preview_path),
     }
+
+
+_CREATOR_EXCLUDED_MODEL_TOKENS = frozenset({
+    "image", "imagen", "veo", "lyria", "tts", "embedding", "live", "robotics", "aqa",
+})
+_CREATOR_EXCLUDED_MODEL_PHRASES = tuple(
+    tuple(phrase.split("-")) for phrase in ("nano-banana", "native-audio", "computer-use")
+)
+_CREATOR_DEFAULT_MODELS = (
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", None, None),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", None, None),
+)
+
+
+def filter_creator_models(models: list[Any]) -> list[Any]:
+    """Filter discovery results to general-purpose models used by the Creator dropdowns."""
+    filtered = []
+    for model in models:
+        name = model[0] if isinstance(model, (tuple, list)) and model else getattr(model, "name", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        canonical = name.strip().removeprefix("models/")
+        folded = canonical.casefold()
+        tokens = re.split(r"[-/]", folded)
+        if any(token in _CREATOR_EXCLUDED_MODEL_TOKENS for token in tokens):
+            continue
+        if any(
+            tuple(tokens[index:index + len(phrase)]) == phrase
+            for phrase in _CREATOR_EXCLUDED_MODEL_PHRASES
+            for index in range(len(tokens) - len(phrase) + 1)
+        ):
+            continue
+        filtered.append(model)
+    return filtered
 
 
 def run_list_models(
