@@ -1779,9 +1779,16 @@ class CreatorApp:
 
     def start_models_job(self) -> str:
         def list_models(_update):
-            from .ai.pipeline import run_list_models
-            models = run_list_models(stream=__import__('io').StringIO())
-            return {"models": [{"name": normalize_model_name(name), "display_name": display} for name, display, _inp, _out in models]}
+            from .ai.pipeline import _CREATOR_DEFAULT_MODELS, filter_creator_models, run_list_models
+            discovered = run_list_models(stream=__import__('io').StringIO())
+            models = filter_creator_models(discovered)
+            if not models:
+                models = list(_CREATOR_DEFAULT_MODELS)
+            serialize = lambda rows: [
+                {"name": normalize_model_name(name), "display_name": display}
+                for name, display, _inp, _out in rows
+            ]
+            return {"models": serialize(models), "tts_models": serialize(discovered)}
         return self._start_job("Pobieram listę modeli…", list_models)
 
     def start_dialog(self, mode: str) -> str:

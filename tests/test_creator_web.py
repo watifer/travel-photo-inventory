@@ -954,6 +954,47 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("model: gemini-3.8-flash", contents)
         self.assertIn("vision_model: gemini-3.5-flash-lite", contents)
 
+    def test_creator_model_list_filters_models_falls_back_and_keeps_legacy_config(self):
+        self.app.config_path.write_text(
+            "model: legacy-model\nvision_model: legacy-vision\ntts:\n  model: custom-tts-model\n",
+            encoding="utf-8",
+        )
+        discovered = [
+            ("models/gemini-2.5-flash", "Flash", None, None),
+            ("models/gemini-3.1-flash-lite", "Lite", None, None),
+            ("models/gemini-native-audio", "Audio", None, None),
+            ("models/gemini-2.5-flash-preview-tts", "TTS", None, None),
+        ]
+        with patch("photo_inventory.ai.pipeline.run_list_models", return_value=discovered):
+            job = self.wait_job(self.app.start_models_job())
+        self.assertEqual(
+            [model["name"] for model in job["result"]["models"]],
+            ["gemini-2.5-flash", "gemini-3.1-flash-lite"],
+        )
+        self.assertIn("gemini-2.5-flash-preview-tts", [
+            model["name"] for model in job["result"]["tts_models"]
+        ])
+        settings = self.app.settings()
+        self.assertEqual(settings["model"], "legacy-model")
+        self.assertEqual(settings["vision_model"], "legacy-vision")
+        saved = self.app.save_settings({
+            "model": "models/gemini-2.5-flash",
+            "vision_model": "models/gemini-3.1-flash-lite",
+        })
+        self.assertEqual(saved["model"], "gemini-2.5-flash")
+        config = yaml.safe_load(self.app.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(config["model"], "gemini-2.5-flash")
+        self.assertEqual(config["vision_model"], "gemini-3.1-flash-lite")
+        self.assertEqual(config["tts"]["model"], "custom-tts-model")
+
+        with patch("photo_inventory.ai.pipeline.run_list_models", return_value=[]):
+            empty_job = self.wait_job(self.app.start_models_job())
+        self.assertEqual(
+            [model["name"] for model in empty_job["result"]["models"]],
+            ["gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        )
+        self.assertEqual(yaml.safe_load(self.app.config_path.read_text(encoding="utf-8"))["tts"]["model"], "custom-tts-model")
+
     def test_tts_model_and_rpm_settings_are_loaded_saved_and_keep_other_config(self):
         self.app.config_path.write_text(
             "model: gemini-main\n"
@@ -985,7 +1026,7 @@ class CreatorWebTests(unittest.TestCase):
         html = page.decode("utf-8")
         self.assertIn('id="ttsModel"', html)
         self.assertIn('id="ttsModelChoices"', html)
-        self.assertIn("populateTtsModelChoices(keepTts, options)", html)
+        self.assertIn("populateTtsModelChoices(keepTts, j.result.tts_models || options)", html)
         self.assertIn("Model lektora (TTS)", html)
         self.assertIn("gemini-3.8-flash-lite-tts", html)
         self.assertIn('id="ttsRequestsPerMinute"', html)

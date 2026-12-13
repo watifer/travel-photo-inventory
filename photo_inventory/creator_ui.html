@@ -4278,7 +4278,7 @@
             if (j.status === "done") {
               const options = j.result.models || [];
               populateModelSelects(keepMain, keepVision, options);
-              populateTtsModelChoices(keepTts, options);
+              populateTtsModelChoices(keepTts, j.result.tts_models || options);
               $("settingsStatus").textContent =
                 `Znaleziono ${options.length} modeli. Zachowałem dotychczasowe wybory.`;
             }

@@ -2065,6 +2065,40 @@ def run_storyboard(
     }
 
 
+_CREATOR_EXCLUDED_MODEL_TOKENS = frozenset({
+    "image", "imagen", "veo", "lyria", "tts", "embedding", "live", "robotics", "aqa",
+})
+_CREATOR_EXCLUDED_MODEL_PHRASES = tuple(
+    tuple(phrase.split("-")) for phrase in ("nano-banana", "native-audio", "computer-use")
+)
+_CREATOR_DEFAULT_MODELS = (
+    ("gemini-2.5-flash", "Gemini 2.5 Flash", None, None),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite", None, None),
+)
+
+
+def filter_creator_models(models: list[Any]) -> list[Any]:
+    """Filter discovery results to general-purpose models used by the Creator dropdowns."""
+    filtered = []
+    for model in models:
+        name = model[0] if isinstance(model, (tuple, list)) and model else getattr(model, "name", None)
+        if not isinstance(name, str) or not name.strip():
+            continue
+        canonical = name.strip().removeprefix("models/")
+        folded = canonical.casefold()
+        tokens = re.split(r"[-/]", folded)
+        if any(token in _CREATOR_EXCLUDED_MODEL_TOKENS for token in tokens):
+            continue
+        if any(
+            tuple(tokens[index:index + len(phrase)]) == phrase
+            for phrase in _CREATOR_EXCLUDED_MODEL_PHRASES
+            for index in range(len(tokens) - len(phrase) + 1)
+        ):
+            continue
+        filtered.append(model)
+    return filtered
+
+
 def run_list_models(
     *,
     client: Any | None = None,
