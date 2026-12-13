@@ -8,6 +8,7 @@ requested output path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -62,14 +63,15 @@ class RenderProfile:
 @dataclass(frozen=True)
 class RenderConfig:
     portrait_background: str = "blur"
+    landscape_fit: str = "blur"
     caption_style: str = "cinema"
     font_path: str | None = None
     subtitle: str | None = None
     year: str | None = None
     transition_s: float = 1.0
     transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
-    ken_burns_zoom: float = 0.10
-    ken_burns_pan: float = 0.40
+    ken_burns_zoom: float = 0.15
+    ken_burns_pan: float = 0.60
     ken_burns_supersample: int = 2
     crop_vertical_bias: float = 0.38
     credits_scroll_px_per_s: float = 70.0
@@ -341,6 +343,9 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     portrait_background = _config_text(section, "portrait_background", "blur")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
+    landscape_fit = _config_text(section, "landscape_fit", "blur")
+    if landscape_fit not in {"blur", "fill"}:
+        raise RenderError("landscape_fit musi mieć wartość `blur` albo `fill`.")
     caption_style = _config_text(section, "caption_style", "cinema")
     if caption_style not in {"shadow", "box", "cinema", "adaptive"}:
         raise RenderError("caption_style musi mieć wartość `shadow`, `box`, `cinema` albo `adaptive`.")
@@ -349,8 +354,8 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     year = _config_text(section, "year")
     transition_s = _config_float(section, "transition_s", 1.0, 0.1, 3.0)
     transitions = _config_transitions(section)
-    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.10, 0.0, 0.5)
-    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.40, 0.0, 1.0)
+    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.15, 0.0, 0.5)
+    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.60, 0.0, 1.0)
     ken_burns_supersample = _config_int(section, "ken_burns_supersample", 2, 1, 3)
     crop_vertical_bias = _config_float(section, "crop_vertical_bias", 0.38, 0.0, 1.0)
     credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
@@ -398,6 +403,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     include_credits = _config_bool(section, "include_credits", True)
     config = RenderConfig(
         portrait_background=portrait_background,
+        landscape_fit=landscape_fit,
         caption_style=caption_style,
         font_path=font_path,
         subtitle=subtitle,
@@ -718,23 +724,61 @@ def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: i
     return result
 
 
+def prepared_frame_cache_key(
+    image_path: Path,
+    width: int,
+    height: int,
+    *,
+    landscape_fit: str = "blur",
+    portrait_background: str = "blur",
+    crop_vertical_bias: float = 0.38,
+    ken_burns_zoom: float = 0.10,
+    ken_burns_pan: float = 0.40,
+    ken_burns_supersample: int = 2,
+) -> str:
+    """Fingerprint source and every option that can change prepared motion frames."""
+    try:
+        source_stat = image_path.stat()
+    except OSError as exc:
+        raise RenderError(f"Nie można odczytać zdjęcia {image_path.name}.") from exc
+    key_data = {
+        "schema": 2,
+        "source": str(image_path.resolve()),
+        "size": source_stat.st_size,
+        "mtime_ns": source_stat.st_mtime_ns,
+        "width": width,
+        "height": height,
+        "landscape_fit": landscape_fit,
+        "portrait_background": portrait_background,
+        "crop_vertical_bias": float(crop_vertical_bias),
+        "ken_burns_zoom": float(ken_burns_zoom),
+        "ken_burns_pan": float(ken_burns_pan),
+        "ken_burns_supersample": int(ken_burns_supersample),
+    }
+    serialized = json.dumps(key_data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def prepare_scene_frame(
     image_path: Path, width: int, height: int, portrait_background: str = "blur",
-    crop_vertical_bias: float = 0.38,
+    crop_vertical_bias: float = 0.38, landscape_fit: str = "blur",
 ) -> Image.Image:
-    """Orient via EXIF, then prepare a 16:9 Pillow frame without editing source."""
+    """Orient via EXIF and compose a 16:9 frame with full-image fit or legacy fill."""
     if isinstance(crop_vertical_bias, bool) or not isinstance(crop_vertical_bias, (int, float)) or not math.isfinite(float(crop_vertical_bias)) or not 0.0 <= float(crop_vertical_bias) <= 1.0:
         raise RenderError("crop_vertical_bias musi mieścić się w zakresie 0.0–1.0.")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
+    if landscape_fit not in {"blur", "fill"}:
+        raise RenderError("landscape_fit musi mieć wartość `blur` albo `fill`.")
     oriented = _open_oriented_image(image_path)
     try:
-        if oriented.height <= oriented.width:
+        if landscape_fit == "fill" and oriented.height <= oriented.width:
             return ImageOps.fit(
                 oriented, (width, height), method=Image.Resampling.LANCZOS,
                 centering=(0.5, float(crop_vertical_bias)),
             )
-        if portrait_background == "black":
+        use_blurred_background = landscape_fit == "blur" or portrait_background == "blur"
+        if not use_blurred_background:
             canvas = Image.new("RGB", (width, height), (0, 0, 0))
         else:
             background = ImageOps.fit(oriented, (width, height), method=Image.Resampling.LANCZOS)
@@ -743,6 +787,7 @@ def prepare_scene_frame(
             canvas = background
         foreground = ImageOps.contain(oriented, (width, height), method=Image.Resampling.LANCZOS)
         canvas.paste(foreground, ((width - foreground.width) // 2, (height - foreground.height) // 2))
+        foreground.close()
         return canvas
     finally:
         oriented.close()
@@ -2261,11 +2306,21 @@ def _prepare_assets(
             if segment.scene.scene_type == "video":
                 assets.append(SegmentAsset(segment.scene.image_path, is_video=True))
                 continue
+            cache_key = prepared_frame_cache_key(
+                segment.scene.image_path, width, height,
+                landscape_fit=config.landscape_fit,
+                portrait_background=config.portrait_background,
+                crop_vertical_bias=config.crop_vertical_bias,
+                ken_burns_zoom=config.ken_burns_zoom,
+                ken_burns_pan=config.ken_burns_pan,
+                ken_burns_supersample=config.ken_burns_supersample,
+            )
             frame = prepare_scene_frame(
                 segment.scene.image_path, width, height, config.portrait_background,
                 crop_vertical_bias=config.crop_vertical_bias,
+                landscape_fit=config.landscape_fit,
             )
-            frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
+            frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
             caption_path = None
             if segment.scene.caption.strip() and config.narration_mode != "voiceover":

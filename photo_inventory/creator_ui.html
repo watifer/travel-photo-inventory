@@ -1031,6 +1031,13 @@
                 </select>
               </div>
               <div class="field">
+                <label>Kadrowanie zdjęć poziomych</label
+                ><select id="landscapeFit">
+                  <option value="blur" selected>Całe zdjęcie na rozmytym tle</option>
+                  <option value="fill">Wypełnij kadr (przycinaj)</option>
+                </select>
+              </div>
+              <div class="field">
                 <label>Pionowe zdjęcia</label
                 ><select id="portrait">
                   <option value="blur" selected>Rozmyte tło</option>
@@ -2039,6 +2046,7 @@
           credit_other: $("creditOther").value.trim(),
           transitions: $("transitions").value,
           motion: $("motion").value,
+          landscape_fit: $("landscapeFit").value,
           portrait_background: $("portrait").value,
           caption_style: $("captionStyle").value,
           video_encoder: $("videoEncoder").value,
@@ -2081,6 +2089,7 @@
         $("maxScenes").value = s.max_scenes || 35;
         $("transitions").value = s.transitions || "mixed";
         $("motion").value = s.motion || "standard";
+        $("landscapeFit").value = s.landscape_fit || "blur";
         $("portrait").value = s.portrait_background || "blur";
         $("captionStyle").value = s.caption_style || "cinema";
         $("videoEncoder").value = s.video_encoder || "auto";
@@ -2331,6 +2340,7 @@
         $("ordering").dispatchEvent(new Event("change"));
         $("transitions").value = "mixed";
         $("motion").value = "standard";
+        $("landscapeFit").value = "blur";
         $("portrait").value = "blur";
         $("captionStyle").value = "cinema";
         $("videoEncoder").value = "auto";

@@ -79,6 +79,7 @@ from photo_inventory.render import (
     load_credits,
     load_render_config,
     prepare_scene_frame,
+    prepared_frame_cache_key,
     render_caption_png,
     run_render,
     wrap_text,
@@ -187,12 +188,87 @@ class RendererTests(unittest.TestCase):
         ) as fit:
             result = prepare_scene_frame(
                 self.source / "synthetic.jpg", 320, 180, "black", crop_vertical_bias=0.38,
+                landscape_fit="fill",
             )
         self.assertIs(result, prepared)
         fit.assert_called_once_with(
             oriented, (320, 180), method=Image.Resampling.LANCZOS, centering=(0.5, 0.38),
         )
         oriented.close.assert_called_once_with()
+
+    def test_landscape_blur_keeps_full_4_by_3_source_and_ignores_crop_bias(self):
+        source = self.root / "markers-4x3.png"
+        image = Image.new("RGB", (400, 300), (40, 80, 120))
+        pixels = image.load()
+        for y in range(300):
+            for x in range(400):
+                if x < 28 and y < 28:
+                    pixels[x, y] = (250, 20, 20)
+                elif x >= 372 and y < 28:
+                    pixels[x, y] = (20, 250, 20)
+                elif x < 28 and y >= 272:
+                    pixels[x, y] = (20, 20, 250)
+                elif x >= 372 and y >= 272:
+                    pixels[x, y] = (245, 230, 20)
+                elif y < 8:
+                    pixels[x, y] = (245, 20, 245)
+                elif y >= 292:
+                    pixels[x, y] = (20, 235, 235)
+        image.save(source)
+        image.close()
+        centered = prepare_scene_frame(source, 320, 180, landscape_fit="blur", crop_vertical_bias=0.1)
+        biased = prepare_scene_frame(source, 320, 180, landscape_fit="blur", crop_vertical_bias=0.9)
+        try:
+            self.assertEqual(centered.tobytes(), biased.tobytes())
+            frame_pixels = list(centered.getdata())
+            for marker in ((250, 20, 20), (20, 250, 20), (20, 20, 250), (245, 230, 20), (245, 20, 245), (20, 235, 235)):
+                self.assertGreater(sum(max(abs(pixel[i] - marker[i]) for i in range(3)) < 25 for pixel in frame_pixels), 20)
+        finally:
+            centered.close()
+            biased.close()
+        fill_top = prepare_scene_frame(source, 320, 180, landscape_fit="fill", crop_vertical_bias=0.0)
+        fill_bottom = prepare_scene_frame(source, 320, 180, landscape_fit="fill", crop_vertical_bias=1.0)
+        try:
+            self.assertNotEqual(fill_top.tobytes(), fill_bottom.tobytes())
+        finally:
+            fill_top.close()
+            fill_bottom.close()
+
+        widescreen = self.root / "widescreen-16x9.png"
+        native = Image.new("RGB", (320, 180), (90, 90, 90))
+        native_pixels = native.load()
+        native_pixels[0, 0] = (255, 0, 0)
+        native_pixels[319, 0] = (0, 255, 0)
+        native_pixels[0, 179] = (0, 0, 255)
+        native_pixels[319, 179] = (255, 255, 0)
+        native.save(widescreen)
+        native.close()
+        native_frame = prepare_scene_frame(widescreen, 320, 180, landscape_fit="blur")
+        try:
+            self.assertEqual(native_frame.size, (320, 180))
+            for point, color in (
+                ((0, 0), (255, 0, 0)), ((319, 0), (0, 255, 0)),
+                ((0, 179), (0, 0, 255)), ((319, 179), (255, 255, 0)),
+            ):
+                self.assertLess(max(abs(native_frame.getpixel(point)[i] - color[i]) for i in range(3)), 10)
+        finally:
+            native_frame.close()
+
+    def test_landscape_fit_validation_and_frame_cache_fingerprint(self):
+        defaults, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+        self.assertEqual(defaults.landscape_fit, "blur")
+        with self.assertRaisesRegex(RenderError, "landscape_fit"):
+            prepare_scene_frame(self.source / "synthetic.jpg", 320, 180, landscape_fit="crop")
+        invalid = self.root / "invalid-landscape-fit.yaml"
+        invalid.write_text("render:\n  landscape_fit: crop\n", encoding="utf-8")
+        with self.assertRaisesRegex(RenderError, "landscape_fit"):
+            load_render_config(invalid)
+        image_path = self.source / "day 1.jpg"
+        blur_key = prepared_frame_cache_key(image_path, 320, 180, landscape_fit="blur")
+        fill_key = prepared_frame_cache_key(image_path, 320, 180, landscape_fit="fill")
+        motion_key = prepared_frame_cache_key(image_path, 320, 180, landscape_fit="blur", ken_burns_zoom=0.12)
+        self.assertNotEqual(blur_key, fill_key)
+        self.assertNotEqual(blur_key, motion_key)
 
     def test_video_render_config_values_are_strictly_validated(self):
         cases = [
@@ -203,6 +279,7 @@ class RendererTests(unittest.TestCase):
             ("video_audio_target_rms_dbfs", -41), ("video_audio_max_gain_db", 24.1),
             ("video_audio_peak_ceiling_dbfs", 0), ("video_audio_min_active_rms_dbfs", -81),
             ("crop_vertical_bias", -0.01), ("crop_vertical_bias", 1.01),
+            ("landscape_fit", "invalid"),
         ]
         for index, (field, invalid) in enumerate(cases):
             config_path = self.root / f"invalid-video-{index}.yaml"
@@ -219,8 +296,9 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.transition_s, 1.0)
         self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
         self.assertEqual(defaults.caption_style, "cinema")
-        self.assertEqual(defaults.ken_burns_zoom, 0.10)
-        self.assertEqual(defaults.ken_burns_pan, 0.40)
+        self.assertEqual(defaults.landscape_fit, "blur")
+        self.assertEqual(defaults.ken_burns_zoom, 0.15)
+        self.assertEqual(defaults.ken_burns_pan, 0.60)
         self.assertEqual(defaults.ken_burns_supersample, 2)
         self.assertEqual(defaults.crop_vertical_bias, 0.38)
         self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
@@ -458,13 +536,13 @@ class RendererTests(unittest.TestCase):
         image_path = self.source / "day 1.jpg"
         self.assertEqual(inspect_image(image_path), (40, 80))
 
-        black = prepare_scene_frame(image_path, 160, 90, "black")
+        black = prepare_scene_frame(image_path, 160, 90, "black", landscape_fit="fill")
         self.assertEqual(black.size, (160, 90))
         self.assertEqual(black.getpixel((0, 0)), (0, 0, 0))
         self.assertNotEqual(black.getpixel((80, 45)), (0, 0, 0))
         black.close()
 
-        blurred = prepare_scene_frame(image_path, 160, 90, "blur")
+        blurred = prepare_scene_frame(image_path, 160, 90, "blur", landscape_fit="fill")
         self.assertEqual(blurred.size, (160, 90))
         self.assertNotEqual(blurred.getpixel((0, 0)), (0, 0, 0))
         self.assertNotEqual(blurred.getpixel((0, 0)), blurred.getpixel((80, 45)))

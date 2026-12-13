@@ -140,6 +140,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         "transitions": {"classic", "mixed", "dynamic"},
         "motion": {"soft", "standard", "off"},
         "portrait_background": {"blur", "black"},
+        "landscape_fit": {"blur", "fill"},
         "caption_style": {"cinema", "adaptive", "box"},
         "video_encoder": {"auto", "libx264", "h264_qsv"},
         "narrator_mode": {"auto", "we", "i", "impersonal"},
@@ -203,6 +204,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("transitions", "mixed")
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
+    previous.setdefault("landscape_fit", "blur")
     previous.setdefault("caption_style", "cinema")
     previous.setdefault("narration_mode", "subtitles")
     previous.setdefault("voice_id", "marek")
@@ -469,17 +471,24 @@ class CreatorApp:
             "dynamic": ["fade", "wipeleft", "fade", "zoomin"],
         }[state.get("transitions", "mixed")]
         motion = state.get("motion", "standard")
+        motion_defaults = {
+            "soft": (0.06, 0.30),
+            "standard": (0.15, 0.60),
+            "off": (0.0, 0.0),
+        }[motion]
         render_values = {
             **base_render,
             "include_credits": bool(state.get("include_credits", True)),
             "portrait_background": state.get("portrait_background", "blur"),
+            "landscape_fit": state.get("landscape_fit", "blur"),
             "caption_style": state.get("caption_style", "cinema"),
             "video_encoder": state.get("video_encoder", "auto"),
             "subtitle": state.get("subtitle") or "",
             "year": state.get("year") or "",
             "transitions": transitions,
-            "ken_burns_zoom": {"soft": 0.06, "standard": 0.10, "off": 0.0}[motion],
-            "ken_burns_pan": {"soft": 0.25, "standard": 0.40, "off": 0.0}[motion],
+            # Explicit config.yaml values intentionally take precedence over the UI preset.
+            "ken_burns_zoom": base_render.get("ken_burns_zoom", motion_defaults[0]),
+            "ken_burns_pan": base_render.get("ken_burns_pan", motion_defaults[1]),
             "music_volume": normalize_music_volume(state.get("music_volume", 0.4)),
             "narration_mode": state.get("narration_mode", "subtitles"),
             "voice_id": state.get("voice_id", "marek"),

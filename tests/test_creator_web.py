@@ -23,7 +23,7 @@ from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
 from photo_inventory.cli import main as cli_main
-from photo_inventory.creator_web import CreatorApp, _send_download_response, create_server
+from photo_inventory.creator_web import CreatorApp, _clean_state, _send_download_response, create_server
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
 from photo_inventory.project_scan import project_dir_for
 
@@ -1116,6 +1116,17 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(self.app.project(self.project_id)["title"], "Wakacje rodzinne")
         self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["title"], "Podróż przez Oman")
 
+    def test_landscape_fit_state_defaults_and_rejects_invalid_values(self):
+        self.assertEqual(_clean_state({})["landscape_fit"], "blur")
+        self.assertEqual(_clean_state({"landscape_fit": "fill"})["landscape_fit"], "fill")
+        with self.assertRaisesRegex(ValueError, "landscape_fit"):
+            _clean_state({"landscape_fit": "crop"})
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertIn('id="landscapeFit"', page)
+        self.assertIn('landscape_fit:$("landscapeFit").value', script)
+        self.assertIn('$("landscapeFit").value=s.landscape_fit||"blur"', script)
+
     def test_creator_render_config_inherits_non_ui_render_options(self):
         self.app.config_path.write_text(
             "threads: 6\nrender:\n  profiles:\n    final:\n      width: 3840\n      height: 2160\n  font_path: /fonts/custom.ttf\n  threads: 3\n  custom_option: true\n",
@@ -1128,13 +1139,25 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(written["threads"], 3)
         self.assertEqual(written["font_path"], "/fonts/custom.ttf")
         self.assertTrue(written["custom_option"])
-        self.assertEqual((written["ken_burns_zoom"], written["ken_burns_pan"]), (0.10, 0.40))
-        for preset, expected in (("soft", (0.06, 0.25)), ("off", (0.0, 0.0))):
+        self.assertEqual((written["ken_burns_zoom"], written["ken_burns_pan"]), (0.15, 0.60))
+        self.assertEqual(written["landscape_fit"], "blur")
+        for preset, expected in (("soft", (0.06, 0.30)), ("off", (0.0, 0.0))):
             self.app._write_project_render_files(self.project, {"include_credits": True, "motion": preset})
             preset_values = yaml.safe_load(
                 (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
             )["render"]
             self.assertEqual((preset_values["ken_burns_zoom"], preset_values["ken_burns_pan"]), expected)
+
+        self.app.config_path.write_text(
+            "render:\n  ken_burns_zoom: 0.23\n  ken_burns_pan: 0.73\n  landscape_fit: fill\n",
+            encoding="utf-8",
+        )
+        self.app._write_project_render_files(self.project, {"include_credits": True, "motion": "off", "landscape_fit": "fill"})
+        overridden = yaml.safe_load(
+            (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
+        )["render"]
+        self.assertEqual((overridden["ken_burns_zoom"], overridden["ken_burns_pan"]), (0.23, 0.73))
+        self.assertEqual(overridden["landscape_fit"], "fill")
 
     def test_storyboard_save_accepts_more_than_100_scenes(self):
         scenes = [{"scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {i}", "duration_s": 2.5} for i in range(105)]
