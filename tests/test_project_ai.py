@@ -1057,7 +1057,7 @@ class AiPipelineTests(unittest.TestCase):
         def concepts_response_for_project(kwargs, _call):
             concept_instruction = kwargs["config"].system_instruction
             self.assertIn(NARRATION_STYLE_RULES, concept_instruction)
-            self.assertIn("nie mogą zawierać meta-odniesień do zasad tworzenia", concept_instruction)
+            self.assertIn("nie mogą zawierać meta-odniesień do zasad tworzenia", concept_instruction.lower())
             self.assertIn("niezmyślaniu historii", concept_instruction)
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, concept_instruction)
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["contents"])

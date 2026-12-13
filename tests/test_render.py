@@ -442,7 +442,7 @@ class RendererTests(unittest.TestCase):
                 with Image.open(styled_path) as rendered:
                     self.assertEqual(rendered.getpixel((5, 355))[3], 0, f"{style} must not draw a rectangle")
                     opaque_pixels = [
-                        pixel[:3] for pixel in rendered.get_flattened_data() if pixel[3] > 245
+                        pixel[:3] for pixel in rendered.getdata() if pixel[3] > 245
                     ]
                     if style == "adaptive" and label == "bright":
                         self.assertTrue(any(max(color) < 80 for color in opaque_pixels), "bright zone should use dark text")
