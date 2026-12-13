@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import html
+import math
 import os
 import tempfile
 import unicodedata
@@ -518,26 +519,92 @@ def select_vision_candidates(
         photo_id: (0.5 if score == float("-inf") or high == low else max(0.0, min(1.0, (score - low) / (high - low))))
         for photo_id, score in technical.items()
     }
+    # Normalize every embedding once. Similarity to the selected set is then
+    # maintained incrementally instead of re-scanning every selected vector at
+    # every MMR iteration.
+    normalized_vectors: dict[str, list[float] | None] = {}
+    vector_dimensions: set[int] = set()
+    for photo in photos:
+        photo_id = photo["photo_id"]
+        raw_vector = embeddings.get(photo_id)
+        if raw_vector is None:
+            normalized_vectors[photo_id] = None
+            continue
+        try:
+            values = raw_vector.tolist() if hasattr(raw_vector, "tolist") else list(raw_vector)
+            values = [float(value) for value in values]
+            if not values or not all(math.isfinite(value) for value in values):
+                normalized_vectors[photo_id] = None
+                continue
+            norm = math.sqrt(sum(value * value for value in values))
+            if not math.isfinite(norm) or norm == 0:
+                normalized_vectors[photo_id] = None
+                continue
+            normalized = [value / norm for value in values]
+        except (TypeError, ValueError, OverflowError):
+            normalized_vectors[photo_id] = None
+            continue
+        normalized_vectors[photo_id] = normalized
+        vector_dimensions.add(len(normalized))
+
+    vector_ids = [photo["photo_id"] for photo in photos if normalized_vectors.get(photo["photo_id"]) is not None]
+    vector_row_for = {photo_id: row for row, photo_id in enumerate(vector_ids)}
+    vector_matrix = None
+    max_similarity_array = None
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None and len(vector_dimensions) <= 1 and vector_ids:
+        # The matrix contains unit vectors. Each MMR choice costs one BLAS
+        # matrix-vector product, regardless of how many frames were selected.
+        vector_matrix = np.asarray([normalized_vectors[photo_id] for photo_id in vector_ids], dtype=np.float64)
+        max_similarity_array = np.full(len(vector_ids), -1.0, dtype=np.float64)
+
     pending = list(photos)
     chosen: list[dict[str, Any]] = []
-    selected_vectors: list[tuple[str, str, Any]] = []
-    deferred: list[dict[str, Any]] = []
+    max_similarity = {photo["photo_id"]: -1.0 for photo in photos}
+    episode_counts: dict[str, int] = {}
+
+    def add_selected(candidate: dict[str, Any]) -> None:
+        photo_id = candidate["photo_id"]
+        chosen.append(candidate)
+        episode_id = episode_for[photo_id]
+        episode_counts[episode_id] = episode_counts.get(episode_id, 0) + 1
+        new_vector = normalized_vectors.get(photo_id)
+        if new_vector is None:
+            return
+        if vector_matrix is not None and max_similarity_array is not None:
+            row = vector_row_for[photo_id]
+            similarities = vector_matrix @ vector_matrix[row]
+            np.maximum(max_similarity_array, similarities, out=max_similarity_array)
+            for index, other_id in enumerate(vector_ids):
+                max_similarity[other_id] = float(max_similarity_array[index])
+            return
+        for other in pending:
+            other_id = other["photo_id"]
+            other_vector = normalized_vectors.get(other_id)
+            if other_vector is None:
+                continue
+            similarity = (
+                sum(left * right for left, right in zip(other_vector, new_vector))
+                if len(other_vector) == len(new_vector)
+                else -1.0
+            )
+            max_similarity[other_id] = max(max_similarity[other_id], similarity)
+
     while pending and len(chosen) < max_photos:
         unique_candidates: list[tuple[float, int, dict[str, Any], float]] = []
         duplicates: list[dict[str, Any]] = []
         for order, candidate in enumerate(pending):
             photo_id = candidate["photo_id"]
             vector = embeddings.get(photo_id)
-            similarity = max((
-                _cosine(vector, selected_vector)
-                for _selected_id, _selected_burst, selected_vector in selected_vectors
-                if vector is not None
-            ), default=-1.0)
+            similarity = max_similarity[photo_id] if vector is not None else -1.0
             if vector is not None and similarity >= duplicate_threshold:
                 duplicates.append(candidate)
                 continue
             novelty = max(0.0, min(1.0, 1.0 - similarity)) if similarity >= 0 else 0.5
-            episode_count = sum(1 for item in chosen if episode_for[item["photo_id"]] == episode_for[photo_id])
+            episode_count = episode_counts.get(episode_for[photo_id], 0)
             # MMR blends normalized sharpness/exposure with visual novelty,
             # while gently balancing representation across temporal episodes.
             score = 0.38 * tech_norm[photo_id] + 0.62 * novelty + 0.12 / (episode_count + 1)
@@ -545,10 +612,7 @@ def select_vision_candidates(
         if unique_candidates:
             _score, _order, best, _similarity = max(unique_candidates, key=lambda item: (item[0], item[1]))
             pending.remove(best)
-            chosen.append(best)
-            vector = embeddings.get(best["photo_id"])
-            if vector is not None:
-                selected_vectors.append((best["photo_id"], burst_for[best["photo_id"]], vector))
+            add_selected(best)
             continue
         if not duplicates:
             break
@@ -556,10 +620,7 @@ def select_vision_candidates(
         # a visual duplicate, to fill the requested budget when needed.
         candidate = duplicates[0]
         pending.remove(candidate)
-        chosen.append(candidate)
-        vector = embeddings.get(candidate["photo_id"])
-        if vector is not None:
-            selected_vectors.append((candidate["photo_id"], burst_for[candidate["photo_id"]], vector))
+        add_selected(candidate)
     return chosen
 
 

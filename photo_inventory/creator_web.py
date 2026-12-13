@@ -256,10 +256,26 @@ class CreatorApp:
         with self._jobs_lock:
             return self.project_mutation_locks.setdefault(project_id, threading.RLock())
 
+    def _project_busy_message(self, project_id: str) -> str:
+        with self._jobs_lock:
+            job_id = self.active_project_jobs.get(project_id)
+            job = self.jobs.get(job_id, {}) if job_id else {}
+            kind = job.get("kind")
+        messages = {
+            "vision_index": "Trwa indeksowanie zdjęć lokalnym modelem wizualnym — poczekaj na zakończenie.",
+            "rescan": "Trwa odświeżanie folderu źródłowego — poczekaj na zakończenie.",
+            "prepare": "Trwa analiza zdjęć i przygotowywanie pomysłów — poczekaj na zakończenie.",
+            "describe": "Trwa analiza wizualna zdjęć — poczekaj na zakończenie.",
+            "concepts": "Trwa przygotowywanie pomysłów — poczekaj na zakończenie.",
+            "storyboard": "Trwa układanie scenariusza — poczekaj na zakończenie.",
+            "render": "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.",
+        }
+        return messages.get(kind, "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+
     def _assert_project_idle(self, project_id: str) -> None:
         with self._jobs_lock:
             if project_id in self.active_project_jobs:
-                raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+                raise ProjectBusyError(self._project_busy_message(project_id))
 
     def _project_output(self, project_id: str, preferred_profile: str | None = None) -> str | None:
         folder = self._project_dir(project_id)
@@ -358,7 +374,10 @@ class CreatorApp:
             return _clean_state({})
         if not path.is_file():
             state = _clean_state({})
-            state["ai_include_videos"] = _manifest_has_video(folder)
+            if _manifest_has_video(folder):
+                state["ai_include_videos"] = True
+            else:
+                state.pop("ai_include_videos", None)
             if (folder / "manifest.json").is_file() and not (folder / "manifest.json").is_symlink():
                 _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
             return state
@@ -372,18 +391,28 @@ class CreatorApp:
                     raw_state["project_name"] = raw_state.get("title", "")
                     raw_state["title"] = raw_state.get("subtitle", "")
                     raw_state["subtitle"] = ""
-                if "ai_include_videos" not in raw_state:
-                    raw_state["ai_include_videos"] = _manifest_has_video(folder)
+                if "ai_include_videos" not in raw_state and _manifest_has_video(folder):
+                    raw_state["ai_include_videos"] = True
                     _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
-                return _clean_state(raw_state)
+                state = _clean_state(raw_state)
+                if "ai_include_videos" not in raw_state:
+                    state.pop("ai_include_videos", None)
+                return state
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
         state = _clean_state({})
-        state["ai_include_videos"] = _manifest_has_video(folder)
+        if _manifest_has_video(folder):
+            state["ai_include_videos"] = True
+        else:
+            state.pop("ai_include_videos", None)
         return state
 
     def _save_state(self, folder: Path, changes: dict[str, Any]) -> dict[str, Any]:
-        state = _clean_state(changes, base=self._state(folder))
+        base_state = self._state(folder)
+        state = _clean_state(changes, base=base_state)
+        if ("ai_include_videos" not in changes and "ai_include_videos" not in base_state
+                and not _manifest_has_video(folder)):
+            state.pop("ai_include_videos", None)
         _atomic_write_json(folder / "creator_state.json", {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
         notes = state.get("notes", "")
         self._write_text_atomic(folder / "user_notes.txt", notes)
@@ -516,6 +545,10 @@ class CreatorApp:
             except (OSError, ValueError, json.JSONDecodeError):
                 vision_completed = 0
         cover_id = next((p.get("photo_id") for p in photo_only if p.get("photo_id")), None) or next((p.get("photo_id") for p in photos if p.get("photo_id")), None)
+        with self._jobs_lock:
+            active_job_id = self.active_project_jobs.get(project_id)
+            busy = active_job_id is not None
+            busy_message = self._project_busy_message(project_id) if busy else ""
         storyboard = None
         concepts = None
         if (folder / "storyboard.json").is_file():
@@ -540,7 +573,9 @@ class CreatorApp:
             "vision_completed_count": vision_completed,
             "vision_pending_count": max(0, selected_count - vision_completed),
             "stage": stage,
-            "busy": project_id in self.active_project_jobs,
+            "busy": busy,
+            "busy_message": busy_message,
+            "active_job_id": active_job_id,
             "last_rendered_output": self._project_output(project_id),
             "state": state,
             "storyboard": storyboard,
@@ -888,6 +923,7 @@ class CreatorApp:
                 progress_callback=lambda done, total, message: update(done, total, message),
             ),
             project_id=project_id,
+            job_type="vision_index",
         )
 
 
@@ -1246,6 +1282,14 @@ class CreatorApp:
                 else:
                     if "caption" in operation:
                         scenes[index]["caption"] = operation["caption"]
+                        warnings = scenes[index].get("warnings", [])
+                        if isinstance(warnings, list):
+                            remaining = [warning for warning in warnings if not (isinstance(warning, dict) and warning.get("field") == "caption")]
+                            if remaining:
+                                scenes[index]["warnings"] = remaining
+                            else:
+                                scenes[index].pop("warnings", None)
+                        scenes[index]["uncertain"] = False
                     if "duration_s" in operation:
                         scenes[index]["duration_s"] = operation["duration_s"]
             else:
@@ -1413,7 +1457,7 @@ class CreatorApp:
         try:
             with self._jobs_lock:
                 if project_id and project_id in self.active_project_jobs:
-                    raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+                    raise ProjectBusyError(self._project_busy_message(project_id))
                 self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time(), "kind": job_type}
                 if job_type == "render":
                     self.active_render_jobs.add(job_id)
@@ -1555,7 +1599,7 @@ class CreatorApp:
                     )
                     concepts_doc = self._read_json(concepts_path, "pomysłów na opowieść")
                 return {"concepts": concepts_doc, "completed_count": completed, "total_count": total}
-            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare, project_id=project_id)
+            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare, project_id=project_id, job_type="prepare")
         if action == "describe":
             def do_describe(update):
                 from .ai.pipeline import run_describe
@@ -1567,7 +1611,7 @@ class CreatorApp:
                     include_videos=state.get("ai_include_videos", False),
                 )
                 return {"completed_count": result.get("completed_count", 0), "log": output.getvalue()[-1000:]}
-            return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id)
+            return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id, job_type="describe")
         if action == "concepts":
             def do_concepts(_update):
                 from .ai.pipeline import run_concepts
@@ -1580,7 +1624,7 @@ class CreatorApp:
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
-            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id)
+            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id, job_type="concepts")
         if action == "storyboard":
             def do_storyboard(update):
                 feedback = payload.get("feedback")
@@ -1627,14 +1671,43 @@ class CreatorApp:
                             progress_callback=update, include_videos=state.get("ai_include_videos", False),
                         )
                         update(len(missing_ids), len(missing_ids), "Nowe zdjęcia opisane; poprawiam scenariusz…")
-                if state.get("ai_include_videos", False):
-                    from .ai.pipeline import run_describe
-                    update(0, 1, "Sprawdzam brakujące opisy klipów wideo…")
-                    run_describe(
-                        project_id, project_dir=folder, config_path=self.config_path,
-                        include_videos=True, execute=True, stream=io.StringIO(), progress_callback=update,
-                    )
+                include_videos = state.get("ai_include_videos", False)
+                if include_videos:
+                    manifest_photos = self._manifest(folder).get("photos", [])
+                    video_ids = [
+                        item.get("photo_id") for item in manifest_photos
+                        if isinstance(item, dict) and item.get("media_type") == "video"
+                        and isinstance(item.get("photo_id"), str)
+                    ]
+                    if video_ids:
+                        video_described_ids: set[str] = set()
+                        notes_path = folder / "vision_notes.json"
+                        if notes_path.is_file() and not notes_path.is_symlink():
+                            try:
+                                notes_doc = self._read_json(notes_path, "opisów zdjęć")
+                                notes_items = (
+                                    notes_doc.get("photos", [])
+                                    if isinstance(notes_doc, dict) and notes_doc.get("schema_version") == "vision-notes-v1"
+                                    else []
+                                )
+                                video_described_ids = {
+                                    item.get("photo_id") for item in notes_items
+                                    if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+                                    and isinstance(item.get("vision_notes"), str) and item["vision_notes"].strip()
+                                } if isinstance(notes_items, list) else set()
+                            except (OSError, ValueError, json.JSONDecodeError):
+                                video_described_ids = set()
+                        missing_video_ids = [photo_id for photo_id in video_ids if photo_id not in video_described_ids]
+                        if missing_video_ids:
+                            from .ai.pipeline import run_describe
+                            update(0, len(missing_video_ids), f"Opisuję {len(missing_video_ids)} klipów bez analizy wizualnej…")
+                            run_describe(
+                                project_id, project_dir=folder, config_path=self.config_path,
+                                photo_ids=missing_video_ids, include_videos=True, execute=True,
+                                stream=io.StringIO(), progress_callback=update,
+                            )
                 from .ai.pipeline import run_storyboard
+                update(0, 1, "Poprawiam scenariusz…" if payload.get("feedback") else "Układam scenariusz…")
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
                     project_dir=folder, concept=payload.get("concept"), answers=payload.get("answers"),
@@ -1664,7 +1737,7 @@ class CreatorApp:
                         pass
                 self.save_storyboard(project_id, storyboard_doc)
                 return {"scene_count": result.get("scene_count", 0)}
-            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id)
+            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id, job_type="storyboard")
         if action == "render":
             profile = payload.get("profile", "draft")
             if not isinstance(profile, str) or profile not in {"draft", "final"}:

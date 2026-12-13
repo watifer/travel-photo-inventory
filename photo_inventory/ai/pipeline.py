@@ -60,7 +60,8 @@ Przykład samodzielny, bez domysłów, oparty na place_label, taken_at i świetl
 Twarde miejsca, daty, osoby, trasa, niewidoczna pogoda, wydarzenia i przyczyny pochodzą wyłącznie z notatek użytkownika lub place_label.
 vision_notes są generowaną przez AI wskazówką wyłącznie o widocznych cechach; nie są autorytatywne dla miejsc, dat, pogody, wydarzeń ani przyczyn.
 Przy niepewności pomiń szczegół; nie zgaduj przeżyć, stanów ani przebiegu dnia (np. zmęczenia, upału, głodu czy godzin jazdy).
-Bez konkretu użyj krótkiego, neutralnego i prawdziwego caption albo zostaw go pusty (walidator dopuszcza pusty caption photo); nigdy nie zmyślaj.
+Każde zdjęcie domyślnie ma krótki, konkretny caption. Bez dodatkowego konkretu napisz neutralny, prawdziwy podpis oparty na kadrze, chronologii lub place_label zamiast zostawiać puste pole; nigdy nie zmyślaj.
+Pusty caption photo to rzadki wyjątek montażowy: tylko bezpośrednie drugie ujęcie tej samej chwili/miejsca po ujęciu wprowadzającym albo pojedyncza pauza muzyczna po co najmniej 4–5 podpisanych zdjęciach na mocnym, samodzielnym kadrze. Nigdy dwa puste zdjęcia pod rząd ani puste otwarcie/zamknięcie; najwyżej ok. 10–15% zdjęć, a przy maks. 12 zdjęciach 0–1. Jeśli film zawiera video, klip jest naturalnym oddechem — pustych podpisów photo używaj najlepiej wcale.
 Narracyjny caption photo to domknięte gramatycznie zdanie lub kompletna fraza; nie rozcinaj go między kadry i pilnuj limitów długości.
 Unikaj klisz i synonimów („niezapomniana chwila”, „magiczne miejsce”, „zapierające dech”, „uczta dla oczu”, „prawdziwy raj”) oraz powtarzanych zastępników: „cisza”, „światło”, „wytchnienie”, „droga”.
 Pisz naturalnym, mówionym polskim dla lektora, bez nadęcia i reklamowego tonu.
@@ -974,9 +975,10 @@ def _story_prompt(
         "Preferowany układ historii: auto proponuje różne ujęcia chronologiczne, tematyczne i skupione na klimacie/ludziach; chronological trzyma się czasu zdjęć; thematic grupuje tematy; person prowadzi narrację wokół focus_person. Zachowaj wskazaną preferencję. "
         "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
         "Ton naturalny: ciekawostka na luzie, odrobina ciepła i sympatyczny dystans do wpadek; bez katalogowego lukru i frazesów. "
-        'Celuj w 25–35% caption równych pustemu stringowi "", szczególnie jako drugie/trzecie ujęcie tego samego momentu: szeroki plan z podpisem, potem detal/klimat bez napisu. '
-        "Kadr bez podpisu trwa krócej. Nie rozcinaj zdań ani myśli między sceny; każdy caption photo ma być samodzielny i zrozumiały bez sąsiednich kadrów. "
-        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption (może być pusty), uncertain, facts_used i opcjonalne warnings[]. "
+        "Każde zdjęcie domyślnie ma krótki, konkretny caption. Pusty caption photo jest rzadkim wyjątkiem: wyłącznie bezpośrednie drugie ujęcie tej samej chwili/miejsca po ujęciu wprowadzającym albo pojedyncza pauza muzyczna po co najmniej 4–5 podpisanych zdjęciach na mocnym, samodzielnym kadrze. "
+        "Nigdy dwa puste zdjęcia pod rząd ani puste pierwsze/ostatnie zdjęcie; maksymalnie ok. 10–15% scen zdjęciowych, a przy najwyżej 12 zdjęciach 0–1. Jeśli storyboard zawiera klipy wideo, one są naturalnym oddechem — ogranicz puste podpisy zdjęć do minimum, najlepiej zera. "
+        "Nie rozcinaj zdań ani myśli między sceny; każdy caption photo ma być samodzielny i zrozumiały bez sąsiednich kadrów. "
+        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption, uncertain, facts_used i opcjonalne warnings[]. "
         "Każde warnings[] ma wskazać field i krótkie message; ostrzeżenie jest informacyjne i nie blokuje zapisu ani renderowania. "
         "Jeśli lokalizacji/kontekstu nie da się potwierdzić wyłącznie z pikseli, uncertain=true, ale nie podważaj jawnej informacji użytkownika. JSON wejściowy:\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -1351,8 +1353,6 @@ def _validate_storyboard(
                         warnings.append({"field": warning["field"], "message": warning["message"].strip()[:240]})
             if unknown_facts:
                 warnings.append({"field": "facts_used", "message": f"Nieznane identyfikatory faktów pominięto: {', '.join(unknown_facts)[:160]}."})
-            if uncertain and not warnings:
-                warnings.append({"field": "caption", "message": "Model oznaczył kontekst jako niepewny na podstawie samych pikseli."})
             validated_scene = {"scene_order": order, "scene_type": "photo", "photo_id": photo_id,
                                "caption": caption.strip()[:500] if isinstance(caption, str) else "",
                                "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
