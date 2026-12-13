@@ -1055,8 +1055,11 @@ class AiPipelineTests(unittest.TestCase):
         }
         observed_moment_ids = []
         def concepts_response_for_project(kwargs, _call):
-            self.assertIn(NARRATION_STYLE_RULES, kwargs["config"].system_instruction)
-            self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["config"].system_instruction)
+            concept_instruction = kwargs["config"].system_instruction
+            self.assertIn(NARRATION_STYLE_RULES, concept_instruction)
+            self.assertIn("nie mogą zawierać meta-odniesień do zasad tworzenia", concept_instruction)
+            self.assertIn("niezmyślaniu historii", concept_instruction)
+            self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, concept_instruction)
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["contents"])
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
