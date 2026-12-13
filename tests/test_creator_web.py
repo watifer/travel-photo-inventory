@@ -1087,6 +1087,13 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(written["threads"], 3)
         self.assertEqual(written["font_path"], "/fonts/custom.ttf")
         self.assertTrue(written["custom_option"])
+        self.assertEqual((written["ken_burns_zoom"], written["ken_burns_pan"]), (0.10, 0.40))
+        for preset, expected in (("soft", (0.06, 0.25)), ("off", (0.0, 0.0))):
+            self.app._write_project_render_files(self.project, {"include_credits": True, "motion": preset})
+            preset_values = yaml.safe_load(
+                (self.project / "creator_render_config.yaml").read_text(encoding="utf-8")
+            )["render"]
+            self.assertEqual((preset_values["ken_burns_zoom"], preset_values["ken_burns_pan"]), expected)
 
     def test_storyboard_save_accepts_more_than_100_scenes(self):
         scenes = [{"scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {i}", "duration_s": 2.5} for i in range(105)]
