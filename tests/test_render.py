@@ -28,7 +28,9 @@ from photo_inventory.render_voiceover import (
     build_video_audio_track,
     normalize_video_audio_samples,
     compose_voiceover_track,
+    default_duck_merge_gap_s,
     fit_voiceover_timeline,
+    merge_duck_windows,
 )
 from photo_inventory.render import (
     MANIFEST_SCHEMA,
@@ -39,6 +41,7 @@ from photo_inventory.render import (
     CreditsLayout,
     SegmentAsset,
     _build_filter_graph,
+    _zoompan_filter,
     _batch_parallelism,
     _prepare_assets,
     _execute_ffmpeg,
@@ -176,6 +179,21 @@ class RendererTests(unittest.TestCase):
     def _mock_binaries(self):
         return patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}")
 
+    def test_horizontal_scene_crop_uses_normalized_vertical_bias(self):
+        oriented = Mock(width=800, height=400)
+        prepared = Mock()
+        with patch("photo_inventory.render._open_oriented_image", return_value=oriented), patch(
+            "photo_inventory.render.ImageOps.fit", return_value=prepared,
+        ) as fit:
+            result = prepare_scene_frame(
+                self.source / "synthetic.jpg", 320, 180, "black", crop_vertical_bias=0.38,
+            )
+        self.assertIs(result, prepared)
+        fit.assert_called_once_with(
+            oriented, (320, 180), method=Image.Resampling.LANCZOS, centering=(0.5, 0.38),
+        )
+        oriented.close.assert_called_once_with()
+
     def test_video_render_config_values_are_strictly_validated(self):
         cases = [
             ("video_default_clip_s", 0.49), ("video_default_clip_s", True),
@@ -184,6 +202,7 @@ class RendererTests(unittest.TestCase):
             ("video_audio_fade_s", 5.01), ("video_audio_volume", 3.01),
             ("video_audio_target_rms_dbfs", -41), ("video_audio_max_gain_db", 24.1),
             ("video_audio_peak_ceiling_dbfs", 0), ("video_audio_min_active_rms_dbfs", -81),
+            ("crop_vertical_bias", -0.01), ("crop_vertical_bias", 1.01),
         ]
         for index, (field, invalid) in enumerate(cases):
             config_path = self.root / f"invalid-video-{index}.yaml"
@@ -200,9 +219,10 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.transition_s, 1.0)
         self.assertEqual(defaults.transitions, ("fade", "smoothleft", "fade", "smoothright"))
         self.assertEqual(defaults.caption_style, "cinema")
-        self.assertEqual(defaults.ken_burns_zoom, 0.18)
-        self.assertEqual(defaults.ken_burns_pan, 0.72)
+        self.assertEqual(defaults.ken_burns_zoom, 0.10)
+        self.assertEqual(defaults.ken_burns_pan, 0.40)
         self.assertEqual(defaults.ken_burns_supersample, 2)
+        self.assertEqual(defaults.crop_vertical_bias, 0.38)
         self.assertEqual(defaults.credits_scroll_px_per_s, 70.0)
         self.assertEqual(defaults.intro_duration_s, 3.0)
         self.assertEqual(defaults.first_scene_fade_in_s, 1.5)
@@ -246,6 +266,16 @@ class RendererTests(unittest.TestCase):
         supersample_config.write_text("render:\n  ken_burns_supersample: 4\n", encoding="utf-8")
         with self.assertRaisesRegex(RenderError, "ken_burns_supersample"):
             load_render_config(supersample_config)
+
+        motion_override = self.root / "motion-overrides.yaml"
+        motion_override.write_text(
+            "render:\n  ken_burns_zoom: 0.17\n  ken_burns_pan: 0.39\n  crop_vertical_bias: 0.61\n",
+            encoding="utf-8",
+        )
+        motion_settings, _profiles, _config_dir = load_render_config(motion_override)
+        self.assertEqual(motion_settings.ken_burns_zoom, 0.17)
+        self.assertEqual(motion_settings.ken_burns_pan, 0.39)
+        self.assertEqual(motion_settings.crop_vertical_bias, 0.61)
 
         threaded = self.root / "threaded.yaml"
         threaded.write_text("render:\n  threads: 4\n", encoding="utf-8")
@@ -346,6 +376,38 @@ class RendererTests(unittest.TestCase):
         _combined, boundary_indices = _combine_batch_plans(six_scene_plan, six_scene_batches)
         self.assertIn(8, boundary_indices)
         self.assertIn(7, _forced_fade_indices(six_scene_plan))
+
+    def test_zoompan_graph_uses_input_coordinates_bias_and_xfade_bounded_progress(self):
+        scenes = [
+            RenderScene(index, self.ids[(index - 1) % 2], f"Scena {index}.", 4.0, self.source / "day 1.jpg", "day 1.jpg", 80, 40)
+            for index in range(1, 5)
+        ]
+        for fps, denominator in ((10, 39), (30, 119)):
+            profile = RenderProfile("draft", 320, 180, fps, "superfast", 25, "192k")
+            config = RenderConfig(
+                include_credits=False, transition_s=0.6, intro_duration_s=3.0,
+                ken_burns_zoom=0.10, ken_burns_pan=0.40,
+                ken_burns_supersample=2, crop_vertical_bias=0.38,
+            )
+            plan = build_timeline_plan(scenes, profile, config, credits_duration_s=1, credits_line_count=0)
+            assets = [SegmentAsset(self.source / "day 1.jpg") for _ in plan.segments]
+            graph = _build_filter_graph(
+                plan, assets, input_indexes=[(index,) for index in range(len(assets))],
+                audio_indexes=(), music=None, config=config, credits_layout=CreditsLayout((), (), 0, 0),
+            )
+            self.assertIn("scale=640:360:flags=lanczos", graph)
+            self.assertIn(f"zoompan=z='1+0.100000*min(1,on/{denominator})'", graph)
+            self.assertIn(
+                f"x='(iw-iw/zoom)*(0.300000+0.400000*min(1,on/{denominator}))'",
+                graph,
+            )
+            self.assertIn("y='(ih-ih/zoom)*0.380000'", graph)
+            self.assertIn(
+                f"zoompan=z='1+0.100000*(1-min(1,on/{denominator}))'",
+                graph,
+            )
+            self.assertIn("y='(ih-ih/zoom)*(0.180000+0.400000*min(1,on/", graph)
+            self.assertIn("y='(ih-ih/zoom)*(0.580000-0.400000*min(1,on/", graph)
 
     def test_chunked_scene_fades_only_at_movie_boundaries(self):
         profile = RenderProfile("draft", 320, 180, 24, "superfast", 25, "192k")
@@ -542,6 +604,68 @@ class RendererTests(unittest.TestCase):
         self.assertAlmostEqual(windows[0].start_s, 4.5, places=2)
         self.assertAlmostEqual(windows[1].start_s, 8.7, places=2)
 
+    def test_default_duck_merge_tracks_real_adjacent_voice_gaps_and_keeps_long_pauses_open(self):
+        from photo_inventory.tts import TTSConfig
+
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        tts_defaults = TTSConfig()
+        self.assertEqual(tts_defaults.tail_margin_s, 1.5)
+        tail_margin_s = tts_defaults.tail_margin_s
+        for transition_s in (0.2, 1.0, 2.4):
+            config = RenderConfig(
+                include_credits=False, intro_duration_s=3.0, transition_s=transition_s,
+                pre_credits_black_s=0.2, outro_duration_s=0.5,
+            )
+            scenes = [
+                RenderScene(1, self.ids[0], "Pierwsze zdanie.", 0.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+                RenderScene(2, self.ids[1], "Drugie zdanie.", 0.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40),
+            ]
+            plan, _fitted, windows, _extensions = fit_voiceover_timeline(
+                scenes, profile, config, credits_duration_s=1, credits_line_count=0,
+                speech_durations={1: 0.5, 2: 0.5}, lead_in_s=0.35, tail_margin_s=tail_margin_s,
+            )
+            actual_transition_s = plan.transition_frames / profile.fps
+            merge_gap_s = default_duck_merge_gap_s(
+                lead_in_s=0.35, tail_margin_s=tail_margin_s, transition_s=actual_transition_s,
+            )
+            scene_segments = {
+                segment.scene.scene_order: segment for segment in plan.segments
+                if segment.kind == "scene" and segment.scene is not None
+            }
+            outgoing = {transition.after_label: transition for transition in plan.transitions}
+            for window in windows:
+                segment = scene_segments[window.scene_order]
+                outgoing_start = outgoing[segment.label].offset_frame / profile.fps
+                self.assertGreaterEqual(outgoing_start - window.end_s, tail_margin_s - 1e-9)
+            actual_gap_s = windows[1].start_s - windows[0].end_s
+            self.assertLessEqual(actual_gap_s, merge_gap_s)
+            merged = merge_duck_windows(
+                windows, merge_gap_s=merge_gap_s, fade_down_s=0.35, fade_up_s=0.5,
+            )
+            self.assertEqual(len(merged), 1, f"adjacent speech should stay ducked at transition {transition_s}s")
+
+        transition_s = 0.4
+        config = RenderConfig(
+            include_credits=False, intro_duration_s=3.0, transition_s=transition_s,
+            pre_credits_black_s=0.2, outro_duration_s=0.5,
+        )
+        paused_scenes = [
+            RenderScene(1, self.ids[0], "Pierwsze zdanie.", 0.5, self.source / "day 1.jpg", "day 1.jpg", 80, 40),
+            RenderScene(2, None, "Nowy rozdział", 3.0, None, "title-card", 0, 0, scene_type="title_card"),
+            RenderScene(3, self.ids[1], "Drugie zdanie.", 0.5, self.source / "day 2.jpg", "day 2.jpg", 80, 40),
+        ]
+        plan, _fitted, paused_windows, _extensions = fit_voiceover_timeline(
+            paused_scenes, profile, config, credits_duration_s=1, credits_line_count=0,
+            speech_durations={1: 0.5, 3: 0.5}, lead_in_s=0.35, tail_margin_s=tail_margin_s,
+        )
+        pause_threshold = default_duck_merge_gap_s(
+            lead_in_s=0.35, tail_margin_s=tail_margin_s, transition_s=plan.transition_frames / profile.fps,
+        )
+        self.assertGreater(paused_windows[1].start_s - paused_windows[0].end_s, pause_threshold)
+        self.assertEqual(len(merge_duck_windows(
+            paused_windows, merge_gap_s=pause_threshold, fade_down_s=0.35, fade_up_s=0.5,
+        )), 2, "a long intervening title card should let music recover")
+
     def test_voiceover_pcm_track_has_exact_film_sample_count_and_places_clips(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -655,7 +779,9 @@ class RendererTests(unittest.TestCase):
         self.assertIn("-filter_complex_script", commands[1])
         self.assertIn("-map", commands[1])
         caption.assert_not_called()
-        self.assertIn("Scena 1 wydłużona", log.getvalue())
+        self.assertIn("Sceny wydłużone:", log.getvalue())
+        self.assertIn("łączny przyrost czasu", log.getvalue())
+        self.assertNotIn("Scena 1 wydłużona", log.getvalue())
         self.assertIn("z cache: 0 · wygenerowane: 2", log.getvalue())
         self.assertGreater(result["duration_s"], 10)
         self.assertTrue(output.is_file())
@@ -1367,7 +1493,7 @@ class RendererTests(unittest.TestCase):
         for filter_chain in graph.splitlines():
             if "setpts=PTS-STARTPTS" in filter_chain and "fps=" in filter_chain:
                 self.assertLess(filter_chain.rfind("setpts=PTS-STARTPTS"), filter_chain.find("fps="))
-        self.assertIn("zoompan=z='1+0.180000*on/", graph)
+        self.assertIn("zoompan=z='1+0.100000*min(1,on/", graph)
         self.assertIn("s=1920x1080:fps=30", graph)
         self.assertNotIn("s=7680x4320:fps=30", graph)
         self.assertIn("scale=1920:1080:flags=lanczos", graph)
@@ -1639,14 +1765,12 @@ class ZoompanIntegrationTests(unittest.TestCase):
             image.save(still, quality=95)
             image.close()
             frame_count = 30
-            frames_minus_one = frame_count - 1
             output = root / "motion.gray"
-            filter_graph = (
-                "setpts=PTS-STARTPTS,scale=640:360:flags=lanczos:in_range=full:out_range=tv,"
-                f"zoompan=z='1+0.18*on/{frames_minus_one}':"
-                f"x='(iw-ow/zoom)*(0.14+0.72*on/{frames_minus_one})':y='(ih-oh/zoom)*0.5':"
-                f"d={frame_count}:s=320x180:fps=30,settb=1/30,format=gray"
-            )
+            filter_graph = _zoompan_filter(
+                motion_index=0, render_frames=frame_count, motion_frames=frame_count,
+                width=320, height=180, fps=30, zoom=0.18, pan=0.72,
+                supersample=2, crop_vertical_bias=0.38,
+            ) + ",format=gray"
             subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(still), "-vf", filter_graph,
                  "-frames:v", str(frame_count), "-f", "rawvideo", str(output)],
@@ -1684,6 +1808,110 @@ class ZoompanIntegrationTests(unittest.TestCase):
                 chunks.append(chunk.read_bytes())
             self.assertEqual(sum(len(chunk) for chunk in chunks), len(sequence))
             self.assertEqual(b"".join(chunks), sequence)
+
+    def test_two_scene_directional_zoom_keeps_full_frame_and_vertical_bias_at_xfade(self):
+        ffmpeg = shutil.which("ffmpeg")
+        assert ffmpeg is not None
+        fps, width, height = 10, 320, 180
+        config = RenderConfig(
+            include_credits=False, intro_duration_s=3.0, transition_s=0.4,
+            ken_burns_zoom=0.10, ken_burns_pan=0.40,
+            ken_burns_supersample=2, crop_vertical_bias=0.38,
+        )
+        profile = RenderProfile("draft", width, height, fps, "superfast", 25, "96k")
+        scenes = [
+            RenderScene(index, f"{500000000000 + index:012d}", f"Scena {index}.", 2.0,
+                        Path("edge-zones.png"), "edge-zones.png", 640, 360)
+            for index in (1, 2)
+        ]
+        plan = build_timeline_plan(scenes, profile, config, credits_duration_s=1, credits_line_count=0)
+        motion_segments = [segment for segment in plan.segments if segment.kind == "scene"]
+        self.assertEqual([segment.motion_index for segment in motion_segments], [0, 1])
+        first_scene, second_scene = motion_segments
+        self.assertTrue(any(item.after_label == first_scene.label for item in plan.transitions))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            still = root / "edge-zones.png"
+            image = Image.new("RGB", (640, 360), (96, 96, 96))
+            pixels = image.load()
+            markers = {
+                "red": (240, 20, 20), "green": (20, 240, 20),
+                "blue": (20, 20, 240), "yellow": (240, 240, 20),
+                "top": (240, 20, 240), "bottom": (20, 240, 240),
+            }
+            for y in range(360):
+                for x in range(640):
+                    if x < 80 and y < 80:
+                        pixels[x, y] = markers["red"]
+                    elif x >= 560 and y < 80:
+                        pixels[x, y] = markers["green"]
+                    elif x < 80 and y >= 280:
+                        pixels[x, y] = markers["blue"]
+                    elif x >= 560 and y >= 280:
+                        pixels[x, y] = markers["yellow"]
+                    elif 80 <= x < 560 and y < 20:
+                        pixels[x, y] = markers["top"]
+                    elif 80 <= x < 560 and y >= 340:
+                        pixels[x, y] = markers["bottom"]
+            image.save(still, format="PNG")
+            image.close()
+
+            def render_frames(filter_graph: str, label: str, count: int) -> list[Path]:
+                pattern = root / f"{label}-%03d.png"
+                subprocess.run(
+                    [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(still),
+                     "-vf", filter_graph, "-frames:v", str(count), str(pattern)],
+                    check=True, capture_output=True,
+                )
+                return [root / f"{label}-{index:03d}.png" for index in range(1, count + 1)]
+
+            def marker_count(path: Path, color: tuple[int, int, int]) -> int:
+                with Image.open(path) as frame:
+                    return sum(
+                        1 for pixel in frame.convert("RGB").getdata()
+                        if max(abs(pixel[channel] - color[channel]) for channel in range(3)) <= 65
+                    )
+
+            first_filter = _zoompan_filter(
+                motion_index=0, render_frames=first_scene.input_frames,
+                motion_frames=first_scene.duration_frames, width=width, height=height, fps=fps,
+                zoom=config.ken_burns_zoom, pan=config.ken_burns_pan,
+                supersample=config.ken_burns_supersample,
+                crop_vertical_bias=config.crop_vertical_bias,
+            )
+            second_filter = _zoompan_filter(
+                motion_index=1, render_frames=second_scene.input_frames,
+                motion_frames=second_scene.duration_frames, width=width, height=height, fps=fps,
+                zoom=config.ken_burns_zoom, pan=config.ken_burns_pan,
+                supersample=config.ken_burns_supersample,
+                crop_vertical_bias=config.crop_vertical_bias,
+            )
+            first_frames = render_frames(first_filter, "zoom-in", first_scene.input_frames)
+            second_frames = render_frames(second_filter, "zoom-out", second_scene.input_frames)
+            full_markers = sum(marker_count(first_frames[0], markers[key]) for key in ("red", "green", "blue", "yellow"))
+            zoomed_markers = sum(marker_count(first_frames[first_scene.duration_frames - 1], markers[key]) for key in ("red", "green", "blue", "yellow"))
+            self.assertTrue(all(marker_count(first_frames[0], markers[key]) > 100 for key in ("red", "green", "blue", "yellow")))
+            self.assertGreater(marker_count(first_frames[first_scene.duration_frames - 1], markers["top"]), 100)
+            self.assertLess(zoomed_markers, full_markers)
+            self.assertEqual(marker_count(second_frames[0], markers["bottom"]), 0)
+            self.assertTrue(all(marker_count(second_frames[second_scene.duration_frames - 1], markers[key]) > 100 for key in ("red", "green", "blue", "yellow")))
+            self.assertGreater(marker_count(second_frames[second_scene.duration_frames - 1], markers["bottom"]), 100)
+
+            # Reproduce the former ow/oh coordinate bug: at supersample=2 its
+            # out-of-range y coordinate drives the zoom-in crop down past the top edge marker.
+            old_frames = first_scene.input_frames
+            old_progress = max(1, old_frames - 1)
+            old_filter = (
+                "setpts=PTS-STARTPTS,scale=640:360:flags=lanczos:in_range=full:out_range=tv,"
+                f"zoompan=z='1+0.100000*on/{old_progress}':"
+                f"x='(iw-ow/zoom)*(0.300000+0.400000*on/{old_progress})':"
+                "y='(ih-oh/zoom)*0.5':"
+                f"d={old_frames}:s={width}x{height}:fps={fps},settb=1/{fps},setsar=1,format=yuv420p"
+            )
+            old_zoom_frames = render_frames(old_filter, "old-zoom", old_frames)
+            old_top_count = marker_count(old_zoom_frames[first_scene.duration_frames - 1], markers["top"])
+            self.assertGreater(marker_count(first_frames[first_scene.duration_frames - 1], markers["top"]), old_top_count)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe not installed")

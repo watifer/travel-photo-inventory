@@ -68,9 +68,10 @@ class RenderConfig:
     year: str | None = None
     transition_s: float = 1.0
     transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
-    ken_burns_zoom: float = 0.18
-    ken_burns_pan: float = 0.72
+    ken_burns_zoom: float = 0.10
+    ken_burns_pan: float = 0.40
     ken_burns_supersample: int = 2
+    crop_vertical_bias: float = 0.38
     credits_scroll_px_per_s: float = 70.0
     intro_duration_s: float = 3.0
     first_scene_fade_in_s: float = 1.5
@@ -348,9 +349,10 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     year = _config_text(section, "year")
     transition_s = _config_float(section, "transition_s", 1.0, 0.1, 3.0)
     transitions = _config_transitions(section)
-    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.18, 0.0, 0.5)
-    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.72, 0.0, 1.0)
+    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.10, 0.0, 0.5)
+    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.40, 0.0, 1.0)
     ken_burns_supersample = _config_int(section, "ken_burns_supersample", 2, 1, 3)
+    crop_vertical_bias = _config_float(section, "crop_vertical_bias", 0.38, 0.0, 1.0)
     credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
     intro_duration_s = _config_float(section, "intro_duration_s", 3.0, 0.5, 30.0)
     first_scene_fade_in_s = _config_float(section, "first_scene_fade_in_s", 1.5, 0.0, 30.0)
@@ -405,6 +407,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         ken_burns_zoom=ken_burns_zoom,
         ken_burns_pan=ken_burns_pan,
         ken_burns_supersample=ken_burns_supersample,
+        crop_vertical_bias=crop_vertical_bias,
         credits_scroll_px_per_s=credits_scroll_px_per_s,
         intro_duration_s=intro_duration_s,
         first_scene_fade_in_s=first_scene_fade_in_s,
@@ -715,14 +718,22 @@ def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: i
     return result
 
 
-def prepare_scene_frame(image_path: Path, width: int, height: int, portrait_background: str = "blur") -> Image.Image:
+def prepare_scene_frame(
+    image_path: Path, width: int, height: int, portrait_background: str = "blur",
+    crop_vertical_bias: float = 0.38,
+) -> Image.Image:
     """Orient via EXIF, then prepare a 16:9 Pillow frame without editing source."""
+    if isinstance(crop_vertical_bias, bool) or not isinstance(crop_vertical_bias, (int, float)) or not math.isfinite(float(crop_vertical_bias)) or not 0.0 <= float(crop_vertical_bias) <= 1.0:
+        raise RenderError("crop_vertical_bias musi mieścić się w zakresie 0.0–1.0.")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
     oriented = _open_oriented_image(image_path)
     try:
         if oriented.height <= oriented.width:
-            return ImageOps.fit(oriented, (width, height), method=Image.Resampling.LANCZOS)
+            return ImageOps.fit(
+                oriented, (width, height), method=Image.Resampling.LANCZOS,
+                centering=(0.5, float(crop_vertical_bias)),
+            )
         if portrait_background == "black":
             canvas = Image.new("RGB", (width, height), (0, 0, 0))
         else:
@@ -1593,10 +1604,11 @@ def _print_plan(
     if narration_mode == "voiceover":
         print(f"Lektor: {voice_label.split(' (', 1)[0]} · tempo: {voice_speed_label.casefold()}", file=stream)
         print(f"Sceny z lektorem: {voice_clip_count} · z cache: {voice_cached_count} · wygenerowane: {voice_generated_count}.", file=stream)
-        for extension in scene_extensions:
+        extensions = list(scene_extensions)
+        if extensions:
+            total_growth_s = sum(max(0.0, item.new_s - item.previous_s) for item in extensions)
             print(
-                f"Scena {extension.scene_order} wydłużona: {extension.previous_s:.2f} s → "
-                f"{extension.new_s:.2f} s (lektor {extension.speech_s:.2f} s)",
+                f"Sceny wydłużone: {len(extensions)} · łączny przyrost czasu {total_growth_s:.2f} s.",
                 file=stream,
             )
     else:
@@ -1699,6 +1711,47 @@ def _build_music_filter_graph(
     return graph
 
 
+def _zoompan_filter(
+    *,
+    motion_index: int,
+    render_frames: int,
+    motion_frames: int,
+    width: int,
+    height: int,
+    fps: int,
+    zoom: float,
+    pan: float,
+    supersample: int,
+    crop_vertical_bias: float,
+) -> str:
+    """Build a Ken Burns filter whose coordinates and progress match zoompan's input frame."""
+    frames = max(1, int(motion_frames) - 1)
+    progress = f"min(1,on/{frames})"
+    direction = motion_index % 4
+    zoom_progress = progress if motion_index % 2 == 0 else f"(1-{progress})"
+    zoom_expr = f"1+{zoom:.6f}*{zoom_progress}"
+    scale = max(1, min(int(supersample), 7680 // width))
+    source_width, source_height = width * scale, height * scale
+    if direction in {0, 1}:
+        start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
+        delta = pan if direction == 0 else -pan
+        x_expr = f"(iw-iw/zoom)*({start:.6f}{delta:+.6f}*{progress})"
+        y_expr = f"(ih-ih/zoom)*{crop_vertical_bias:.6f}"
+    else:
+        x_expr = "(iw-iw/zoom)*0.5"
+        y_min = max(0.0, crop_vertical_bias - pan / 2)
+        y_max = min(1.0, crop_vertical_bias + pan / 2)
+        start = y_min if direction == 2 else y_max
+        delta = y_max - y_min if direction == 2 else y_min - y_max
+        y_expr = f"(ih-ih/zoom)*({start:.6f}{delta:+.6f}*{progress})"
+    return (
+        f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+        f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
+        f"d={render_frames}:s={width}x{height}:fps={fps},"
+        f"settb=1/{fps},setsar=1,format=yuv420p"
+    )
+
+
 def _build_filter_graph(
     plan: RenderPlan,
     assets: list[SegmentAsset],
@@ -1799,36 +1852,17 @@ def _build_filter_graph(
                 graph.append(visual)
             else:
                 motion = segment.motion_index if segment.motion_index is not None else index - 1
-                frames = max(1, render_frames - 1)
-                zoom = config.ken_burns_zoom
-                if motion % 2 == 0:
-                    zoom_expr = f"1+{zoom:.6f}*on/{frames}"
-                else:
-                    zoom_expr = f"1+{zoom:.6f}*({frames}-on)/{frames}"
-
-                # Supersample the moving crop by the configured factor (capped at
-                # 7680 px width), then downsample with Lanczos for stable subpixels.
-                supersample = max(1, min(config.ken_burns_supersample, 7680 // width))
-                source_width = width * supersample
-                source_height = height * supersample
-                progress = f"on/{frames}"
-                pan = config.ken_burns_pan
-                direction = motion % 4
-                if direction in {0, 1}:
-                    start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
-                    delta = pan if direction == 0 else -pan
-                    x_expr = f"(iw-ow/zoom)*({start:.6f}+{delta:.6f}*{progress})"
-                    y_expr = "(ih-oh/zoom)*0.5"
-                else:
-                    start = 0.5 - pan / 2 if direction == 2 else 0.5 + pan / 2
-                    delta = pan if direction == 2 else -pan
-                    x_expr = "(iw-ow/zoom)*0.5"
-                    y_expr = f"(ih-oh/zoom)*({start:.6f}+{delta:.6f}*{progress})"
-                zoompan = (
-                    f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
-                    f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
-                    f"d={render_frames}:s={width}x{height}:fps={fps},"
-                    f"settb=1/{fps},setsar=1,format=yuv420p"
+                zoompan = _zoompan_filter(
+                    motion_index=motion,
+                    render_frames=render_frames,
+                    motion_frames=visual_duration_frames,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    zoom=config.ken_burns_zoom,
+                    pan=config.ken_burns_pan,
+                    supersample=config.ken_burns_supersample,
+                    crop_vertical_bias=config.crop_vertical_bias,
                 )
                 scene_filters = [zoompan]
                 scene_duration_s = visual_duration_frames / fps
@@ -2223,10 +2257,14 @@ def _prepare_assets(
                 assets.append(SegmentAsset(path))
                 continue
             assert segment.scene.image_path is not None
+            # Prepared photos are per-render temporary assets, never shared cache entries.
             if segment.scene.scene_type == "video":
                 assets.append(SegmentAsset(segment.scene.image_path, is_video=True))
                 continue
-            frame = prepare_scene_frame(segment.scene.image_path, width, height, config.portrait_background)
+            frame = prepare_scene_frame(
+                segment.scene.image_path, width, height, config.portrait_background,
+                crop_vertical_bias=config.crop_vertical_bias,
+            )
             frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
             frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
             caption_path = None
@@ -2903,7 +2941,9 @@ def run_render(
                 _execute_ffmpeg(command, stage=stage, progress_callback=direct_progress)
 
             if has_video_audio or (config.narration_mode == "voiceover" and (voiceover_track_path is not None or music is not None)):
-                from .render_voiceover import build_duck_envelope, build_voiceover_mux_command
+                from .render_voiceover import (
+                    build_duck_envelope, build_voiceover_mux_command, default_duck_merge_gap_s,
+                )
                 video_only_path = temp_output
                 descriptor, mux_name = tempfile.mkstemp(
                     prefix=f".{output_file.stem}.voiceover-", suffix=".mp4", dir=output_file.parent,
@@ -2919,7 +2959,15 @@ def run_render(
                         duck_level=tts_config.duck_level,
                         fade_down_s=tts_config.duck_fade_down_s,
                         fade_up_s=tts_config.duck_fade_up_s,
-                        merge_gap_s=tts_config.duck_merge_gap_s,
+                        merge_gap_s=(
+                            tts_config.duck_merge_gap_s
+                            if tts_config.duck_merge_gap_s is not None
+                            else default_duck_merge_gap_s(
+                                lead_in_s=tts_config.lead_in_s,
+                                tail_margin_s=tts_config.tail_margin_s,
+                                transition_s=plan.transition_frames / render_profile.fps,
+                            )
+                        ),
                     )
                 mux_command, _audio_graph = build_voiceover_mux_command(
                     ffmpeg,

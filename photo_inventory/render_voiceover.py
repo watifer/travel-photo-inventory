@@ -224,6 +224,16 @@ def merge_duck_windows(
     return merged
 
 
+def default_duck_merge_gap_s(
+    *, lead_in_s: float, tail_margin_s: float, transition_s: float, safety_margin_s: float = 0.20,
+) -> float:
+    """Cover the actual between-utterance gap while leaving longer pauses un-ducked."""
+    values = (lead_in_s, tail_margin_s, transition_s, safety_margin_s)
+    if any(not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError("Nieprawidłowe czasy do wyliczenia odstępu duckingu.")
+    return tail_margin_s + max(lead_in_s, transition_s / 2) + safety_margin_s
+
+
 def build_duck_envelope(
     windows: Iterable[SpeechWindow], *, duck_level: float, fade_down_s: float, fade_up_s: float,
     merge_gap_s: float = 1.0,
