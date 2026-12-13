@@ -1159,6 +1159,20 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('do 100 scen (wskazówka)', page)
         self.assertIn('Maksimum scen (do 100, wskazówka)', page)
 
+    def test_storyboard_has_one_scene_and_duration_counter_in_all_editor_states(self):
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertEqual(page.count("data-storyboard-summary-counter"), 1)
+        self.assertIn('<b id="sceneCount" data-storyboard-summary-counter>', page)
+        self.assertIn('mode==="editor"&&project?.storyboard?"editor":"concepts"', script)
+        self.assertIn('project.storyboard?"editor":"concepts"', script)
+        self.assertIn('conceptTitle?`Aktywnakoncepcja', script)
+        self.assertIn(':"Gotowyscenariusz"', script)
+        summary_update = script.split('$("renderSummary").textContent=', 2)[-1].split(";", 1)[0]
+        self.assertNotIn("${count}", summary_update)
+        self.assertNotIn("${fmt(estimated)}", summary_update)
+        self.assertIn('$("filmDuration").textContent=fmt(estimated)', script)
+
     def test_ui_has_top_level_rescan_controls_and_no_uncertain_fallback_banner(self):
         page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
         script = compact(compact_script(page))

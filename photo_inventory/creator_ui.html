@@ -1151,7 +1151,7 @@
               <div>
                 <b id="activeConceptLabel"></b>
                 <div>
-                  <b id="sceneCount">0 scen</b> ·
+                  <b id="sceneCount" data-storyboard-summary-counter>0 scen</b> ·
                   <span class="total" id="filmDuration">0:00</span>
                   przewidywanego filmu
                 </div>
@@ -2914,16 +2914,11 @@
         let total = 0;
         let titleCards = 0;
         let videoCount = 0;
-        let activeVideoAudioCount = 0;
         for (const scene of scenes) {
           const isTitleCard = scene.scene_type === "title_card";
           const isVideo = scene.scene_type === "video";
-          const media = isVideo ? allPhotos.find((item) => item.photo_id === scene.photo_id) || {} : {};
           if (isTitleCard) titleCards += 1;
-          if (isVideo) {
-            videoCount += 1;
-            if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
-          }
+          if (isVideo) videoCount += 1;
           total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
         }
         const count = scenes.length;
@@ -2933,7 +2928,7 @@
         const estimated = total + (project?.state?.include_credits ? 29 : 5) - count;
         $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         $("filmDuration").textContent = fmt(estimated);
-        $("renderSummary").textContent = `${count} ${sceneLabel}${titleCards ? ` (w tym ${titleCards} ${titleCardLabel})` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}, dźwięk w ${activeVideoAudioCount}` : ""} · ok. ${fmt(estimated)} · muzyka ${project?.state?.music_path ? "dodana" : "brak"} · napisy końcowe ${project?.state?.include_credits ? "włączone" : "wyłączone"}`;
+        $("renderSummary").textContent = `Muzyka ${project?.state?.music_path ? "dodana" : "brak"} · napisy końcowe ${project?.state?.include_credits ? "włączone" : "wyłączone"}`;
         const longStoryWarning = count > 100 ? ` Uwaga: ${count} scen — przygotowanie i render mogą potrwać dłużej.` : "";
         $("renderSummary").textContent += longStoryWarning;
         $("sceneCount").title = longStoryWarning.trim();
