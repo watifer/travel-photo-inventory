@@ -592,6 +592,11 @@ class AiPipelineTests(unittest.TestCase):
             "Wszystkie przykłady", "Na zdjęciu widać", "place_label", "taken_at",
             "vision_notes", "nie są autorytatywne", "nigdy nie zmyślaj",
             "Poranek w Omanie, jeszcze w miękkim świetle", "caption photo",
+            "Pusty caption photo to rzadki wyjątek montażowy", "Nigdy dwa puste zdjęcia pod rząd",
+            "Captiony photo prowadzą wspólny wątek", "pełnym, gramatycznie domkniętym",
+            "urwanych zawieszeń/wielokropków", "powtarzanych otwarć",
+            "2–3 sąsiednich photo", "0–3 na film", "1 na ok. 15 scen",
+            "video/title_card", "3–7 słów", "czas lektury",
             "video zachowuje caption=\"\"", "title_card", "Zaskocz mnie",
         ):
             self.assertIn(marker, NARRATION_STYLE_RULES)
@@ -612,6 +617,28 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn(hint, subtitles)
         self.assertIn(hint, voiceover)
         self.assertIn("ukośników i nawiasów", voiceover)
+
+    def test_story_prompt_encodes_micro_sequences_and_ordering_hierarchy(self):
+        facts = FilmFacts("", frozenset(), None, None)
+        prompt = _story_prompt(
+            "podróż", "ciepło", facts, [], min_scenes=1, max_scenes=20,
+            moments={"episodes": []}, concept={"id": 1, "narrative_approach": "wspólny motyw"},
+            ordering_mode="auto",
+        )
+        for marker in (
+            "selected_concept ma pierwszeństwo", "względem taken_at",
+            "nie sugeruj fałszywego porządku", "chronological — rzeczywista chronologia taken_at ma bezwzględne pierwszeństwo",
+            "thematic/person", "2–3 sąsiednich scen photo", "vision_notes, moments lub notatki użytkownika",
+            "nie może obejmować ani przecinać sceny video lub title_card",
+            "0–3 sekwencje, najwyżej 1 na około 15 scen", "3–7 słów",
+            "duration_s jest wskazówką wyłącznie w ramach podanego tempa",
+            "nie skracaj sceny poniżej czasu potrzebnego na przeczytanie caption przez lektora",
+            "Brzeg wygląda zwyczajnie. → Z bliska widać drobne kopczyki. → W jednym z nich ktoś mieszka.",
+            "To wyłącznie ilustracja układu", "nie kopiuj obiektów ani sformułowań",
+            "nie dziel zdań między sceny", "nie zaczynaj kolejnych podpisów tym samym rytmem",
+        ):
+            self.assertIn(marker, prompt)
+        self.assertIn(NARRATION_STYLE_RULES, STORYBOARD_SYSTEM_INSTRUCTION)
 
     def test_stage_b_keeps_main_model_when_vision_model_is_configured(self):
         ids = self.write_project(1, with_vision_notes=True)
