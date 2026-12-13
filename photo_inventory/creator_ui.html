@@ -113,6 +113,24 @@
         font-weight: 650;
         font-size: 0.9rem;
       }
+      .field .video-option-label {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        gap: 12px;
+        width: fit-content;
+        font-size: 1rem;
+        line-height: 1.35;
+        cursor: pointer;
+      }
+      .field .video-option-label .video-option-checkbox {
+        flex: 0 0 auto;
+        width: 1.5em;
+        height: 1.5em;
+        margin: 0;
+        padding: 0;
+        accent-color: var(--accent);
+      }
       .field input,
       .field textarea,
       .field select,
@@ -1089,7 +1107,7 @@
             </div>
             <div class="status" id="taskStatus"></div>
             <div id="aiVideoOptionField" class="field hidden">
-              <label><input id="aiIncludeVideos" type="checkbox" /> Pozwól AI wstawiać klipy wideo do scenariusza</label>
+              <label class="video-option-label"><input id="aiIncludeVideos" class="video-option-checkbox" type="checkbox" /> <span>Pozwól AI wstawiać klipy wideo do scenariusza</span></label>
               <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
             </div>
             <div class="row">
@@ -1405,7 +1423,9 @@
         conceptAnswerMap = {},
         previousConceptId = null,
         voicePreviewDataUrl = null,
-        pendingDeleteProject = null;
+        pendingDeleteProject = null,
+        activeProjectJobPollStop = null,
+        refreshPhotoPickerAfterRescan = null;
       const $ = (id) => document.getElementById(id);
       function draftStorageKey(id = project?.project_id) { return id ? `creator-drafts:${id}` : null; }
       function readDrafts(id = project?.project_id) {
@@ -1505,6 +1525,9 @@
         notice.classList.remove("hidden");
       }
       function resetTransientProjectUi() {
+        if (activeProjectJobPollStop) activeProjectJobPollStop();
+        activeProjectJobPollStop = null;
+        refreshPhotoPickerAfterRescan = null;
         $("rescanStep1Btn").classList.add("hidden");
         $("rescanStep2Btn").classList.add("hidden");
         $("feedbackText").value = "";
@@ -1556,7 +1579,7 @@
       function humanError(e) {
         const text =
           e.status === 409
-            ? "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu."
+            ? e.message || "Trwa zadanie w projekcie — edycja będzie dostępna po zakończeniu."
             : e.message || "Wystąpił błąd.";
         if (text.includes("429") || text.toLowerCase().includes("limit"))
           showNotice(text, true);
@@ -1803,7 +1826,7 @@
         $("renderBtn").disabled = busy;
         if (busy)
           $("busyNotice").textContent =
-            "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.";
+            project.busy_message || "Trwa zadanie w projekcie — edycja będzie dostępna po zakończeniu.";
         if (completed > 0 && pending > 0)
           $("taskStatus").textContent =
             `Zapisano bezpiecznie ${completed} z ${completed + pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`;
@@ -2096,6 +2119,9 @@
           $("saveProjectSettings").classList.remove("hidden");
           $("sourcePath").disabled = true;
           $("pickSource").disabled = true;
+          const fixedSourceHint = "Folder źródłowy jest przypisany do tego projektu. Dodaj pliki do tego folderu i użyj przycisku ↻ Odśwież folder.";
+          $("sourcePath").title = fixedSourceHint;
+          $("pickSource").title = fixedSourceHint;
           applyState(project.state || {});
           $("projectHeading").textContent = project.title;
           $("projectMeta").textContent =
@@ -2112,9 +2138,6 @@
           syncActions();
           if (project.storyboard) renderEditor(project.storyboard);
           setStep2Mode(project.storyboard ? "editor" : "concepts");
-          document.querySelector('[data-step="3"]').disabled =
-            !project.storyboard;
-          document.querySelector('[data-step="2"]').disabled = false;
           if (project.stage === "film") {
             setStep(3);
             $("renderStatus").textContent = "Film jest gotowy.";
@@ -2125,6 +2148,8 @@
             setStep(2);
             $("editor").classList.remove("hidden");
           } else setStep(2);
+          syncActions();
+          if (project.busy && project.active_job_id) watchActiveProjectJob(project.active_job_id);
         } catch (e) {
           humanError(e);
         }
@@ -2149,23 +2174,71 @@
       }
       function pollJob(id, callback) {
         let stopped = false;
+        let pollingErrorShown = false;
         const run = async () => {
           if (stopped) return;
+          let job;
           try {
-            const j = await api(
+            job = await api(
               "/api/jobs/" + encodeURIComponent(id),
               null,
               "GET",
             );
-            callback(j);
-            if (j.status === "done" || j.status === "error") return;
-            setTimeout(run, 700);
-          } catch (e) {
-            toast(e.message);
+          } catch (error) {
+            if (!pollingErrorShown) toast(`Nie udało się sprawdzić postępu zadania: ${error.message}`);
+            pollingErrorShown = true;
+            setTimeout(run, 1200);
+            return;
           }
+          pollingErrorShown = false;
+          try {
+            await callback(job);
+          } catch (error) {
+            toast(error.message || "Nie udało się odświeżyć widoku po zadaniu.");
+          }
+          if (job.status === "done" || job.status === "error") return;
+          setTimeout(run, 700);
         };
         run();
         return () => (stopped = true);
+      }
+      function watchActiveProjectJob(jobId) {
+        if (activeProjectJobPollStop) activeProjectJobPollStop();
+        activeProjectJobPollStop = pollJob(jobId, async (job) => {
+          if (!project || project.active_job_id !== jobId) return;
+          if (job.status !== "done" && job.status !== "error") {
+            project.busy_message = job.message || project.busy_message;
+            $("busyNotice").textContent = project.busy_message || "Trwa zadanie projektu…";
+            $("taskStatus").textContent = job.message || "Przetwarzanie projektu…";
+            $("progressBar").style.width = (job.progress || 0) + "%";
+            syncActions();
+            return;
+          }
+          try {
+            await refreshProject();
+            if (project.storyboard) renderEditor(project.storyboard);
+            if (project.concepts) renderConcepts(project.concepts);
+            setStep2Mode(project.storyboard ? "editor" : "concepts");
+            if (project.stage === "film") {
+              setStep(3);
+              $("openVideo").classList.remove("hidden");
+              $("downloadVideo").classList.remove("hidden");
+              updateDownloadLink();
+            } else if (project.stage === "storyboard") setStep(2);
+            $("taskStatus").textContent = job.status === "done" ? "Zadanie zakończone." : job.message;
+          } catch (error) {
+            humanError(error);
+            $("taskStatus").textContent = `Zadanie zakończone, ale odświeżenie widoku nie powiodło się: ${error.message || "błąd połączenia"}`;
+          } finally {
+            if (project) {
+              project.busy = false;
+              project.busy_message = "";
+              project.active_job_id = null;
+              syncActions();
+            }
+            activeProjectJobPollStop = null;
+          }
+        });
       }
       $("newBtn").onclick = () => {
         clearProjectDraft(project?.project_id); project = null;
@@ -2177,6 +2250,8 @@
         $("saveProjectSettings").classList.add("hidden");
         $("sourcePath").disabled = false;
         $("pickSource").disabled = false;
+        $("sourcePath").title = "";
+        $("pickSource").title = "";
         $("newForm").classList.remove("hidden");
         $("newForm").querySelector("h2").textContent = "Nowy film";
         $("sourcePath").value = "";
@@ -2439,10 +2514,12 @@
           syncProjectMediaUi();
         }
       }
-      async function rescanProject(button, statusNode = null) {
+      async function rescanProject(button, statusNode = null, onRefreshed = null) {
         if (!project || button.disabled) return null;
-        button.disabled = true;
         button.dataset.originalLabel = button.textContent;
+        project.busy = true;
+        project.busy_message = "Odświeżanie folderu źródłowego…";
+        syncActions();
         button.textContent = "Odświeżanie…";
         if (statusNode) statusNode.textContent = "Skanuję folder źródłowy…";
         try {
@@ -2451,11 +2528,18 @@
           do {
             await new Promise((resolve) => setTimeout(resolve, 700));
             job = await api(`/api/jobs/${encodeURIComponent(started.job_id)}`, null, "GET");
+            if (job.status !== "done" && job.status !== "error") {
+              const progress = Number.isFinite(Number(job.progress)) ? Math.max(0, Math.min(100, Number(job.progress))) : 0;
+              button.textContent = progress ? `Odświeżanie… ${progress}%` : "Odświeżanie…";
+              if (statusNode) statusNode.textContent = job.message || "Skanuję folder źródłowy…";
+            }
           } while (job.status !== "done" && job.status !== "error");
           if (job.status === "error") throw new Error(job.error || job.message || "Nie udało się odświeżyć folderu.");
           await refreshProject();
-          if (activeQuery) await search();
-          else renderChronology();
+          if (typeof onRefreshed === "function") await onRefreshed();
+          else if (!$("photoPicker").classList.contains("hidden") && typeof refreshPhotoPickerAfterRescan === "function") {
+            await refreshPhotoPickerAfterRescan();
+          }
           const summary = job.result?.summary || "Folder został odświeżony.";
           if (statusNode) statusNode.textContent = summary;
           toast(summary);
@@ -2467,6 +2551,11 @@
           toast(`Nie udało się odświeżyć folderu: ${message}`);
           return null;
         } finally {
+          if (project) {
+            project.busy = false;
+            project.busy_message = "";
+            syncActions();
+          }
           button.disabled = false;
           button.textContent = button.dataset.originalLabel || "↻ Odśwież folder";
           delete button.dataset.originalLabel;
@@ -2493,68 +2582,75 @@
         pollJob(id, async (j) => {
           status.textContent = j.message || label;
           bar.style.width = (j.progress || 0) + "%";
-          if (j.status === "done") {
-            button.disabled = false;
-            bar.classList.remove("indeterminate");
-            bar.style.width = "100%";
+          if (j.status !== "done" && j.status !== "error") return;
+          button.disabled = false;
+          bar.classList.remove("indeterminate");
+          if (j.status === "done") bar.style.width = "100%";
+          let refreshError = null;
+          try {
             await refreshProject();
-            project.busy = false;
-            syncActions();
-            if (button.id === "regenConcepts") {
-              project.state.selected_concept = null;
-              renderConcepts(project.concepts, {
-                resetSelection: true,
-                answerMap: conceptAnswerMap,
-              });
-              setStep2Mode("concepts");
-            } else if (button.id === "makeStory") {
-              if (project.concepts) renderConcepts(project.concepts);
-              if (project.storyboard) renderEditor(project.storyboard);
-              setStep2Mode(project.storyboard ? "editor" : "concepts");
-            } else {
-              if (project.storyboard) renderEditor(project.storyboard);
-              if (project.concepts) renderConcepts(project.concepts);
-              if (project.storyboard && step2Mode === "editor")
-                setStep2Mode("editor");
-            }
-            if (isRender) {
-              $("openVideo").classList.remove("hidden");
-              $("downloadVideo").classList.remove("hidden");
-              updateDownloadLink();
-              status.textContent =
-                "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
-            } else if (isFeedback) {
-              status.textContent =
-                "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
-            }
-            toast("Gotowe");
+          } catch (error) {
+            refreshError = error;
           }
-          if (j.status === "error") {
-            button.disabled = false;
-            bar.classList.remove("indeterminate");
-            await refreshProject();
-            project.busy = false;
-            syncActions();
-            if (
-              button.id === "prepareBtn" ||
-              button.id === "resumeAnalysisBtn"
-            ) {
-              if (j.phase === "describe") {
-                const total = Number(j.total || project.selected_count || 0),
-                  completed = Number(
-                    j.completed || project.vision_completed_count || 0,
-                  ),
-                  remaining = Math.max(0, total - completed);
-                if (remaining > 0) {
-                  $("resumeAnalysisBtn").classList.remove("hidden");
-                  $("resumeAnalysisBtn").textContent =
-                    `Wznów analizę (zostało ${remaining} zdjęć)`;
-                  status.textContent = `${j.message} Bezpiecznie zapisano ${completed} z ${total} opisów; zostało ${remaining}.`;
-                } else status.textContent = j.message;
-              } else status.textContent = j.message;
+          try {
+            if (j.status === "done") {
+              if (refreshError) {
+                status.textContent = `Zadanie zakończone, ale nie udało się odświeżyć projektu: ${refreshError.message || "błąd połączenia"}`;
+              } else {
+                if (button.id === "regenConcepts") {
+                  project.state.selected_concept = null;
+                  renderConcepts(project.concepts, {
+                    resetSelection: true,
+                    answerMap: conceptAnswerMap,
+                  });
+                  setStep2Mode("concepts");
+                } else if (button.id === "makeStory") {
+                  if (project.concepts) renderConcepts(project.concepts);
+                  if (project.storyboard) renderEditor(project.storyboard);
+                  setStep2Mode(project.storyboard ? "editor" : "concepts");
+                } else {
+                  if (project.storyboard) renderEditor(project.storyboard);
+                  if (project.concepts) renderConcepts(project.concepts);
+                  if (project.storyboard && step2Mode === "editor")
+                    setStep2Mode("editor");
+                }
+                if (isRender) {
+                  $("openVideo").classList.remove("hidden");
+                  $("downloadVideo").classList.remove("hidden");
+                  updateDownloadLink();
+                  status.textContent =
+                    "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
+                } else if (isFeedback) {
+                  status.textContent =
+                    "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
+                }
+                toast("Gotowe");
+              }
             } else {
-              humanError({ message: j.message });
-              status.textContent = j.message;
+              if (button.id === "prepareBtn" || button.id === "resumeAnalysisBtn") {
+                if (j.phase === "describe") {
+                  const total = Number(j.total || project?.selected_count || 0);
+                  const completed = Number(j.completed || project?.vision_completed_count || 0);
+                  const remaining = Math.max(0, total - completed);
+                  if (remaining > 0) {
+                    $("resumeAnalysisBtn").classList.remove("hidden");
+                    $("resumeAnalysisBtn").textContent = `Wznów analizę (zostało ${remaining} zdjęć)`;
+                    status.textContent = `${j.message} Bezpiecznie zapisano ${completed} z ${total} opisów; zostało ${remaining}.`;
+                  } else status.textContent = j.message;
+                } else status.textContent = j.message;
+              } else {
+                humanError({ message: j.message });
+                status.textContent = j.message;
+              }
+            }
+          } catch (error) {
+            humanError(error);
+            status.textContent = `Nie udało się odświeżyć widoku: ${error.message || "błąd interfejsu"}`;
+          } finally {
+            if (project) {
+              project.busy = false;
+              project.busy_message = "";
+              syncActions();
             }
           }
         });
@@ -2566,6 +2662,7 @@
             body,
           );
           project.busy = true;
+          project.busy_message = label;
           syncActions();
           showTaskButton(button, r.job_id, label);
         } catch (e) {
@@ -3431,23 +3528,45 @@
                 "/api/project/" + encodeURIComponent(project.project_id) + "/vision/index",
                 {},
               );
+              indexButton.disabled = false;
+              project.busy = true;
+              project.busy_message = "Indeksowanie zdjęć lokalnym modelem wizualnym…";
+              syncActions();
               indexButton.textContent = "Indeksowanie w tle…";
-              pollJob(result.job_id, (job) => {
+              pollJob(result.job_id, async (job) => {
                 indexButton.textContent = job.message || "Indeksowanie…";
                 if (job.status === "done") {
-                  toast("Indeks zdjęć zapisany lokalnie.");
                   panel.remove();
-                  showAlternatives(index, photoId, showUsed.checked);
+                  try {
+                    await showAlternatives(index, photoId, showUsed.checked);
+                    toast("Indeks zdjęć zapisany lokalnie.");
+                  } finally {
+                    if (project) {
+                      project.busy = false;
+                      project.busy_message = "";
+                      syncActions();
+                    }
+                  }
                 }
                 if (job.status === "error") {
                   indexButton.disabled = false;
                   indexButton.textContent = "Ponów indeksowanie lokalne";
+                  if (project) {
+                    project.busy = false;
+                    project.busy_message = "";
+                    syncActions();
+                  }
                   humanError({ message: job.message });
                 }
               });
             } catch (error) {
               indexButton.disabled = false;
               indexButton.textContent = "Ponów indeksowanie lokalne";
+              if (project) {
+                project.busy = false;
+                project.busy_message = "";
+                syncActions();
+              }
               humanError(error);
             }
           };
@@ -3599,6 +3718,7 @@
       $("addPhoto").onclick = async () => {
         if (!$("photoPicker").classList.contains("hidden")) {
           $("photoPicker").classList.add("hidden");
+          refreshPhotoPickerAfterRescan = null;
           return;
         }
         try {
@@ -3690,11 +3810,7 @@
             });
           };
           rescanButton.onclick = async () => {
-            const stats = await rescanProject(rescanButton, hint);
-            if (!stats) return;
-            r = await api(endpoint, null, "GET");
-            if (activeQuery) await search();
-            else renderChronology();
+            await rescanProject(rescanButton, hint, refreshPhotoPickerAfterRescan);
           };
           const search = async () => {
             const value = input.value.trim();
@@ -3758,6 +3874,11 @@
           showUsed.onchange = () => {
             includeUsed = showUsed.checked;
             if (activeQuery) search();
+            else renderChronology();
+          };
+          refreshPhotoPickerAfterRescan = async () => {
+            r = await api(endpoint, null, "GET");
+            if (activeQuery) await search();
             else renderChronology();
           };
           renderChronology();

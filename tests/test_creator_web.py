@@ -1090,6 +1090,15 @@ class CreatorWebTests(unittest.TestCase):
         self.assertNotIn('if(scene.uncertain&&!advisoryWarnings.length)', script)
         self.assertIn('scene.warnings.slice(0,5)', script)
         self.assertIn('syncProjectMediaUi()', script)
+        rescan_helper = script.split("asyncfunctionrescanProject", 1)[1].split("functionshowTaskButton", 1)[0]
+        self.assertNotIn("activeQuery", rescan_helper)
+        self.assertIn("onRefreshed", rescan_helper)
+        self.assertIn("awaitcallback(job)", script)
+        self.assertIn("watchActiveProjectJob(project.active_job_id)", script)
+        self.assertIn("active_job_id", script)
+        self.assertIn('class="video-option-label"', page)
+        self.assertIn('class="video-option-checkbox"', page)
+        self.assertIn('width: 1.5em', page)
 
     def test_caption_limit_is_500_and_501_is_rejected(self):
         self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
@@ -1224,6 +1233,28 @@ class CreatorWebTests(unittest.TestCase):
                 status, _content_type, body = self.request(path, data=data)
                 self.assertEqual(status, 409, body.decode("utf-8"))
                 self.assertIn("Trwa generowanie filmu", body.decode("utf-8"))
+        finally:
+            gate.set()
+        self.assertEqual(self.wait_job(job_id)["status"], "done")
+        self.assertFalse(self.app.project(self.project_id)["busy"])
+
+    def test_active_vision_index_reports_specific_busy_reason_and_rejects_rescan(self):
+        gate = threading.Event()
+        job_id = self.app._start_job(
+            "Indeksowanie", lambda _progress: (gate.wait(4), {"ok": True})[1],
+            project_id=self.project_id, job_type="vision_index",
+        )
+        try:
+            deadline = time.monotonic() + 2
+            while self.app.job(job_id)["status"] != "running" and time.monotonic() < deadline:
+                time.sleep(.01)
+            project = self.app.project(self.project_id)
+            self.assertTrue(project["busy"])
+            self.assertEqual(project["active_job_id"], job_id)
+            self.assertIn("indeksowanie zdjęć", project["busy_message"])
+            status, _content_type, body = self.request(f"/api/project/{self.project_id}/rescan", data={})
+            self.assertEqual(status, 409)
+            self.assertIn("indeksowanie zdjęć", json.loads(body)["error"])
         finally:
             gate.set()
         self.assertEqual(self.wait_job(job_id)["status"], "done")

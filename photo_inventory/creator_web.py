@@ -256,10 +256,26 @@ class CreatorApp:
         with self._jobs_lock:
             return self.project_mutation_locks.setdefault(project_id, threading.RLock())
 
+    def _project_busy_message(self, project_id: str) -> str:
+        with self._jobs_lock:
+            job_id = self.active_project_jobs.get(project_id)
+            job = self.jobs.get(job_id, {}) if job_id else {}
+            kind = job.get("kind")
+        messages = {
+            "vision_index": "Trwa indeksowanie zdjęć lokalnym modelem wizualnym — poczekaj na zakończenie.",
+            "rescan": "Trwa odświeżanie folderu źródłowego — poczekaj na zakończenie.",
+            "prepare": "Trwa analiza zdjęć i przygotowywanie pomysłów — poczekaj na zakończenie.",
+            "describe": "Trwa analiza wizualna zdjęć — poczekaj na zakończenie.",
+            "concepts": "Trwa przygotowywanie pomysłów — poczekaj na zakończenie.",
+            "storyboard": "Trwa układanie scenariusza — poczekaj na zakończenie.",
+            "render": "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.",
+        }
+        return messages.get(kind, "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+
     def _assert_project_idle(self, project_id: str) -> None:
         with self._jobs_lock:
             if project_id in self.active_project_jobs:
-                raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+                raise ProjectBusyError(self._project_busy_message(project_id))
 
     def _project_output(self, project_id: str, preferred_profile: str | None = None) -> str | None:
         folder = self._project_dir(project_id)
@@ -529,6 +545,10 @@ class CreatorApp:
             except (OSError, ValueError, json.JSONDecodeError):
                 vision_completed = 0
         cover_id = next((p.get("photo_id") for p in photo_only if p.get("photo_id")), None) or next((p.get("photo_id") for p in photos if p.get("photo_id")), None)
+        with self._jobs_lock:
+            active_job_id = self.active_project_jobs.get(project_id)
+            busy = active_job_id is not None
+            busy_message = self._project_busy_message(project_id) if busy else ""
         storyboard = None
         concepts = None
         if (folder / "storyboard.json").is_file():
@@ -553,7 +573,9 @@ class CreatorApp:
             "vision_completed_count": vision_completed,
             "vision_pending_count": max(0, selected_count - vision_completed),
             "stage": stage,
-            "busy": project_id in self.active_project_jobs,
+            "busy": busy,
+            "busy_message": busy_message,
+            "active_job_id": active_job_id,
             "last_rendered_output": self._project_output(project_id),
             "state": state,
             "storyboard": storyboard,
@@ -901,6 +923,7 @@ class CreatorApp:
                 progress_callback=lambda done, total, message: update(done, total, message),
             ),
             project_id=project_id,
+            job_type="vision_index",
         )
 
 
@@ -1434,7 +1457,7 @@ class CreatorApp:
         try:
             with self._jobs_lock:
                 if project_id and project_id in self.active_project_jobs:
-                    raise ProjectBusyError("Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
+                    raise ProjectBusyError(self._project_busy_message(project_id))
                 self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time(), "kind": job_type}
                 if job_type == "render":
                     self.active_render_jobs.add(job_id)
@@ -1576,7 +1599,7 @@ class CreatorApp:
                     )
                     concepts_doc = self._read_json(concepts_path, "pomysłów na opowieść")
                 return {"concepts": concepts_doc, "completed_count": completed, "total_count": total}
-            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare, project_id=project_id)
+            return self._start_job("Analizuję zdjęcia, a potem przygotuję pomysły…", do_prepare, project_id=project_id, job_type="prepare")
         if action == "describe":
             def do_describe(update):
                 from .ai.pipeline import run_describe
@@ -1588,7 +1611,7 @@ class CreatorApp:
                     include_videos=state.get("ai_include_videos", False),
                 )
                 return {"completed_count": result.get("completed_count", 0), "log": output.getvalue()[-1000:]}
-            return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id)
+            return self._start_job("Opisuję wybrane zdjęcia…", do_describe, project_id=project_id, job_type="describe")
         if action == "concepts":
             def do_concepts(_update):
                 from .ai.pipeline import run_concepts
@@ -1601,7 +1624,7 @@ class CreatorApp:
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
-            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id)
+            return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id, job_type="concepts")
         if action == "storyboard":
             def do_storyboard(update):
                 feedback = payload.get("feedback")
@@ -1685,7 +1708,7 @@ class CreatorApp:
                         pass
                 self.save_storyboard(project_id, storyboard_doc)
                 return {"scene_count": result.get("scene_count", 0)}
-            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id)
+            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id, job_type="storyboard")
         if action == "render":
             profile = payload.get("profile", "draft")
             if not isinstance(profile, str) or profile not in {"draft", "final"}:
