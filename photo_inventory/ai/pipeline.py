@@ -8,6 +8,7 @@ import math
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, TextIO
 
@@ -80,7 +81,7 @@ Każdy podpis photo ma pasować do widocznych cech kadru; nie dodawaj obiektów,
 
 Unikaj inwentaryzowania kadrów, katalogowego tonu i frazesów. Każdy niepusty caption photo musi być gramatycznie domknięty; wspólny wątek i ograniczone mikro-sekwencje opisuje dalsza reguła narracji. Zwróć wyłącznie strukturę zgodną ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
-CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego oraz opcjonalnie 3–5 beats w kolejności beat_index od 1 do N. Każdy beat ma krótki title, jedno zwięzłe zdanie summary i moment_ids wybrane wyłącznie spośród moment_id przekazanych w moments. Etapy zakotwicz wyłącznie w rzeczywistych momentach, taken_at, vision_notes i notatkach użytkownika; nie wymyślaj faktów, scen ani łuku sprzecznego z materiałem. Beaty opisują możliwą organizację materiału, nie obiecują zdarzeń, których dane nie potwierdzają. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -413,12 +414,44 @@ def _read_preview_bytes(project_dir: Path, photo: dict[str, Any]) -> bytes:
         raise AiError(f"Nie można bezpiecznie odczytać podglądu {photo['photo_id']} ({type(exc).__name__}).") from exc
 
 
+def _validate_schema_property_ordering(schema: dict[str, Any]) -> None:
+    """Validate Gemini JSON-schema ordering metadata before SDK serialization.
+
+    The REST JSON schema key is camelCase ``propertyOrdering``. It affects
+    generation order only; narrative ordering is still checked separately.
+    """
+    def visit(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        properties = node.get("properties")
+        ordering = node.get("propertyOrdering")
+        if "property_ordering" in node:
+            raise ValueError("Gemini JSON schema requires propertyOrdering (camelCase).")
+        if ordering is not None:
+            if not isinstance(ordering, list) or not isinstance(properties, dict):
+                raise ValueError("propertyOrdering must be a list on a schema object with properties.")
+            if any(not isinstance(key, str) or key not in properties for key in ordering):
+                raise ValueError("propertyOrdering contains a key absent from schema properties.")
+            if len(ordering) != len(set(ordering)):
+                raise ValueError("propertyOrdering cannot repeat property names.")
+            if set(ordering) != set(properties):
+                raise ValueError("propertyOrdering must list each schema property exactly once.")
+        if isinstance(properties, dict):
+            for child in properties.values():
+                visit(child)
+        if "items" in node:
+            visit(node["items"])
+
+    visit(schema)
+
+
 def _generate_config(schema: dict[str, Any], system_instruction: str, max_output_tokens: int) -> Any:
     try:
         from google.genai import types
     except ImportError as exc:
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
     try:
+        _validate_schema_property_ordering(schema)
         return types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
@@ -946,6 +979,9 @@ def _story_prompt(
         "vision_notes": vision_notes,
         "moments": moments or {},
         "selected_concept": concept,
+        "selected_concept_beats": (
+            concept.get("beats", []) if isinstance(concept, dict) and isinstance(concept.get("beats"), list) else []
+        ),
         "answers_to_questions": answers,
         "user_feedback": feedback,
         "existing_storyboard_to_revise": existing_storyboard,
@@ -973,6 +1009,8 @@ def _story_prompt(
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md, answers_to_questions, user_feedback lub place_label; nie wnioskuj ich z pikseli ani vision_notes. Nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Nie wymyślaj nazw, osób ani faktów. "
         "HIERARCHIA ordering_mode: auto — selected_concept ma pierwszeństwo; jego motyw i łuk prowadzą dobór oraz kolejność i mogą przestawiać kadry względem taken_at. Jeśli kolejność odbiega od chronologii, nie sugeruj fałszywego porządku łącznikami typu „potem”, „następnego dnia”, „wreszcie” ani „od razu”. chronological — rzeczywista chronologia taken_at ma bezwzględne pierwszeństwo; koncepcja nadaje ton i akcenty, ale nie przestawia wydarzeń. thematic/person — zachowaj wskazaną oś grupowania lub focus_person przy realizacji motywu koncepcji; przy odejściu od taken_at obowiązuje ten sam zakaz fałszywych łączników czasowych. "
+        "STORY_PLAN: jeśli selected_concept_beats istnieją, rozpisz plan etapów w story_plan z beat_index numerowanym kolejno od 1 do N i przypisz sceny do tych etapów. Jeśli pomijasz nieosiągalny beat koncepcji, przenumeruj pozostałe etapy od 1. Oprzyj przypisania tylko na rzeczywistych moment_ids, taken_at, vision_notes i notatkach; gdy dla etapu brak realnych ujęć, pomiń beat zamiast wymyślać sceny. Zachowaj znaczenie etapów, lecz nie obiecuj niepotwierdzonych zdarzeń. Przy ordering_mode=auto realizuj plan, nawet gdy wymaga przestawienia czasu; w chronological nie przestawiaj żadnego photo ani video względem taken_at — przypisz beat_index do materiału w rzeczywistej kolejności. W innych trybach umieszczaj klipy video w kontekście ich taken_at/moment, nie losowo w środku innego dnia. "
+        "TITLE_CARD: stosuj wyłącznie na rzeczywistej granicy rozdziału/etapu, nigdy jako Scena 1 (otwarcie obsługuje INTRO) ani wewnątrz mikro-sekwencji 2–3 photo; nie rozdzielaj mikro-sekwencji planszą ani video. Przy rewizji zachowaj istniejącą ręczną planszę otwierającą, jeśli była już pierwsza w existing_storyboard_to_revise. "
         "MIKRO-SEKWENCJE: tylko jeśli realne vision_notes, moments lub notatki użytkownika układają się w naturalne stopniowanie, rozważ sekwencję 2–3 sąsiednich scen photo rozwijających wspólną myśl (np. plan ogólny → detal → odkrycie). Każdy caption nadal jest krótkim, kompletnym gramatycznie zdaniem/frazą, bez wiszącego przyimka, urwania ani wielokropka; silniejsze nawiązanie znaczeniowe do poprzedniego kadru wolno stosować wyłącznie wewnątrz tej sekwencji. Sekwencja nie może obejmować ani przecinać sceny video lub title_card — przed każdym video lub title_card domknij myśl. Limit na film: 0–3 sekwencje, najwyżej 1 na około 15 scen, tylko gdy materiał na to pozwala; nie wymyślaj obiektów, zdarzeń ani przeżyć. W pierwszych kadrach budujących napięcie celuj w 3–7 słów. Krótsze duration_s jest wskazówką wyłącznie w ramach podanego tempa i ograniczeń; nie skracaj sceny poniżej czasu potrzebnego na przeczytanie caption przez lektora. "
         "Przykład struktury, nie treści: „Brzeg wygląda zwyczajnie. → Z bliska widać drobne kopczyki. → W jednym z nich ktoś mieszka.” To wyłącznie ilustracja układu: nie kopiuj obiektów ani sformułowań i nie dopisuj przeżyć, jeśli nie wynikają wprost z danych projektu. "
         "Podmiot narracji przez cały film ma być identyczny. " + _narrator_guidance(narrator_voice) + " "
@@ -1092,7 +1130,46 @@ def _validate_story_preferences(ordering_mode: str, focus_person: str | None) ->
     return ordering_mode, focus_person
 
 
-def _validate_concepts(response: dict[str, Any]) -> dict[str, Any]:
+def _moment_ids(moments_document: dict[str, Any]) -> set[str]:
+    return {
+        episode["moment_id"]
+        for episode in moments_document.get("episodes", [])
+        if isinstance(episode, dict) and isinstance(episode.get("moment_id"), str) and episode["moment_id"]
+    } if isinstance(moments_document, dict) and isinstance(moments_document.get("episodes"), list) else set()
+
+
+def _clean_concept_beats(value: Any, allowed_moment_ids: set[str]) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list) or not 3 <= len(value) <= 5:
+        return None
+    cleaned = []
+    for position, beat in enumerate(value, start=1):
+        if not isinstance(beat, dict):
+            return None
+        index, title, summary, moment_ids = (
+            beat.get("beat_index"), beat.get("title"), beat.get("summary"), beat.get("moment_ids")
+        )
+        if isinstance(index, bool) or not isinstance(index, int) or index != position:
+            return None
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 80:
+            return None
+        if not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 240:
+            return None
+        if len([part for part in re.split(r"(?<=[.!?])\s+", summary.strip()) if part.strip()]) != 1:
+            return None
+        if not isinstance(moment_ids, list) or any(not isinstance(item, str) for item in moment_ids):
+            return None
+        cleaned.append({
+            "beat_index": index,
+            "title": title.strip(),
+            "summary": summary.strip(),
+            "moment_ids": list(dict.fromkeys(item for item in moment_ids if item in allowed_moment_ids)),
+        })
+    return cleaned
+
+
+def _validate_concepts(
+    response: dict[str, Any], *, allowed_moment_ids: set[str] | None = None,
+) -> dict[str, Any]:
     questions = response.get("questions")
     concepts = response.get("concepts")
     if not isinstance(questions, list) or len(questions) > 3 or any(not isinstance(q, str) or not q.strip() or len(q) > 240 for q in questions):
@@ -1112,7 +1189,12 @@ def _validate_concepts(response: dict[str, Any]) -> dict[str, Any]:
         sentence_count = len([part for part in re.split(r"(?<=[.!?])\s+", approach.strip()) if part.strip()])
         if not 3 <= sentence_count <= 4:
             raise AiError("Podejście każdej koncepcji musi zawierać 3–4 krótkie zdania.")
-        cleaned.append({"id": expected_id, "working_title": title.strip(), "narrative_approach": approach.strip()})
+        cleaned_concept = {"id": expected_id, "working_title": title.strip(), "narrative_approach": approach.strip()}
+        if "beats" in concept:
+            beats = _clean_concept_beats(concept.get("beats"), allowed_moment_ids or set())
+            if beats is not None:
+                cleaned_concept["beats"] = beats
+        cleaned.append(cleaned_concept)
     return {"schema_version": STORY_CONCEPTS_SCHEMA, "questions": [q.strip() for q in questions], "concepts": cleaned}
 
 
@@ -1171,6 +1253,7 @@ def run_concepts(
             moments_document,
             {photo["photo_id"] for photo in photos},
         ),
+        "beat_guidance": "Każdy beat (jeśli go zwracasz) musi być zakotwiczony w moment_id z moments, taken_at, vision_notes lub notatkach użytkownika. Nie dopisuj nieistniejących moment_id, faktów ani łuku sprzecznego z projektem.",
     }
     api_key = load_api_key()
     gemini = client or create_client(api_key)
@@ -1187,7 +1270,7 @@ def run_concepts(
         sleep=sleep,
         model=config.model,
     )
-    result = _validate_concepts(_response_json(response))
+    result = _validate_concepts(_response_json(response), allowed_moment_ids=_moment_ids(moments_document))
     if target.exists() and not force:
         raise AiError("story_concepts.json pojawił się w trakcie generowania; nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, result)
@@ -1200,6 +1283,171 @@ def run_concepts(
             print(f"  • {question}", file=output)
     return {"dry_run": False, "concept_count": 3, "question_count": len(result["questions"]), "api_calls": 1}
 
+def _clean_story_plan(value: Any, allowed_moment_ids: set[str]) -> list[dict[str, Any]] | None:
+    if not isinstance(value, list):
+        return None
+    result = []
+    for item in value[:5]:
+        if not isinstance(item, dict):
+            continue
+        beat_index = item.get("beat_index")
+        title, note, moment_ids = item.get("title"), item.get("note"), item.get("moment_ids")
+        if isinstance(beat_index, bool) or not isinstance(beat_index, int):
+            continue
+        if not isinstance(title, str) or not title.strip() or not isinstance(note, str):
+            continue
+        if not isinstance(moment_ids, list):
+            moment_ids = []
+        result.append({
+            "beat_index": beat_index,
+            "title": title.strip()[:80],
+            "moment_ids": list(dict.fromkeys(
+                value for value in moment_ids if isinstance(value, str) and value in allowed_moment_ids
+            )),
+            "note": note.strip()[:300],
+        })
+    return result
+
+
+def _parse_taken_at(value: Any):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _build_plan_checks(
+    storyboard: dict[str, Any],
+    *,
+    ordering_mode: str,
+    media_by_id: dict[str, dict[str, Any]] | None = None,
+    concept_beats: list[dict[str, Any]] | None = None,
+    normalizations: list[str] | None = None,
+) -> dict[str, Any]:
+    scenes = storyboard.get("scenes", []) if isinstance(storyboard.get("scenes"), list) else []
+    plan = storyboard.get("story_plan")
+    beats = plan if isinstance(plan, list) else (concept_beats or [])
+    beat_index_values = [
+        item.get("beat_index") for item in beats if isinstance(item, dict)
+    ]
+    max_beat_index = min(5, len(beats))
+    valid_index_values = [
+        index for index in beat_index_values
+        if isinstance(index, int) and not isinstance(index, bool) and 1 <= index <= max_beat_index
+    ]
+    valid_indexes = set(valid_index_values)
+    warnings: list[str] = []
+    if plan is not None or concept_beats:
+        for index in beat_index_values:
+            if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= min(5, len(beats)):
+                warnings.append(f"Etap {index!r}: beat_index jest nieprawidłowy lub poza zakresem.")
+        if len(valid_indexes) != len(valid_index_values):
+            warnings.append("story_plan/beats zawiera powtórzony beat_index.")
+        for index, scene in enumerate(scenes, start=1):
+            beat_index = scene.get("beat_index") if isinstance(scene, dict) else None
+            if beat_index is not None and (
+                isinstance(beat_index, bool) or not isinstance(beat_index, int)
+                or beat_index < 1 or beat_index > 5 or ((plan is not None or concept_beats) and beat_index not in valid_indexes)
+            ):
+                warnings.append(f"Scena {index}: beat_index jest nieprawidłowy lub poza zakresem planu.")
+        assigned_indexes = {
+            scene.get("beat_index") for scene in scenes if isinstance(scene, dict)
+            and isinstance(scene.get("beat_index"), int) and not isinstance(scene.get("beat_index"), bool)
+        }
+        for beat in beats:
+            if not isinstance(beat, dict):
+                continue
+            beat_index = beat.get("beat_index")
+            if beat_index not in assigned_indexes:
+                warnings.append(f"Etap {beat_index}: nie ma przypisanej sceny.")
+        assigned = [
+            scene.get("beat_index") for scene in scenes
+            if isinstance(scene, dict) and isinstance(scene.get("beat_index"), int) and not isinstance(scene.get("beat_index"), bool)
+        ]
+        if ordering_mode != "chronological" and any(right < left for left, right in zip(assigned, assigned[1:])):
+            warnings.append("Kolejność beat_index cofa się względem story_plan.")
+
+    if ordering_mode == "chronological":
+        previous = None
+        for index, scene in enumerate(scenes, start=1):
+            if not isinstance(scene, dict) or scene.get("scene_type", "photo") not in {"photo", "video"}:
+                continue
+            photo_id = scene.get("photo_id")
+            media = (media_by_id or {}).get(photo_id) if isinstance(photo_id, str) else None
+            taken_at = _parse_taken_at(media.get("taken_at") if isinstance(media, dict) else None)
+            if taken_at is None:
+                continue
+            if previous is not None and taken_at < previous[1]:
+                warnings.append(f"Scena {index}: taken_at cofa chronologię (photo/video).")
+            previous = (index, taken_at)
+
+    photo_scenes = [
+        (index, scene) for index, scene in enumerate(scenes)
+        if isinstance(scene, dict) and scene.get("scene_type", "photo") == "photo"
+    ]
+    empty_indexes = [index for index, scene in photo_scenes if not str(scene.get("caption", "")).strip()]
+    for index, scene in photo_scenes:
+        caption = scene.get("caption")
+        if isinstance(caption, str) and caption.rstrip().endswith(("...", "…")):
+            warnings.append(f"Scena {index + 1}: podpis photo kończy się wielokropkiem.")
+    if photo_scenes:
+        if empty_indexes and empty_indexes[0] == photo_scenes[0][0]:
+            warnings.append("Pierwsze zdjęcie ma pusty podpis.")
+        if empty_indexes and empty_indexes[-1] == photo_scenes[-1][0]:
+            warnings.append("Ostatnie zdjęcie ma pusty podpis.")
+        previous_empty = False
+        for _index, scene in enumerate(scenes):
+            is_empty_photo = isinstance(scene, dict) and scene.get("scene_type", "photo") == "photo" and not str(scene.get("caption", "")).strip()
+            if is_empty_photo and previous_empty:
+                warnings.append("Występują dwa puste podpisy photo pod rząd.")
+                break
+            previous_empty = is_empty_photo
+        empty_caption_cap = 1 if len(photo_scenes) <= 12 else math.floor(len(photo_scenes) * 0.15)
+        if len(empty_indexes) > empty_caption_cap:
+            warnings.append("Liczba pustych podpisów photo przekracza około 10–15% (dla maksymalnie 12 zdjęć dozwolone jest 0–1).")
+
+    normalizations = normalizations or []
+    for message in normalizations:
+        warnings.append(message)
+    return {
+        "status": "review" if warnings else "ok",
+        "warnings": list(dict.fromkeys(warnings)),
+        "normalizations": list(normalizations),
+        "stats": {
+            "scene_count": len(scenes),
+            "photo_count": len(photo_scenes),
+            "empty_photo_captions": len(empty_indexes),
+            "beat_count": len(beats),
+        },
+    }
+
+
+def _sort_chronological_scenes(
+    scenes: list[dict[str, Any]], media_by_id: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sort photo/video records by taken_at; leave title cards at their model positions."""
+    media_slots = [index for index, scene in enumerate(scenes) if scene.get("scene_type") in {"photo", "video"}]
+    ordered = sorted(
+        (scenes[index] for index in media_slots),
+        key=lambda scene: (
+            1 if _parse_taken_at(media_by_id.get(scene.get("photo_id"), {}).get("taken_at")) is None else 0,
+            _parse_taken_at(media_by_id.get(scene.get("photo_id"), {}).get("taken_at")) or datetime.max.replace(tzinfo=timezone.utc),
+            scene["scene_order"],
+        ),
+    )
+    result = list(scenes)
+    for index, scene in zip(media_slots, ordered):
+        result[index] = scene
+    for order, scene in enumerate(result, start=1):
+        scene["scene_order"] = order
+    return result
+
+
 def _validate_storyboard(
     response: dict[str, Any],
     *,
@@ -1211,6 +1459,10 @@ def _validate_storyboard(
     existing_video_refs: dict[str, dict[str, Any]] | None = None,
     include_videos: bool = False,
     video_default_clip_s: float = 5.0,
+    allowed_moment_ids: set[str] | None = None,
+    existing_storyboard_to_revise: dict[str, Any] | None = None,
+    concept_beats: list[dict[str, Any]] | None = None,
+    ordering_mode: str = "auto",
 ) -> dict[str, Any]:
     title = response.get("title")
     scenes = response.get("scenes")
@@ -1218,9 +1470,25 @@ def _validate_storyboard(
         raise AiError("Nieprawidłowy tytuł storyboardu.")
     if not isinstance(scenes, list) or not scenes:
         raise AiError("Storyboard musi zawierać co najmniej jedną scenę.")
+    scenes = list(scenes)
+    normalizations: list[str] = []
+    existing_scenes = existing_storyboard_to_revise.get("scenes", []) if isinstance(existing_storyboard_to_revise, dict) else []
+    existing_started_with_card = bool(
+        isinstance(existing_scenes, list) and existing_scenes and isinstance(existing_scenes[0], dict)
+        and existing_scenes[0].get("scene_type") == "title_card"
+    )
+    opening_card_removed = bool(
+        scenes and isinstance(scenes[0], dict) and scenes[0].get("scene_type") == "title_card"
+        and not existing_started_with_card
+    )
+    if opening_card_removed:
+        scenes.pop(0)
+        normalizations.append("Usunięto nową planszę title_card z początku storyboardu; otwarcie należy do INTRO.")
+    if not scenes:
+        raise AiError("Storyboard nie zawiera scen po usunięciu zbędnej planszy otwierającej.")
     if max_scenes > MAX_STORY_SCENES or len(scenes) > MAX_STORY_SCENES:
         raise AiError(f"Storyboard może zawierać najwyżej {MAX_STORY_SCENES} scen; zmniejsz --max-scenes.")
-    if not min_scenes <= len(scenes) <= max_scenes:
+    if len(scenes) > max_scenes or (len(scenes) < min_scenes and not opening_card_removed):
         raise AiError(f"Storyboard musi zawierać od {min_scenes} do {max_scenes} scen.")
 
     video_media = allowed_video_media or {}
@@ -1360,6 +1628,10 @@ def _validate_storyboard(
                                "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
             if warnings:
                 validated_scene["warnings"] = warnings
+        beat_index = scene.get("beat_index")
+        if isinstance(beat_index, (int, float, str, bool)) or beat_index is None:
+            if "beat_index" in scene:
+                validated_scene["beat_index"] = beat_index
         validated.append(validated_scene)
 
     if not validated:
@@ -1373,7 +1645,16 @@ def _validate_storyboard(
         scene["scene_order"] = order
     if len(validated) > max_scenes:
         raise AiError(f"Storyboard musi zawierać najwyżej {max_scenes} poprawnych scen.")
-    result = {"schema_version": STORYBOARD_SCHEMA, "title": title.strip(), "scenes": validated}
+    result = {"schema_version": STORYBOARD_SCHEMA, "title": title.strip()}
+    if "story_plan" in response:
+        story_plan = _clean_story_plan(response.get("story_plan"), allowed_moment_ids or set())
+        if story_plan is not None:
+            result["story_plan"] = story_plan
+    result["scenes"] = validated
+    result["plan_checks"] = _build_plan_checks(
+        result, ordering_mode=ordering_mode, concept_beats=concept_beats,
+        normalizations=normalizations,
+    )
     if validation_warnings:
         result["_validation_warnings"] = validation_warnings
     return result
@@ -1383,6 +1664,21 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
     """Write a self-contained local HTML table next to storyboard.json."""
     photos_by_id = {photo["photo_id"]: photo for photo in photos}
     rows: list[str] = []
+    checks = storyboard.get("plan_checks")
+    diagnostics_html = ""
+    if isinstance(checks, dict):
+        check_warnings = checks.get("warnings", [])
+        safe_warnings = [html.escape(item) for item in check_warnings if isinstance(item, str)] if isinstance(check_warnings, list) else []
+        stats = checks.get("stats", {}) if isinstance(checks.get("stats"), dict) else {}
+        stats_text = " · ".join(
+            f"{html.escape(str(key))}: {html.escape(str(value))}"
+            for key, value in stats.items() if isinstance(value, (str, int, float)) and not isinstance(value, bool)
+        )
+        warning_list = "<ul>" + "".join(f"<li>{item}</li>" for item in safe_warnings) + "</ul>" if safe_warnings else "<p>Brak wykrytych odchyleń.</p>"
+        diagnostics_html = (
+            f"<section class=\"plan-checks\"><h2>Kontrola planu · {html.escape(str(checks.get('status', 'informacyjna')))}</h2>"
+            f"<p>{stats_text}</p>{warning_list}</section>"
+        )
     for scene in storyboard["scenes"]:
         photo_id = scene.get("photo_id")
         photo = photos_by_id.get(photo_id) if isinstance(photo_id, str) else None
@@ -1425,12 +1721,15 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         "th{position:sticky;top:0;background:#edf1f4}"
         ".thumbnail{width:150px;height:100px;object-fit:contain;background:#e8ebee}"
         ".visual-breath{color:#687887;font-style:italic;font-size:.92em}"
+        ".plan-checks{margin:1rem 0;padding:.8rem 1rem;border:1px solid #d7dce1;border-radius:8px;background:#fff}"
+        ".plan-checks h2{font-size:1.1rem;margin:.1rem 0}.plan-checks p{margin:.35rem 0}"
         "code{overflow-wrap:anywhere}"
         "@media(max-width:800px){body{margin:.5rem}table{font-size:13px}.thumbnail{width:90px;height:65px}}"
         "</style>\n</head>\n<body>\n"
         f"<h1>{html.escape(storyboard['title'])}</h1>\n"
         f"<p>{len(rows)} scen · lokalny podgląd bez serwera i zewnętrznych zasobów</p>\n"
-        "<table>\n<thead><tr>"
+        + diagnostics_html + "\n"
+        + "<table>\n<thead><tr>"
         "<th>scene_order</th><th>miniatura</th><th>relative_path</th><th>photo_id</th>"
         "<th>duration_s</th><th>facts_used</th><th>uncertain</th><th>ostrzeżenia (pole)</th><th>caption</th>"
         "</tr></thead>\n<tbody>\n"
@@ -1571,6 +1870,13 @@ def run_storyboard(
                 concept_data = {"id": effective_concept}
             else:
                 raise AiError(f"Nie znaleziono koncepcji {effective_concept} w story_concepts.json.")
+        if isinstance(concept_data, dict) and "beats" in concept_data:
+            concept_data = dict(concept_data)
+            cleaned_beats = _clean_concept_beats(concept_data.get("beats"), _moment_ids(moments_document))
+            if cleaned_beats is None:
+                concept_data.pop("beats", None)
+            else:
+                concept_data["beats"] = cleaned_beats
 
     requested_min = config.min_scenes if min_scenes is None else min_scenes
     requested_max = config.max_scenes if max_scenes is None else max_scenes
@@ -1686,7 +1992,12 @@ def run_storyboard(
         existing_video_refs=existing_video_refs,
         include_videos=include_videos,
         video_default_clip_s=video_default_clip_s,
+        allowed_moment_ids=_moment_ids(moments_document),
+        existing_storyboard_to_revise=existing_storyboard,
+        concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+        ordering_mode=ordering_mode,
     )
+    media_by_id = {item.get("photo_id"): item for item in all_photos if isinstance(item, dict) and isinstance(item.get("photo_id"), str)}
     for warning in storyboard.pop("_validation_warnings", []):
         print(f"Ostrzeżenie: {warning}", file=output)
     if feedback_text and existing_video_refs:
@@ -1711,6 +2022,13 @@ def run_storyboard(
         for scene in storyboard["scenes"]:
             scene.pop("_matched_scene_ref", None)
             scene.pop("scene_ref", None)
+    if ordering_mode == "chronological":
+        storyboard["scenes"] = _sort_chronological_scenes(storyboard["scenes"], media_by_id)
+    storyboard["plan_checks"] = _build_plan_checks(
+        storyboard, ordering_mode=ordering_mode, media_by_id=media_by_id,
+        concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+        normalizations=storyboard.get("plan_checks", {}).get("normalizations", []),
+    )
     storyboard["pace"] = selected_pace
     storyboard["concept_id"] = effective_concept
     storyboard["ordering_mode"] = ordering_mode

@@ -4,17 +4,18 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 
 from photo_inventory.ai.client import AiError, call_with_retry
-from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA
+from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA
 from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
 from photo_inventory.cli import _configure_utf8_streams, main
 from photo_inventory.candidates import select_vision_candidates
@@ -27,6 +28,10 @@ from photo_inventory.ai.pipeline import (
     VISION_NOTES_SCHEMA,
     FilmFacts,
     _story_prompt,
+    _sort_chronological_scenes,
+    _build_plan_checks,
+    _generate_config,
+    _validate_concepts,
     _validate_storyboard,
     api_metadata,
     run_concepts,
@@ -95,7 +100,10 @@ class ProjectScanTests(unittest.TestCase):
             {"scene_order": index, "scene_type": "title_card", "photo_id": None, "caption": f"Rozdział {index}", "duration_s": 2.5}
             for index in range(1, 106)
         ]}
-        result = _validate_storyboard(response, allowed_photo_ids=set(), allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=105)
+        result = _validate_storyboard(
+            response, allowed_photo_ids=set(), allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=105,
+            existing_storyboard_to_revise={"scenes": [{"scene_type": "title_card", "photo_id": None}]},
+        )
         self.assertEqual(len(result["scenes"]), 105)
 
     def test_manifest_hash_tags_private_gps_and_exif_oriented_preview(self):
@@ -606,6 +614,93 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, CONCEPTS_SYSTEM_INSTRUCTION)
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, STORYBOARD_SYSTEM_INSTRUCTION)
 
+    def test_concepts_beats_schema_validation_and_moment_id_filtering(self):
+        concept_schema = STORY_CONCEPTS_RESPONSE_SCHEMA["properties"]["concepts"]["items"]
+        beats_schema = concept_schema["properties"]["beats"]
+        self.assertEqual((beats_schema["minItems"], beats_schema["maxItems"]), (3, 5))
+        beat_schema = beats_schema["items"]
+        self.assertEqual(set(beat_schema["required"]), {"beat_index", "title", "summary", "moment_ids"})
+        response = {"questions": [], "concepts": [
+            {"id": index, "working_title": f"Plan {index}", "narrative_approach": "Początek. Rozwinięcie. Finał.",
+             "beats": [{"beat_index": beat, "title": f"Etap {beat}", "summary": "Rola zakotwiczona w materiale.",
+                        "moment_ids": ["moment-real", "moment-fake"]} for beat in (1, 2, 3)]}
+            for index in (1, 2, 3)
+        ]}
+        cleaned = _validate_concepts(response, allowed_moment_ids={"moment-real"})
+        self.assertEqual(cleaned["concepts"][0]["beats"][0]["moment_ids"], ["moment-real"])
+        legacy = _validate_concepts({"questions": [], "concepts": [
+            {"id": index, "working_title": f"Legacy {index}", "narrative_approach": "Początek. Środek. Koniec."}
+            for index in (1, 2, 3)
+        ]})
+        self.assertNotIn("beats", legacy["concepts"][0])
+
+    def test_generate_config_preserves_camelcase_property_ordering(self):
+        story_plan_schema = STORYBOARD_RESPONSE_SCHEMA["properties"]["story_plan"]
+        self.assertEqual(story_plan_schema["items"]["required"], ["beat_index", "title", "moment_ids", "note"])
+        self.assertIn("beat_index", STORYBOARD_RESPONSE_SCHEMA["properties"]["scenes"]["items"]["properties"])
+        google_module = ModuleType("google")
+        genai_module = ModuleType("google.genai")
+        genai_module.types = SimpleNamespace(
+            GenerateContentConfig=lambda **kwargs: SimpleNamespace(**kwargs),
+        )
+        google_module.genai = genai_module
+        with patch.dict(sys.modules, {"google": google_module, "google.genai": genai_module}):
+            config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, "test", 100)
+        self.assertEqual(config.response_json_schema["propertyOrdering"], ["title", "story_plan", "scenes"])
+        self.assertLess(list(config.response_json_schema["properties"]).index("story_plan"), list(config.response_json_schema["properties"]).index("scenes"))
+        self.assertNotIn("property_ordering", config.response_json_schema)
+        nested_plan = config.response_json_schema["properties"]["story_plan"]["items"]
+        nested_scene = config.response_json_schema["properties"]["scenes"]["items"]
+        self.assertEqual(nested_plan["propertyOrdering"], ["beat_index", "title", "moment_ids", "note"])
+        self.assertIn("beat_index", nested_scene["propertyOrdering"])
+
+    def test_real_google_genai_accepts_property_ordering_when_installed(self):
+        try:
+            from google.genai import types
+        except ImportError:
+            self.skipTest("google-genai SDK is not installed in this offline environment")
+        config = types.GenerateContentConfig(
+            system_instruction="test", response_mime_type="application/json",
+            response_json_schema=STORYBOARD_RESPONSE_SCHEMA, max_output_tokens=100,
+        )
+        self.assertEqual(config.response_json_schema["propertyOrdering"], ["title", "story_plan", "scenes"])
+        self.assertEqual(config.response_json_schema["properties"]["story_plan"]["items"]["propertyOrdering"], ["beat_index", "title", "moment_ids", "note"])
+        self.assertIn("beat_index", config.response_json_schema["properties"]["scenes"]["items"]["propertyOrdering"])
+
+    def test_plan_checks_cover_beats_chronology_and_narration_offline(self):
+        storyboard = {
+            "story_plan": [
+                {"beat_index": 1, "title": "Start", "moment_ids": [], "note": "Start"},
+                {"beat_index": 2, "title": "Finish", "moment_ids": [], "note": "Finish"},
+                {"beat_index": 7, "title": "Unused", "moment_ids": [], "note": "No supported beat index"},
+            ],
+            "scenes": [
+                {"scene_type": "photo", "photo_id": "late", "beat_index": 2, "caption": "Ujęcie kończy się…"},
+                {"scene_type": "video", "photo_id": "early", "beat_index": 1, "caption": ""},
+                {"scene_type": "photo", "photo_id": "undated", "beat_index": 9, "caption": ""},
+                {"scene_type": "photo", "photo_id": "last", "caption": ""},
+            ],
+        }
+        media = {
+            "late": {"taken_at": "2026-04-03T10:00:00Z"},
+            "early": {"taken_at": "2026-04-01T10:00:00Z"},
+            "undated": {"taken_at": None},
+            "last": {"taken_at": "not-a-timestamp"},
+        }
+        auto_checks = _build_plan_checks(storyboard, ordering_mode="auto", media_by_id=media)
+        self.assertTrue(any("beat_index cofa" in warning for warning in auto_checks["warnings"]))
+        self.assertTrue(any("poza zakresem" in warning for warning in auto_checks["warnings"]))
+        self.assertTrue(any("Etap 7: nie ma przypisanej sceny" in warning for warning in auto_checks["warnings"]))
+        self.assertTrue(any("wielokropkiem" in warning for warning in auto_checks["warnings"]))
+        self.assertTrue(any("pusty podpis" in warning for warning in auto_checks["warnings"]))
+        for index, scene in enumerate(storyboard["scenes"], start=1):
+            scene["scene_order"] = index
+        chronological_checks = _build_plan_checks(storyboard, ordering_mode="chronological", media_by_id=media)
+        chronologically_sorted = _sort_chronological_scenes(storyboard["scenes"], media)
+        self.assertEqual([scene["photo_id"] for scene in chronologically_sorted if scene["scene_type"] in {"photo", "video"}], ["early", "late", "undated", "last"])
+        self.assertFalse(any("beat_index cofa" in warning for warning in chronological_checks["warnings"]))
+        self.assertTrue(any("taken_at cofa chronologię" in warning for warning in chronological_checks["warnings"]))
+
     def test_storyboard_prompt_adds_voiceover_readability_only_when_selected(self):
         facts = FilmFacts("", frozenset(), None, None)
         subtitles = _story_prompt("podróż", "ciepło", facts, [], min_scenes=1, max_scenes=2)
@@ -957,12 +1052,22 @@ class AiPipelineTests(unittest.TestCase):
                 for index in (1, 2, 3)
             ],
         }
+        observed_moment_ids = []
         def concepts_response_for_project(kwargs, _call):
             self.assertIn(NARRATION_STYLE_RULES, kwargs["config"].system_instruction)
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["config"].system_instruction)
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["contents"])
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
+            self.assertIn("moment_id z moments", payload["beat_guidance"])
+            real_moment_id = payload["moments"]["episodes"][0]["moment_id"]
+            observed_moment_ids.append(real_moment_id)
+            for concept_item in concepts_response["concepts"]:
+                concept_item["beats"] = [
+                    {"beat_index": beat_index, "title": f"Etap {beat_index}", "summary": "Etap zakotwiczony w materiale.",
+                     "moment_ids": [real_moment_id, "hallucinated-moment"]}
+                    for beat_index in (1, 2, 3)
+                ]
             self.assertEqual(payload["ordering_mode"], "auto")
             self.assertEqual(payload["narrator_mode"], "auto")
             self.assertEqual(payload["narrator_voice"], "we")
@@ -979,7 +1084,9 @@ class AiPipelineTests(unittest.TestCase):
                 execute=True, client=concepts_client, stream=io.StringIO(),
             )
         self.assertEqual(concept_result["concept_count"], 3)
-        self.assertTrue((self.project / "story_concepts.json").is_file())
+        concepts_saved = json.loads((self.project / "story_concepts.json").read_text(encoding="utf-8"))
+        self.assertEqual(concepts_saved["concepts"][0]["beats"][0]["moment_ids"], observed_moment_ids)
+        self.assertNotIn("hallucinated-moment", json.dumps(concepts_saved))
 
         prompts = []
         def story_response(kwargs, call):
@@ -993,6 +1100,7 @@ class AiPipelineTests(unittest.TestCase):
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             if call == 1:
                 self.assertEqual(payload["selected_concept"]["id"], 2)
+                self.assertEqual(payload["selected_concept_beats"][0]["moment_ids"], observed_moment_ids)
                 self.assertIn("Targ przy rzece", payload["answers_to_questions"])
                 self.assertIn("Gdańsku", payload["answers_to_questions"])
                 self.assertEqual(payload["ordering_mode"], "person")
@@ -1017,8 +1125,9 @@ class AiPipelineTests(unittest.TestCase):
                 caption, duration = "Spokojny kadr przy straganach.", 4.0
             return SimpleNamespace(text=json.dumps({
                 "title": "Ulica i światło",
+                "story_plan": [{"beat_index": 1, "title": "Ulica", "moment_ids": [observed_moment_ids[0], "fake-moment"], "note": "Początek."}],
                 "scenes": [{
-                    "scene_order": 1, "photo_id": ids[0], "caption": caption,
+                    "scene_order": 1, "beat_index": 1, "photo_id": ids[0], "caption": caption,
                     "duration_s": duration, "uncertain": False, "facts_used": [],
                 }],
             }))
@@ -1035,9 +1144,13 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(first["pace"], "dynamiczne")
             initial = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
             self.assertEqual(initial["scenes"][0]["caption"], "")
+            self.assertEqual(initial["scenes"][0]["beat_index"], 1)
+            self.assertEqual(initial["story_plan"][0]["moment_ids"], observed_moment_ids)
             self.assertEqual(initial["pace"], "dynamiczne")
+            self.assertIn("plan_checks", initial)
             preview = (self.project / "storyboard_preview.html").read_text(encoding="utf-8")
             self.assertIn("[bez napisu — oddech wizualny]", preview)
+            self.assertIn("Kontrola planu", preview)
             revised = run_storyboard(
                 "test-project", config_path=self.config, project_dir=self.project,
                 feedback="mniej patosu, scena w Gdańsku", min_scenes=1, max_scenes=1,
@@ -1399,14 +1512,41 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("caption", result["scenes"][0]["warnings"][0]["field"])
         self.assertEqual(result["scenes"][0]["warnings"][1]["field"], "facts_used")
 
-    def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
+    def test_storyboard_normalizes_new_opening_title_card_but_preserves_existing_one(self):
         photo_id = "0123456789ab"
         response = {"title": "Podróż", "scenes": [
+            {"scene_order": 1, "scene_type": "title_card", "photo_id": None, "caption": "INTRO"},
+            {"scene_order": 2, "scene_type": "photo", "photo_id": photo_id, "caption": "Pierwszy kadr.", "duration_s": 4},
+        ]}
+        normalized = _validate_storyboard(
+            response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=2, max_scenes=2,
+        )
+        self.assertEqual(len(normalized["scenes"]), 1)
+        self.assertEqual(normalized["scenes"][0]["scene_order"], 1)
+        self.assertIn("Usunięto nową planszę", normalized["plan_checks"]["normalizations"][0])
+        preserved = _validate_storyboard(
+            response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=2, max_scenes=2,
+            existing_storyboard_to_revise={"scenes": [{"scene_type": "title_card", "photo_id": None}]},
+        )
+        self.assertEqual(preserved["scenes"][0]["scene_type"], "title_card")
+        self.assertEqual(preserved["scenes"][0]["caption"], "INTRO")
+        self.assertEqual(preserved["plan_checks"]["normalizations"], [])
+
+    def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
+        photo_id = "0123456789ab"
+        response = {"title": "Podróż", "story_plan": [
+            {"beat_index": 1, "title": "Przyjazd", "moment_ids": ["moment-real", "moment-fake"], "note": "Otwarcie."},
+        ], "scenes": [
             {"scene_order": 1, "scene_type": "title_card", "photo_id": None, "caption": "Nowy dzień"},
             {"scene_order": 2, "photo_id": photo_id, "caption": "Widok", "duration_s": 4.0, "uncertain": False, "facts_used": []},
             {"scene_order": 3, "scene_type": "title_card", "photo_id": None, "caption": "", "duration_s": 2.5, "uncertain": False, "facts_used": []},
         ]}
-        result = _validate_storyboard(response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=5)
+        result = _validate_storyboard(
+            response, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=5,
+            existing_storyboard_to_revise={"scenes": [{"scene_type": "title_card", "photo_id": None}]},
+            allowed_moment_ids={"moment-real"},
+        )
+        self.assertEqual(result["story_plan"][0]["moment_ids"], ["moment-real"])
         self.assertEqual([item["scene_type"] for item in result["scenes"]], ["title_card", "photo", "title_card"])
         self.assertIsNone(result["scenes"][0]["photo_id"])
         facts = FilmFacts("", frozenset(), None, None)

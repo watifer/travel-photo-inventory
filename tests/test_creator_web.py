@@ -1136,6 +1136,38 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('class="video-option-checkbox"', page)
         self.assertIn('width: 1.5em', page)
 
+    def test_manual_storyboard_save_accepts_optional_beats_and_expires_plan_checks_on_edit(self):
+        story_plan = [{"beat_index": 1, "title": "Otwarcie", "moment_ids": ["moment-1"], "note": "Początek."}]
+        generated = {
+            "title": "Wyjazd",
+            "story_plan": story_plan,
+            "plan_checks": {"status": "review", "warnings": ["Stara uwaga"], "stats": {}},
+            "scenes": [
+                {"scene_type": "title_card", "photo_id": None, "caption": "Ręczny rozdział", "duration_s": 2.5},
+                {"scene_type": "photo", "photo_id": self.ids[0], "caption": "Kadr.", "duration_s": 5, "beat_index": 1},
+            ],
+        }
+        manual_save = self.app.save_storyboard(self.project_id, generated)
+        self.assertEqual(manual_save["scenes"][0]["scene_type"], "title_card")
+        self.assertEqual(manual_save["scenes"][1]["beat_index"], 1)
+        self.assertEqual(manual_save["story_plan"], story_plan)
+        self.assertNotIn("plan_checks", manual_save)
+
+        self.app.save_storyboard(self.project_id, generated, preserve_plan_checks=True)
+        preview_path = self.project / "storyboard_preview.html"
+        self.assertIn("Kontrola planu", preview_path.read_text(encoding="utf-8"))
+        edited = self.app.edit_scene(self.project_id, {"action": "update", "index": 1, "caption": "Ręcznie poprawiony kadr."})
+        self.assertNotIn("plan_checks", edited["storyboard"])
+        self.assertNotIn("Kontrola planu", preview_path.read_text(encoding="utf-8"))
+
+    def test_concept_cards_render_beats_safely_and_legacy_without_beats(self):
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        script = compact(compact_script(page))
+        self.assertIn("Array.isArray(c.beats)", script)
+        self.assertIn("if(beats.length)", script)
+        self.assertIn('item.textContent=beat.title', script)
+        self.assertIn('beatList.className="concept-beatsmuted"', script)
+
     def test_caption_limit_is_500_and_501_is_rejected(self):
         self.app.save_storyboard(self.project_id, {"title": "Limit", "scenes": [
             {"photo_id": self.ids[0], "caption": "x" * 500, "duration_s": 5},

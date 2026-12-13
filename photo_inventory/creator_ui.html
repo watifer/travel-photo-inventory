@@ -226,6 +226,11 @@
       .choice:hover {
         border-color: var(--accent);
       }
+      .concept-beats {
+        margin: 8px 0 0 1.25rem;
+        padding: 0;
+        font-size: 0.88em;
+      }
       .project-grid {
         display: block;
       }
@@ -2774,6 +2779,17 @@
           card.className =
             "concept-card" + (selectedConcept === c.id ? " selected" : "");
           card.innerHTML = `<b>${c.id}. ${esc(c.working_title)}</b><p class="muted">${esc(c.narrative_approach)}</p>`;
+          const beats = Array.isArray(c.beats) ? c.beats.filter((beat) => beat && typeof beat.title === "string" && beat.title.trim()) : [];
+          if (beats.length) {
+            const beatList = document.createElement("ol");
+            beatList.className = "concept-beats muted";
+            beats.forEach((beat) => {
+              const item = document.createElement("li");
+              item.textContent = beat.title;
+              beatList.append(item);
+            });
+            card.append(beatList);
+          }
           card.onclick = () => {
             selectedConcept = c.id;
             project.state.selected_concept = c.id;
