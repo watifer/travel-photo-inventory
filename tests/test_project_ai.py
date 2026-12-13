@@ -968,9 +968,10 @@ class AiPipelineTests(unittest.TestCase):
             payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
             self.assertEqual(set(payload), {
                 "topic", "tone", "facts_md", "vision_notes", "moments", "selected_concept",
-                "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
+                "selected_concept_beats", "answers_to_questions", "user_feedback", "existing_storyboard_to_revise", "pace",
                 "ordering_mode", "focus_person", "narrator_mode", "narrator_voice", "people_present", "ai_include_videos", "video_default_clip_s",
             })
+            self.assertEqual(payload["selected_concept_beats"], [])
             self.assertEqual(set(payload["vision_notes"][0]), {
                 "photo_id", "taken_at", "folder_tags", "place_label", "vision_notes", "burst_id"
             })
