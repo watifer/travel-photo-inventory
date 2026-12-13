@@ -713,6 +713,26 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn(hint, voiceover)
         self.assertIn("ukośników i nawiasów", voiceover)
 
+    def test_story_prompt_video_opt_in_is_optional_and_respects_episode_context(self):
+        facts = FilmFacts("", frozenset(), None, None)
+        prompt = _story_prompt(
+            "podróż", "ciepło", facts, [], min_scenes=1, max_scenes=10,
+            include_videos=True,
+        )
+        for guidance in (
+            "daje prawo, nie obowiązek, proponowania nowych klipów",
+            "0 nowych scen video jest w pełni dopuszczalne",
+            "Ta swoboda dotyczy wyłącznie nowych klipów",
+            "zachowaj istniejące ręczne sceny video użytkownika",
+            "odrębny epizod w moments.json jako ważniejszy od samej daty kalendarzowej",
+            "w ramach tego samego nocnego epizodu nie czyni klipu obcym",
+            "bez towarzyszących zdjęć",
+            "nie pasują do sąsiednich scen ani aktywnego beatu",
+            "oddziel title_card jako osobny epilog",
+            "koncepcja celowo zakłada kontrast tematyczny albo układ nieliniowy",
+        ):
+            self.assertIn(guidance, prompt)
+
     def test_story_prompt_encodes_micro_sequences_and_ordering_hierarchy(self):
         facts = FilmFacts("", frozenset(), None, None)
         prompt = _story_prompt(
