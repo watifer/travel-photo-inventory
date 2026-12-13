@@ -1756,6 +1756,13 @@ def _build_music_filter_graph(
     return graph
 
 
+def _motion_ease(frame_expression: str, motion_frames: int) -> str:
+    """Symmetric cubic ease-in/out, clamped at the last pre-xfade frame."""
+    denominator = max(1, int(motion_frames) - 1)
+    linear = f"min(1,max(0,{frame_expression}/{denominator}))"
+    return f"({linear})*({linear})*(3-2*({linear}))"
+
+
 def _zoompan_filter(
     *,
     motion_index: int,
@@ -1769,31 +1776,91 @@ def _zoompan_filter(
     supersample: int,
     crop_vertical_bias: float,
 ) -> str:
-    """Build a Ken Burns filter whose coordinates and progress match zoompan's input frame."""
-    frames = max(1, int(motion_frames) - 1)
-    progress = f"min(1,on/{frames})"
-    direction = motion_index % 4
-    zoom_progress = progress if motion_index % 2 == 0 else f"(1-{progress})"
-    zoom_expr = f"1+{zoom:.6f}*{zoom_progress}"
+    """Classic full-fill camera cycle; the motion endpoint is the last pre-xfade frame."""
+    progress = _motion_ease("on", motion_frames)
+    phase = motion_index % 4
+    zoom = max(0.0, float(zoom))
+    pan = max(0.0, min(1.0, float(pan)))
+    if phase == 0:  # zoom-out
+        zoom_expr = f"1+{zoom:.6f}*(1-{progress})"
+        x_expr = "(iw-iw/zoom)*0.5"
+    elif phase == 1:  # pan L→R at a fixed, light zoom
+        zoom_expr = f"1+{zoom * 0.25:.6f}"
+        x_expr = f"(iw-iw/zoom)*{pan:.6f}*{progress}"
+    elif phase == 2:  # zoom-in
+        zoom_expr = f"1+{zoom:.6f}*{progress}"
+        x_expr = "(iw-iw/zoom)*0.5"
+    else:  # pan R→L
+        zoom_expr = f"1+{zoom * 0.25:.6f}"
+        x_expr = f"(iw-iw/zoom)*{pan:.6f}*(1-{progress})"
+    y_expr = f"(ih-ih/zoom)*{crop_vertical_bias:.6f}"
     scale = max(1, min(int(supersample), 7680 // width))
     source_width, source_height = width * scale, height * scale
-    if direction in {0, 1}:
-        start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
-        delta = pan if direction == 0 else -pan
-        x_expr = f"(iw-iw/zoom)*({start:.6f}{delta:+.6f}*{progress})"
-        y_expr = f"(ih-ih/zoom)*{crop_vertical_bias:.6f}"
-    else:
-        x_expr = "(iw-iw/zoom)*0.5"
-        y_min = max(0.0, crop_vertical_bias - pan / 2)
-        y_max = min(1.0, crop_vertical_bias + pan / 2)
-        start = y_min if direction == 2 else y_max
-        delta = y_max - y_min if direction == 2 else y_min - y_max
-        y_expr = f"(ih-ih/zoom)*({start:.6f}{delta:+.6f}*{progress})"
     return (
-        f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+        f"setpts=PTS-STARTPTS,format=yuv444p,scale={source_width}:{source_height}:flags=lanczos,"
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d={render_frames}:s={width}x{height}:fps={fps},"
-        f"settb=1/{fps},setsar=1,format=yuv420p"
+        f"settb=1/{fps},setsar=1,format=yuv444p"
+    )
+
+
+def _blur_motion_filter(
+    *,
+    motion_index: int,
+    render_frames: int,
+    motion_frames: int,
+    width: int,
+    height: int,
+    fps: int,
+    zoom: float,
+    pan: float,
+    input_index: int,
+    label: str,
+) -> str:
+    """Animate a contained sharp layer over a gently drifting, blurred source background."""
+    phase = motion_index % 4
+    zoom = min(0.09, max(0.0, float(zoom)))
+    pan = max(0.0, min(1.0, float(pan)))
+    p_on = _motion_ease("on", motion_frames)
+    p_n = _motion_ease("n", motion_frames)
+    if phase == 0:  # zoom-out, from full fit to the safe inset
+        size_factor = f"(1-{zoom:.6f}*{p_n})"
+        bg_start, bg_delta = 0.47, 0.06
+    elif phase == 1:  # pan L→R
+        size_factor = f"(1-{zoom * 0.35:.6f})"
+        bg_start, bg_delta = 0.41, 0.18
+    elif phase == 2:  # zoom-in, from safe inset back to full fit
+        size_factor = f"(1-{zoom:.6f}*(1-{p_n}))"
+        bg_start, bg_delta = 0.53, -0.06
+    else:  # pan R→L
+        size_factor = f"(1-{zoom * 0.35:.6f})"
+        bg_start, bg_delta = 0.59, -0.18
+    parallax_strength = min(1.0, max(0.0, zoom / 0.09 if phase in {0, 2} else pan))
+    bg_delta *= parallax_strength
+    bg_w = math.ceil(width * 1.08)
+    bg_h = math.ceil(height * 1.08)
+    bg_x = f"(iw-ow)*({bg_start:.6f}{bg_delta:+.6f}*{p_on})"
+    fit_scale = f"min({width}/iw,{height}/ih)"
+    foreground_w = f"max(2,trunc(iw*{fit_scale}*{size_factor}))"
+    foreground_h = f"max(2,trunc(ih*{fit_scale}*{size_factor}))"
+    if phase == 1:
+        overlay_x = f"(W-w)*{pan:.6f}*{p_n}"
+    elif phase == 3:
+        overlay_x = f"(W-w)*{pan:.6f}*(1-{p_n})"
+    else:
+        overlay_x = "(W-w)/2"
+    return (
+        f"[{input_index}:v]split=2[{label}bgsrc][{label}fgsrc];"
+        f"[{label}bgsrc]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={bg_w}:{bg_h},boxblur={max(8, round(min(width, height) * 0.025))}:2,"
+        "eq=brightness=-0.15:saturation=0.85,format=yuv444p,"
+        f"zoompan=z='1':x='{bg_x}':y='(ih-oh)*0.5':d={render_frames}:s={width}x{height}:fps={fps},"
+        f"setsar=1,format=yuv444p[{label}bg];"
+        f"[{label}fgsrc]loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB),format=yuv444p,"
+        f"scale=w='{foreground_w}':h='{foreground_h}':eval=frame:flags=lanczos,setsar=1,"
+        f"trim=end_frame={render_frames},setpts=PTS-STARTPTS[{label}fg];"
+        f"[{label}bg][{label}fg]overlay=x='{overlay_x}':y='(H-h)/2':eval=frame:shortest=1:format=auto,"
+        f"trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv444p"
     )
 
 
@@ -1897,19 +1964,35 @@ def _build_filter_graph(
                 graph.append(visual)
             else:
                 motion = segment.motion_index if segment.motion_index is not None else index - 1
-                zoompan = _zoompan_filter(
-                    motion_index=motion,
-                    render_frames=render_frames,
-                    motion_frames=visual_duration_frames,
-                    width=width,
-                    height=height,
-                    fps=fps,
-                    zoom=config.ken_burns_zoom,
-                    pan=config.ken_burns_pan,
-                    supersample=config.ken_burns_supersample,
-                    crop_vertical_bias=config.crop_vertical_bias,
-                )
-                scene_filters = [zoompan]
+                if config.landscape_fit == "blur":
+                    motion_filter = _blur_motion_filter(
+                        motion_index=motion,
+                        render_frames=render_frames,
+                        motion_frames=visual_duration_frames,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        zoom=config.ken_burns_zoom,
+                        pan=config.ken_burns_pan,
+                        input_index=primary,
+                        label=f"motion{index}_",
+                    )
+                    source_prefix = ""
+                else:
+                    motion_filter = _zoompan_filter(
+                        motion_index=motion,
+                        render_frames=render_frames,
+                        motion_frames=visual_duration_frames,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        zoom=config.ken_burns_zoom,
+                        pan=config.ken_burns_pan,
+                        supersample=config.ken_burns_supersample,
+                        crop_vertical_bias=config.crop_vertical_bias,
+                    )
+                    source_prefix = f"[{primary}:v]"
+                scene_filters = [motion_filter]
                 scene_duration_s = visual_duration_frames / fps
                 is_first_scene = motion == 0
                 is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
@@ -1928,7 +2011,7 @@ def _build_filter_graph(
                         f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
                     )
                 graph.append(
-                    f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={render_frames},"
+                    f"{source_prefix}{','.join(scene_filters)},trim=end_frame={render_frames},"
                     f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
                 )
                 if len(indexes) > 1:
@@ -2320,8 +2403,18 @@ def _prepare_assets(
                 crop_vertical_bias=config.crop_vertical_bias,
                 landscape_fit=config.landscape_fit,
             )
-            frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.jpg"
-            frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
+            if config.landscape_fit == "blur":
+                source_image = _open_oriented_image(segment.scene.image_path)
+                try:
+                    motion_source = ImageOps.contain(source_image, (width, height), method=Image.Resampling.LANCZOS)
+                    frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.png"
+                    motion_source.save(frame_path, format="PNG", optimize=False)
+                    motion_source.close()
+                finally:
+                    source_image.close()
+            else:
+                frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.jpg"
+                frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
             caption_path = None
             if segment.scene.caption.strip() and config.narration_mode != "voiceover":
                 caption_path = temporary_dir / f"segment-{index:03d}-caption.png"
