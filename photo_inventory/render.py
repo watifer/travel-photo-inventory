@@ -8,6 +8,7 @@ requested output path.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -62,14 +63,17 @@ class RenderProfile:
 @dataclass(frozen=True)
 class RenderConfig:
     portrait_background: str = "blur"
+    landscape_fit: str = "fill"
     caption_style: str = "cinema"
     font_path: str | None = None
     subtitle: str | None = None
     year: str | None = None
     transition_s: float = 1.0
     transitions: tuple[str, ...] = ("fade", "smoothleft", "fade", "smoothright")
-    ken_burns_zoom: float = 0.10
-    ken_burns_pan: float = 0.40
+    ken_burns_zoom: float = 0.15
+    ken_burns_pan: float | None = None
+    ken_burns_zoom_scale: float = 1.0
+    ken_burns_pan_scale: float = 1.0
     ken_burns_supersample: int = 2
     crop_vertical_bias: float = 0.38
     credits_scroll_px_per_s: float = 70.0
@@ -102,6 +106,10 @@ class RenderConfig:
     parallel_batches: int = 0
     video_encoder: str = "libx264"
     profiles: dict[str, RenderProfile] | None = None
+
+    def __post_init__(self) -> None:
+        if self.ken_burns_pan is None:
+            object.__setattr__(self, "ken_burns_pan", 0.95 if self.landscape_fit == "fill" else 0.60)
 
 
 @dataclass(frozen=True)
@@ -201,6 +209,7 @@ class RenderPlan:
     total_frames: int
     credits_line_count: int
     total_scene_count: int | None = None
+    total_motion_count: int | None = None
 
     @property
     def duration_s(self) -> float:
@@ -341,6 +350,9 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     portrait_background = _config_text(section, "portrait_background", "blur")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
+    landscape_fit = _config_text(section, "landscape_fit", "fill")
+    if landscape_fit not in {"blur", "fill"}:
+        raise RenderError("landscape_fit musi mieć wartość `blur` albo `fill`.")
     caption_style = _config_text(section, "caption_style", "cinema")
     if caption_style not in {"shadow", "box", "cinema", "adaptive"}:
         raise RenderError("caption_style musi mieć wartość `shadow`, `box`, `cinema` albo `adaptive`.")
@@ -349,8 +361,11 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     year = _config_text(section, "year")
     transition_s = _config_float(section, "transition_s", 1.0, 0.1, 3.0)
     transitions = _config_transitions(section)
-    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.10, 0.0, 0.5)
-    ken_burns_pan = _config_float(section, "ken_burns_pan", 0.40, 0.0, 1.0)
+    ken_burns_zoom = _config_float(section, "ken_burns_zoom", 0.15, 0.0, 0.5)
+    default_pan = 0.95 if landscape_fit == "fill" else 0.60
+    ken_burns_pan = _config_float(section, "ken_burns_pan", default_pan, 0.0, 1.0)
+    ken_burns_zoom_scale = _config_float(section, "ken_burns_zoom_scale", 1.0, 0.25, 2.0)
+    ken_burns_pan_scale = _config_float(section, "ken_burns_pan_scale", 1.0, 0.25, 2.0)
     ken_burns_supersample = _config_int(section, "ken_burns_supersample", 2, 1, 3)
     crop_vertical_bias = _config_float(section, "crop_vertical_bias", 0.38, 0.0, 1.0)
     credits_scroll_px_per_s = _config_float(section, "credits_scroll_px_per_s", 70.0, 30.0, 500.0)
@@ -398,6 +413,7 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     include_credits = _config_bool(section, "include_credits", True)
     config = RenderConfig(
         portrait_background=portrait_background,
+        landscape_fit=landscape_fit,
         caption_style=caption_style,
         font_path=font_path,
         subtitle=subtitle,
@@ -406,6 +422,8 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
         transitions=transitions,
         ken_burns_zoom=ken_burns_zoom,
         ken_burns_pan=ken_burns_pan,
+        ken_burns_zoom_scale=ken_burns_zoom_scale,
+        ken_burns_pan_scale=ken_burns_pan_scale,
         ken_burns_supersample=ken_burns_supersample,
         crop_vertical_bias=crop_vertical_bias,
         credits_scroll_px_per_s=credits_scroll_px_per_s,
@@ -718,23 +736,61 @@ def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: i
     return result
 
 
+def prepared_frame_cache_key(
+    image_path: Path,
+    width: int,
+    height: int,
+    *,
+    landscape_fit: str = "fill",
+    portrait_background: str = "blur",
+    crop_vertical_bias: float = 0.38,
+    ken_burns_zoom: float = 0.15,
+    ken_burns_pan: float = 0.95,
+    ken_burns_supersample: int = 2,
+) -> str:
+    """Fingerprint source and every option that can change prepared motion frames."""
+    try:
+        source_stat = image_path.stat()
+    except OSError as exc:
+        raise RenderError(f"Nie można odczytać zdjęcia {image_path.name}.") from exc
+    key_data = {
+        "schema": 2,
+        "source": str(image_path.resolve()),
+        "size": source_stat.st_size,
+        "mtime_ns": source_stat.st_mtime_ns,
+        "width": width,
+        "height": height,
+        "landscape_fit": landscape_fit,
+        "portrait_background": portrait_background,
+        "crop_vertical_bias": float(crop_vertical_bias),
+        "ken_burns_zoom": float(ken_burns_zoom),
+        "ken_burns_pan": float(ken_burns_pan),
+        "ken_burns_supersample": int(ken_burns_supersample),
+    }
+    serialized = json.dumps(key_data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 def prepare_scene_frame(
     image_path: Path, width: int, height: int, portrait_background: str = "blur",
-    crop_vertical_bias: float = 0.38,
+    crop_vertical_bias: float = 0.38, landscape_fit: str = "fill",
 ) -> Image.Image:
-    """Orient via EXIF, then prepare a 16:9 Pillow frame without editing source."""
+    """Orient via EXIF and compose a 16:9 frame with full-image fit or legacy fill."""
     if isinstance(crop_vertical_bias, bool) or not isinstance(crop_vertical_bias, (int, float)) or not math.isfinite(float(crop_vertical_bias)) or not 0.0 <= float(crop_vertical_bias) <= 1.0:
         raise RenderError("crop_vertical_bias musi mieścić się w zakresie 0.0–1.0.")
     if portrait_background not in {"blur", "black"}:
         raise RenderError("portrait_background musi mieć wartość `blur` albo `black`.")
+    if landscape_fit not in {"blur", "fill"}:
+        raise RenderError("landscape_fit musi mieć wartość `blur` albo `fill`.")
     oriented = _open_oriented_image(image_path)
     try:
-        if oriented.height <= oriented.width:
+        if landscape_fit == "fill" and oriented.height <= oriented.width:
             return ImageOps.fit(
                 oriented, (width, height), method=Image.Resampling.LANCZOS,
                 centering=(0.5, float(crop_vertical_bias)),
             )
-        if portrait_background == "black":
+        use_blurred_background = landscape_fit == "blur" or portrait_background == "blur"
+        if not use_blurred_background:
             canvas = Image.new("RGB", (width, height), (0, 0, 0))
         else:
             background = ImageOps.fit(oriented, (width, height), method=Image.Resampling.LANCZOS)
@@ -743,6 +799,7 @@ def prepare_scene_frame(
             canvas = background
         foreground = ImageOps.contain(oriented, (width, height), method=Image.Resampling.LANCZOS)
         canvas.paste(foreground, ((width - foreground.width) // 2, (height - foreground.height) // 2))
+        foreground.close()
         return canvas
     finally:
         oriented.close()
@@ -1208,15 +1265,17 @@ def build_timeline_plan(
     transitions: list[TimelineTransition] = []
     start_frame = 0
     motion_index = 0
+    total_motion_count = sum(scene is not None and scene.scene_type == "photo" for _label, kind, _duration, scene in specs if kind == "scene")
     for index, (label, kind, duration_frames, scene) in enumerate(specs):
         input_frames = duration_frames + transition_frames if index < len(specs) - 1 else duration_frames
+        is_photo_motion = kind == "scene" and scene is not None and scene.scene_type == "photo"
         segments.append(
             TimelineSegment(
                 label, kind, start_frame, duration_frames, input_frames, scene,
-                motion_index if kind == "scene" else None,
+                motion_index if is_photo_motion else None,
             )
         )
-        if kind == "scene":
+        if is_photo_motion:
             motion_index += 1
         start_frame += duration_frames
         if index < len(specs) - 1:
@@ -1234,6 +1293,7 @@ def build_timeline_plan(
         total_frames=total_frames,
         credits_line_count=credits_line_count if config.include_credits else 0,
         total_scene_count=len(scenes),
+        total_motion_count=total_motion_count,
     )
 
 
@@ -1368,6 +1428,7 @@ def _build_render_batch(plan: RenderPlan, start: int, stop: int) -> RenderBatch:
         total_frames=total_frames,
         credits_line_count=credits_line_count,
         total_scene_count=plan.total_scene_count or plan.scene_count,
+        total_motion_count=plan.total_motion_count,
     )
     return RenderBatch(start, stop, batch_plan, tuple(source_indexes))
 
@@ -1403,6 +1464,7 @@ def _combine_batch_plans(
         total_frames=source_plan.total_frames,
         credits_line_count=source_plan.credits_line_count,
         total_scene_count=source_plan.total_scene_count or source_plan.scene_count,
+        total_motion_count=source_plan.total_motion_count,
     )
     if sum(segment.input_frames for segment in segments) - combined.transition_frames * len(transitions) != combined.total_frames:
         raise RenderError("Błąd wewnętrzny kompensacji czasu przy łączeniu paczek.")
@@ -1711,6 +1773,13 @@ def _build_music_filter_graph(
     return graph
 
 
+def _motion_ease(frame_expression: str, motion_frames: int) -> str:
+    """Symmetric cubic ease-in/out, clamped at the last pre-xfade frame."""
+    denominator = max(1, int(motion_frames) - 1)
+    linear = f"min(1,max(0,{frame_expression}/{denominator}))"
+    return f"({linear})*({linear})*(3-2*({linear}))"
+
+
 def _zoompan_filter(
     *,
     motion_index: int,
@@ -1723,32 +1792,98 @@ def _zoompan_filter(
     pan: float,
     supersample: int,
     crop_vertical_bias: float,
+    zoom_scale: float = 1.0,
+    pan_scale: float = 1.0,
 ) -> str:
-    """Build a Ken Burns filter whose coordinates and progress match zoompan's input frame."""
-    frames = max(1, int(motion_frames) - 1)
-    progress = f"min(1,on/{frames})"
-    direction = motion_index % 4
-    zoom_progress = progress if motion_index % 2 == 0 else f"(1-{progress})"
-    zoom_expr = f"1+{zoom:.6f}*{zoom_progress}"
+    """Full-frame fill motion; easing reaches its target on the final pre-xfade frame."""
+    progress = "1" if int(motion_frames) <= 1 else _motion_ease("on", motion_frames)
+    phase = motion_index % 4
+    z0 = max(0.0, float(zoom))
+    pan = max(0.0, min(1.0, float(pan)))
+    if phase in {0, 2}:
+        zoom_amplitude = min(z0 * float(zoom_scale), max(z0, 0.30))
+        zoom_progress = f"(1-{progress})" if phase == 0 else progress
+        zoom_expr = f"1+{zoom_amplitude:.6f}*{zoom_progress}"
+        x_expr = "(iw-iw/zoom)*0.5"
+    else:
+        raw_travel = pan * float(pan_scale)
+        if raw_travel <= 1.0:
+            travel_fraction = raw_travel
+            pan_zoom = z0
+        else:
+            travel_fraction = 1.0
+            pan_zoom = min(z0 * raw_travel, max(z0, 0.20))
+        zoom_expr = f"1+{pan_zoom:.6f}"
+        x_progress = progress if phase == 1 else f"(1-{progress})"
+        x_expr = f"(iw-iw/zoom)*{travel_fraction:.6f}*{x_progress}"
+    y_expr = f"(ih-ih/zoom)*{crop_vertical_bias:.6f}"
     scale = max(1, min(int(supersample), 7680 // width))
     source_width, source_height = width * scale, height * scale
-    if direction in {0, 1}:
-        start = 0.5 - pan / 2 if direction == 0 else 0.5 + pan / 2
-        delta = pan if direction == 0 else -pan
-        x_expr = f"(iw-iw/zoom)*({start:.6f}{delta:+.6f}*{progress})"
-        y_expr = f"(ih-ih/zoom)*{crop_vertical_bias:.6f}"
-    else:
-        x_expr = "(iw-iw/zoom)*0.5"
-        y_min = max(0.0, crop_vertical_bias - pan / 2)
-        y_max = min(1.0, crop_vertical_bias + pan / 2)
-        start = y_min if direction == 2 else y_max
-        delta = y_max - y_min if direction == 2 else y_min - y_max
-        y_expr = f"(ih-ih/zoom)*({start:.6f}{delta:+.6f}*{progress})"
     return (
-        f"setpts=PTS-STARTPTS,scale={source_width}:{source_height}:flags=lanczos:in_range=full:out_range=tv,"
+        f"setpts=PTS-STARTPTS,format=yuv444p,scale={source_width}:{source_height}:flags=lanczos,"
         f"zoompan=z='{zoom_expr}':x='{x_expr}':y='{y_expr}':"
         f"d={render_frames}:s={width}x{height}:fps={fps},"
-        f"settb=1/{fps},setsar=1,format=yuv420p"
+        f"settb=1/{fps},setsar=1,format=yuv444p"
+    )
+
+
+def _blur_motion_filter(
+    *,
+    motion_index: int,
+    render_frames: int,
+    motion_frames: int,
+    width: int,
+    height: int,
+    fps: int,
+    zoom: float,
+    pan: float,
+    input_index: int,
+    label: str,
+) -> str:
+    """Animate a contained sharp layer over a gently drifting, blurred source background."""
+    phase = motion_index % 4
+    zoom = min(0.09, max(0.0, float(zoom)))
+    pan = max(0.0, min(1.0, float(pan)))
+    p_on = _motion_ease("on", motion_frames)
+    p_n = _motion_ease("n", motion_frames)
+    if phase == 0:  # zoom-out, from full fit to the safe inset
+        size_factor = f"(1-{zoom:.6f}*{p_n})"
+        bg_start, bg_delta = 0.47, 0.06
+    elif phase == 1:  # pan L→R
+        size_factor = f"(1-{zoom * 0.35:.6f})"
+        bg_start, bg_delta = 0.41, 0.18
+    elif phase == 2:  # zoom-in, from safe inset back to full fit
+        size_factor = f"(1-{zoom:.6f}*(1-{p_n}))"
+        bg_start, bg_delta = 0.53, -0.06
+    else:  # pan R→L
+        size_factor = f"(1-{zoom * 0.35:.6f})"
+        bg_start, bg_delta = 0.59, -0.18
+    parallax_strength = min(1.0, max(0.0, zoom / 0.09 if phase in {0, 2} else pan))
+    bg_delta *= parallax_strength
+    bg_w = math.ceil(width * 1.08)
+    bg_h = math.ceil(height * 1.08)
+    bg_x = f"(iw-ow)*({bg_start:.6f}{bg_delta:+.6f}*{p_on})"
+    fit_scale = f"min({width}/iw,{height}/ih)"
+    foreground_w = f"max(2,trunc(iw*{fit_scale}*{size_factor}))"
+    foreground_h = f"max(2,trunc(ih*{fit_scale}*{size_factor}))"
+    if phase == 1:
+        overlay_x = f"(W-w)*{pan:.6f}*{p_n}"
+    elif phase == 3:
+        overlay_x = f"(W-w)*{pan:.6f}*(1-{p_n})"
+    else:
+        overlay_x = "(W-w)/2"
+    return (
+        f"[{input_index}:v]split=2[{label}bgsrc][{label}fgsrc];"
+        f"[{label}bgsrc]scale={bg_w}:{bg_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={bg_w}:{bg_h},boxblur={max(8, round(min(width, height) * 0.025))}:2,"
+        "eq=brightness=-0.15:saturation=0.85,format=yuv444p,"
+        f"zoompan=z='1':x='{bg_x}':y='(ih-oh)*0.5':d={render_frames}:s={width}x{height}:fps={fps},"
+        f"setsar=1,format=yuv444p[{label}bg];"
+        f"[{label}fgsrc]loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB),format=yuv444p,"
+        f"scale=w='{foreground_w}':h='{foreground_h}':eval=frame:flags=lanczos,setsar=1,"
+        f"trim=end_frame={render_frames},setpts=PTS-STARTPTS[{label}fg];"
+        f"[{label}bg][{label}fg]overlay=x='{overlay_x}':y='(H-h)/2':eval=frame:shortest=1:format=auto,"
+        f"trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv444p"
     )
 
 
@@ -1813,8 +1948,8 @@ def _build_filter_graph(
             if scene.scene_type == "title_card":
                 scene_duration_s = visual_duration_frames / fps
                 scene_filters = [f"[{primary}:v]scale={width}:{height}:flags=lanczos,setpts=PTS-STARTPTS,fps=fps={fps},trim=end_frame={render_frames}"]
-                is_first_scene = segment.motion_index == 0
-                is_last_scene = segment.motion_index == (plan.total_scene_count or plan.scene_count) - 1
+                is_first_scene = scene.scene_order == 1
+                is_last_scene = scene.scene_order == (plan.total_scene_count or plan.scene_count)
                 fade_in = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
                 fade_out = min(config.last_scene_fade_out_s, max(0.0, scene_duration_s - fade_in)) if is_last_scene else 0.0
                 if fade_in > 0:
@@ -1851,23 +1986,12 @@ def _build_filter_graph(
                 )
                 graph.append(visual)
             else:
-                motion = segment.motion_index if segment.motion_index is not None else index - 1
-                zoompan = _zoompan_filter(
-                    motion_index=motion,
-                    render_frames=render_frames,
-                    motion_frames=visual_duration_frames,
-                    width=width,
-                    height=height,
-                    fps=fps,
-                    zoom=config.ken_burns_zoom,
-                    pan=config.ken_burns_pan,
-                    supersample=config.ken_burns_supersample,
-                    crop_vertical_bias=config.crop_vertical_bias,
-                )
-                scene_filters = [zoompan]
+                if segment.motion_index is None:
+                    raise RenderError("Scena zdjęciowa nie ma globalnego indeksu ruchu Ken Burns.")
+                motion = segment.motion_index
                 scene_duration_s = visual_duration_frames / fps
-                is_first_scene = motion == 0
-                is_last_scene = motion == (plan.total_scene_count or plan.scene_count) - 1
+                is_first_scene = scene.scene_order == 1
+                is_last_scene = scene.scene_order == (plan.total_scene_count or plan.scene_count)
                 fade_out_end_s = scene_duration_s
                 if is_first_scene and is_last_scene:
                     first_fade = min(config.first_scene_fade_in_s, scene_duration_s)
@@ -1875,6 +1999,42 @@ def _build_filter_graph(
                 else:
                     first_fade = min(config.first_scene_fade_in_s, scene_duration_s) if is_first_scene else 0.0
                     last_fade = min(config.last_scene_fade_out_s, fade_out_end_s) if is_last_scene else 0.0
+                motion_frames = visual_duration_frames
+                has_outgoing_xfade = any(item.after_label == segment.label for item in plan.transitions)
+                if config.landscape_fit == "fill" and is_last_scene and not has_outgoing_xfade and last_fade > 0:
+                    fade_start_s = max(0.0, fade_out_end_s - last_fade)
+                    motion_frames = max(1, min(visual_duration_frames, int(round(fade_start_s * fps))))
+                if config.landscape_fit == "blur":
+                    motion_filter = _blur_motion_filter(
+                        motion_index=motion,
+                        render_frames=render_frames,
+                        motion_frames=visual_duration_frames,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        zoom=config.ken_burns_zoom,
+                        pan=config.ken_burns_pan,
+                        input_index=primary,
+                        label=f"motion{index}_",
+                    )
+                    source_prefix = ""
+                else:
+                    motion_filter = _zoompan_filter(
+                        motion_index=motion,
+                        render_frames=render_frames,
+                        motion_frames=motion_frames,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        zoom=config.ken_burns_zoom,
+                        pan=config.ken_burns_pan,
+                        supersample=config.ken_burns_supersample,
+                        crop_vertical_bias=config.crop_vertical_bias,
+                        zoom_scale=config.ken_burns_zoom_scale,
+                        pan_scale=config.ken_burns_pan_scale,
+                    )
+                    source_prefix = f"[{primary}:v]"
+                scene_filters = [motion_filter]
                 if first_fade > 0:
                     scene_filters.append(f"fade=t=in:st=0:d={first_fade:.6f}:color=black")
                 if last_fade > 0:
@@ -1883,7 +2043,7 @@ def _build_filter_graph(
                         f"fade=t=out:st={fade_out_start:.6f}:d={last_fade:.6f}:color=black"
                     )
                 graph.append(
-                    f"[{primary}:v]{','.join(scene_filters)},trim=end_frame={render_frames},"
+                    f"{source_prefix}{','.join(scene_filters)},trim=end_frame={render_frames},"
                     f"setsar=1,format=yuv420p,{color_metadata}[base{index}]"
                 )
                 if len(indexes) > 1:
@@ -2261,12 +2421,32 @@ def _prepare_assets(
             if segment.scene.scene_type == "video":
                 assets.append(SegmentAsset(segment.scene.image_path, is_video=True))
                 continue
+            cache_key = prepared_frame_cache_key(
+                segment.scene.image_path, width, height,
+                landscape_fit=config.landscape_fit,
+                portrait_background=config.portrait_background,
+                crop_vertical_bias=config.crop_vertical_bias,
+                ken_burns_zoom=config.ken_burns_zoom,
+                ken_burns_pan=config.ken_burns_pan,
+                ken_burns_supersample=config.ken_burns_supersample,
+            )
             frame = prepare_scene_frame(
                 segment.scene.image_path, width, height, config.portrait_background,
                 crop_vertical_bias=config.crop_vertical_bias,
+                landscape_fit=config.landscape_fit,
             )
-            frame_path = temporary_dir / f"segment-{index:03d}-photo.jpg"
-            frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
+            if config.landscape_fit == "blur":
+                source_image = _open_oriented_image(segment.scene.image_path)
+                try:
+                    motion_source = ImageOps.contain(source_image, (width, height), method=Image.Resampling.LANCZOS)
+                    frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.png"
+                    motion_source.save(frame_path, format="PNG", optimize=False)
+                    motion_source.close()
+                finally:
+                    source_image.close()
+            else:
+                frame_path = temporary_dir / f"segment-{index:03d}-photo-{cache_key[:12]}.jpg"
+                frame.save(frame_path, format="JPEG", quality=95, subsampling=0, optimize=False)
             caption_path = None
             if segment.scene.caption.strip() and config.narration_mode != "voiceover":
                 caption_path = temporary_dir / f"segment-{index:03d}-caption.png"

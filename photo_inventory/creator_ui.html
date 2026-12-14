@@ -1031,6 +1031,13 @@
                 </select>
               </div>
               <div class="field">
+                <label>Kadrowanie zdjęć poziomych</label
+                ><select id="landscapeFit">
+                  <option value="blur">Całe zdjęcie na rozmytym tle</option>
+                  <option value="fill" selected>Wypełnij kadr (przycinaj)</option>
+                </select>
+              </div>
+              <div class="field">
                 <label>Pionowe zdjęcia</label
                 ><select id="portrait">
                   <option value="blur" selected>Rozmyte tło</option>
@@ -1239,7 +1246,7 @@
                     </select>
                   </div>
                 </div>
-                <p class="help">Napisy na zdjęciach zostaną ukryte. Kadry automatycznie wydłużą się tak, aby lektor zdążył skończyć z zapasem co najmniej 0,5 s przed kolejnym przejściem.</p>
+                <p class="help" id="voiceoverMarginHelp">Napisy na zdjęciach zostaną ukryte. Kadry automatycznie wydłużą się tak, aby lektor zdążył skończyć z zapasem co najmniej 1,5 s przed kolejnym przejściem.</p>
                 <div class="row">
                   <button type="button" class="btn secondary" id="previewVoice">Odsłuchaj próbkę</button>
                   <audio id="voicePreviewAudio" controls class="hidden"></audio>
@@ -1415,7 +1422,10 @@
     </div>
     <script>
       const TOKEN = __TOKEN__;
-      let project = null,
+      const creatorDefaults = { landscapeFit: "fill", tailMarginS: 1.5 };
+      let creatorDefaultsReady = Promise.resolve(),
+        landscapeFitTouched = false,
+        project = null,
         aiVideoOptionTouched = false,
         selectedConcept = null,
         modelsJob = null,
@@ -2039,6 +2049,7 @@
           credit_other: $("creditOther").value.trim(),
           transitions: $("transitions").value,
           motion: $("motion").value,
+          landscape_fit: $("landscapeFit").value,
           portrait_background: $("portrait").value,
           caption_style: $("captionStyle").value,
           video_encoder: $("videoEncoder").value,
@@ -2081,6 +2092,7 @@
         $("maxScenes").value = s.max_scenes || 35;
         $("transitions").value = s.transitions || "mixed";
         $("motion").value = s.motion || "standard";
+        $("landscapeFit").value = s.landscape_fit || creatorDefaults.landscapeFit;
         $("portrait").value = s.portrait_background || "blur";
         $("captionStyle").value = s.caption_style || "cinema";
         $("videoEncoder").value = s.video_encoder || "auto";
@@ -2296,7 +2308,8 @@
           }
         }, { unlockProjectOnFailure: true });
       }
-      $("newBtn").onclick = () => {
+      $("newBtn").onclick = async () => {
+        await creatorDefaultsReady;
         clearProjectDraft(project?.project_id); project = null;
         allPhotos = [];
         $("aiVideoOptionField").classList.add("hidden");
@@ -2331,6 +2344,8 @@
         $("ordering").dispatchEvent(new Event("change"));
         $("transitions").value = "mixed";
         $("motion").value = "standard";
+        landscapeFitTouched = false;
+        $("landscapeFit").value = creatorDefaults.landscapeFit;
         $("portrait").value = "blur";
         $("captionStyle").value = "cinema";
         $("videoEncoder").value = "auto";
@@ -2417,9 +2432,34 @@
         }
       }
       async function flushSave() { return saveState(); }
+      function refreshVoiceoverMarginHelp() {
+        const value = Number(creatorDefaults.tailMarginS);
+        const formatted = (Number.isFinite(value) ? value : 1.5).toLocaleString("pl-PL", {
+          maximumFractionDigits: 2,
+        });
+        $("voiceoverMarginHelp").textContent =
+          `Napisy na zdjęciach zostaną ukryte. Kadry automatycznie wydłużą się tak, aby lektor zdążył skończyć z zapasem co najmniej ${formatted} s przed kolejnym przejściem.`;
+      }
+      async function loadCreatorDefaults() {
+        try {
+          const settings = await api("/api/settings", null, "GET");
+          if (["blur", "fill"].includes(settings.landscape_fit_default)) {
+            creatorDefaults.landscapeFit = settings.landscape_fit_default;
+            if (!project && !landscapeFitTouched)
+              $("landscapeFit").value = creatorDefaults.landscapeFit;
+          }
+          if (Number.isFinite(Number(settings.tts_tail_margin_s)))
+            creatorDefaults.tailMarginS = Number(settings.tts_tail_margin_s);
+        } catch {
+          // Keep the documented fill and TTS defaults if local config is unreadable.
+        }
+        refreshVoiceoverMarginHelp();
+      }
+      $("landscapeFit").addEventListener("change", () => { landscapeFitTouched = true; });
       function refreshNarrationControls() {
         const voiceMode = $("narrationMode").value === "voiceover";
         $("voiceoverOptions").classList.toggle("hidden", !voiceMode);
+        refreshVoiceoverMarginHelp();
       }
       $("narrationMode").onchange = refreshNarrationControls;
       $("previewVoice").onclick = async () => {
@@ -2497,6 +2537,7 @@
         if (await persistProjectSettings()) setStep(2);
       };
       $("createBtn").onclick = async () => {
+        await creatorDefaultsReady;
         const state = formState();
         if (!state.source_dir) {
           $("createStatus").textContent =
@@ -4310,6 +4351,7 @@
         }
       };
       $("landing").classList.remove("hidden");
+      creatorDefaultsReady = loadCreatorDefaults();
       refreshProjects().catch(humanError);
     </script>
   </body>
