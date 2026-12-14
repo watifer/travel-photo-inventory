@@ -127,6 +127,7 @@ class RenderScene:
     clip_end_s: float = 0.0
     video_audio: str = "muted"
     has_audio: bool = False
+    preserve_full_frame: bool = False
 
     @property
     def orientation(self) -> str:
@@ -594,10 +595,12 @@ def _load_project(
             raise RenderError(f"Nieobsługiwany scene_type w scenie {order}.")
         cleaned = dict(scene)
         if scene_type == "title_card":
+            cleaned.pop("preserve_full_frame", None)
             if photo_id is not None:
                 raise RenderError("Plansza title_card musi mieć photo_id: null.")
             maximum_duration = 120.0
         elif scene_type == "video":
+            cleaned.pop("preserve_full_frame", None)
             media = by_id.get(photo_id)
             if media is None or media.get("media_type", "photo") != "video":
                 raise RenderError(f"Scena wideo {order} nie wskazuje klipu wideo z manifestu.")
@@ -631,6 +634,10 @@ def _load_project(
             if not isinstance(photo_id, str) or photo_id in seen_photo_scenes:
                 raise RenderError(f"Storyboard zawiera powtórzone photo_id zdjęcia: {photo_id!r}.")
             seen_photo_scenes.add(photo_id)
+            if scene.get("preserve_full_frame") is True:
+                cleaned["preserve_full_frame"] = True
+            else:
+                cleaned.pop("preserve_full_frame", None)
             maximum_duration = 120.0
         if not isinstance(caption, str) or len(caption.strip()) > 500:
             raise RenderError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
@@ -736,6 +743,24 @@ def wrap_text(text: str, font: ImageFont.ImageFont, max_width: int, max_lines: i
     return result
 
 
+def crop_eligibility_and_bands(width: int, height: int, crop_vertical_bias: float = 0.38) -> dict[str, Any]:
+    """Return the 16:9 crop eligibility and the source-image crop bands (percent)."""
+    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int) or width < 1 or height < 1:
+        return {"crop_eligible": False, "top_crop_percent": 0.0, "bottom_crop_percent": 0.0, "crop_vertical_bias": float(crop_vertical_bias) if isinstance(crop_vertical_bias, (int, float)) and not isinstance(crop_vertical_bias, bool) else 0.38}
+    if isinstance(crop_vertical_bias, bool) or not isinstance(crop_vertical_bias, (int, float)) or not math.isfinite(float(crop_vertical_bias)) or not 0.0 <= float(crop_vertical_bias) <= 1.0:
+        raise RenderError("crop_vertical_bias musi mieścić się w zakresie 0.0–1.0.")
+    bias = float(crop_vertical_bias)
+    eligible = width > height and width / height < (16 / 9) - 0.03
+    if not eligible:
+        top = bottom = 0.0
+    else:
+        f_keep = (width / height) / (16 / 9)
+        f_crop = max(0.0, 1.0 - f_keep)
+        top = f_crop * bias * 100.0
+        bottom = f_crop * (1.0 - bias) * 100.0
+    return {"crop_eligible": eligible, "top_crop_percent": top, "bottom_crop_percent": bottom, "crop_vertical_bias": bias}
+
+
 def prepared_frame_cache_key(
     image_path: Path,
     width: int,
@@ -744,6 +769,7 @@ def prepared_frame_cache_key(
     landscape_fit: str = "fill",
     portrait_background: str = "blur",
     crop_vertical_bias: float = 0.38,
+    preserve_full_frame: bool = False,
     ken_burns_zoom: float = 0.15,
     ken_burns_pan: float = 0.95,
     ken_burns_supersample: int = 2,
@@ -754,7 +780,11 @@ def prepared_frame_cache_key(
     except OSError as exc:
         raise RenderError(f"Nie można odczytać zdjęcia {image_path.name}.") from exc
     key_data = {
-        "schema": 2,
+        "schema": 3,
+        "preserve_full_frame": bool(preserve_full_frame),
+        "preserve_background_blur_ratio": 0.025,
+        "preserve_background_blur_min_px": 8,
+        "preserve_background_brightness": 0.55,
         "source": str(image_path.resolve()),
         "size": source_stat.st_size,
         "mtime_ns": source_stat.st_mtime_ns,
@@ -774,6 +804,7 @@ def prepared_frame_cache_key(
 def prepare_scene_frame(
     image_path: Path, width: int, height: int, portrait_background: str = "blur",
     crop_vertical_bias: float = 0.38, landscape_fit: str = "fill",
+    preserve_full_frame: bool = False,
 ) -> Image.Image:
     """Orient via EXIF and compose a 16:9 frame with full-image fit or legacy fill."""
     if isinstance(crop_vertical_bias, bool) or not isinstance(crop_vertical_bias, (int, float)) or not math.isfinite(float(crop_vertical_bias)) or not 0.0 <= float(crop_vertical_bias) <= 1.0:
@@ -784,6 +815,17 @@ def prepare_scene_frame(
         raise RenderError("landscape_fit musi mieć wartość `blur` albo `fill`.")
     oriented = _open_oriented_image(image_path)
     try:
+        eligible = crop_eligibility_and_bands(oriented.width, oriented.height, crop_vertical_bias)["crop_eligible"]
+        if landscape_fit == "fill" and preserve_full_frame and eligible:
+            background = ImageOps.fit(oriented, (width, height), method=Image.Resampling.LANCZOS)
+            background = background.filter(ImageFilter.GaussianBlur(radius=max(8, round(min(width, height) * 0.025))))
+            background = ImageEnhance.Brightness(background).enhance(0.55)
+            foreground = ImageOps.contain(oriented, (width, height), method=Image.Resampling.LANCZOS)
+            try:
+                background.paste(foreground, ((width - foreground.width) // 2, (height - foreground.height) // 2))
+                return background
+            finally:
+                foreground.close()
         if landscape_fit == "fill" and oriented.height <= oriented.width:
             return ImageOps.fit(
                 oriented, (width, height), method=Image.Resampling.LANCZOS,
@@ -1614,6 +1656,7 @@ def _inspect_scenes(
                 scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption=scene["caption"],
                 duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
                 image_width=width, image_height=height, scene_type="photo",
+                preserve_full_frame=scene.get("preserve_full_frame") is True and crop_eligibility_and_bands(width, height)["crop_eligible"],
             ))
     return checked
 
@@ -2004,7 +2047,11 @@ def _build_filter_graph(
                 if config.landscape_fit == "fill" and is_last_scene and not has_outgoing_xfade and last_fade > 0:
                     fade_start_s = max(0.0, fade_out_end_s - last_fade)
                     motion_frames = max(1, min(visual_duration_frames, int(round(fade_start_s * fps))))
-                if config.landscape_fit == "blur":
+                if segment.scene.preserve_full_frame and config.landscape_fit == "fill":
+                    # The prepared asset already is the composed 16:9 frame; keep it static.
+                    motion_filter = f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps},setsar=1"
+                    source_prefix = f"[{primary}:v]"
+                elif config.landscape_fit == "blur":
                     motion_filter = _blur_motion_filter(
                         motion_index=motion,
                         render_frames=render_frames,
@@ -2429,11 +2476,13 @@ def _prepare_assets(
                 ken_burns_zoom=config.ken_burns_zoom,
                 ken_burns_pan=config.ken_burns_pan,
                 ken_burns_supersample=config.ken_burns_supersample,
+                preserve_full_frame=segment.scene.preserve_full_frame and config.landscape_fit == "fill",
             )
             frame = prepare_scene_frame(
                 segment.scene.image_path, width, height, config.portrait_background,
                 crop_vertical_bias=config.crop_vertical_bias,
                 landscape_fit=config.landscape_fit,
+                preserve_full_frame=segment.scene.preserve_full_frame,
             )
             if config.landscape_fit == "blur":
                 source_image = _open_oriented_image(segment.scene.image_path)

@@ -76,6 +76,7 @@ from photo_inventory.render import (
     render_title_card_png,
     _split_render_plan,
     build_timeline_plan,
+    crop_eligibility_and_bands,
     inspect_image,
     layout_credits,
     load_credits,
@@ -183,6 +184,36 @@ class RendererTests(unittest.TestCase):
     def _mock_binaries(self):
         return patch("photo_inventory.render.shutil.which", side_effect=lambda binary: f"/mock/{binary}")
 
+    def test_crop_eligibility_and_4_by_3_crop_bands(self):
+        crop = crop_eligibility_and_bands(400, 300, 0.38)
+        self.assertTrue(crop["crop_eligible"])
+        self.assertAlmostEqual(crop["top_crop_percent"], 9.5)
+        self.assertAlmostEqual(crop["bottom_crop_percent"], 15.5)
+        self.assertFalse(crop_eligibility_and_bands(1920, 1080)["crop_eligible"])
+        self.assertFalse(crop_eligibility_and_bands(300, 400)["crop_eligible"])
+        self.assertFalse(crop_eligibility_and_bands(1900, 1080)["crop_eligible"])
+
+    def test_preserve_full_frame_composes_eligible_photo_without_crop(self):
+        source = self.root / "preserve-4x3.png"
+        image = Image.new("RGB", (400, 300), (60, 90, 120))
+        pixels = image.load()
+        for x0, y0, color in ((0, 0, (255, 0, 0)), (384, 0, (0, 255, 0)),
+                              (0, 284, (0, 0, 255)), (384, 284, (255, 255, 0))):
+            for y in range(y0, y0 + 16):
+                for x in range(x0, x0 + 16):
+                    pixels[x, y] = color
+        image.save(source)
+        image.close()
+        frame = prepare_scene_frame(source, 320, 180, landscape_fit="fill", preserve_full_frame=True)
+        try:
+            self.assertEqual(frame.size, (320, 180))
+            for point, color in (((40, 0), (255, 0, 0)), ((279, 0), (0, 255, 0)),
+                                 ((40, 179), (0, 0, 255)), ((279, 179), (255, 255, 0))):
+                self.assertLess(max(abs(frame.getpixel(point)[i] - color[i]) for i in range(3)), 10)
+            self.assertNotEqual(frame.getpixel((10, 90)), frame.getpixel((40, 90)))
+        finally:
+            frame.close()
+
     def test_horizontal_scene_crop_uses_normalized_vertical_bias(self):
         oriented = Mock(width=800, height=400)
         prepared = Mock()
@@ -280,6 +311,8 @@ class RendererTests(unittest.TestCase):
         motion_key = prepared_frame_cache_key(image_path, 320, 180, landscape_fit="blur", ken_burns_zoom=0.12)
         self.assertNotEqual(blur_key, fill_key)
         self.assertNotEqual(blur_key, motion_key)
+        preserve_key = prepared_frame_cache_key(image_path, 320, 180, landscape_fit="fill", preserve_full_frame=True)
+        self.assertNotEqual(fill_key, preserve_key)
 
     def test_fill_cli_amplitudes_and_independent_scales_load_and_apply(self):
         config_path = self.root / "fill-motion-config.yaml"
