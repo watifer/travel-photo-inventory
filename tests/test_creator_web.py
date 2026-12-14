@@ -23,7 +23,7 @@ from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
 from photo_inventory.cli import main as cli_main
-from photo_inventory.creator_web import CreatorApp, _clean_state, _send_download_response, create_server
+from photo_inventory.creator_web import CreatorApp, _clean_state, _restore_preserve_full_frame_flags, _send_download_response, create_server
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
 from photo_inventory.project_scan import project_dir_for
 
@@ -38,6 +38,43 @@ def compact_style(page: str) -> str:
 
 def compact_script(page: str) -> str:
     return page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+
+class PreserveFullFrameTransferTests(unittest.TestCase):
+    def test_flags_match_once_by_scene_id_then_photo_occurrence(self):
+        old = [
+            {"scene_type": "photo", "photo_id": "p1", "scene_id": "stable-a", "preserve_full_frame": True},
+            {"scene_type": "photo", "photo_id": "p1", "scene_id": "stable-b"},
+            {"scene_type": "video", "photo_id": "v1", "preserve_full_frame": True},
+        ]
+        new = [
+            {"scene_type": "photo", "photo_id": "p1", "scene_id": "stable-b"},
+            {"scene_type": "photo", "photo_id": "p1"},
+            {"scene_type": "video", "photo_id": "v1"},
+        ]
+        result = _restore_preserve_full_frame_flags(new, old)
+        self.assertNotIn("preserve_full_frame", result[0])
+        self.assertTrue(result[1]["preserve_full_frame"])
+        self.assertNotIn("preserve_full_frame", result[2])
+        self.assertEqual(result[1]["scene_id"], "stable-a")
+
+    def test_flag_does_not_follow_scene_when_photo_id_or_type_changes(self):
+        old = [{"scene_type": "photo", "photo_id": "p1", "scene_id": "id-a", "preserve_full_frame": True}]
+        result = _restore_preserve_full_frame_flags([
+            {"scene_type": "photo", "photo_id": "p2", "scene_id": "id-a"},
+            {"scene_type": "video", "photo_id": "p1", "scene_id": "id-a"},
+        ], old)
+        self.assertTrue(all("preserve_full_frame" not in scene for scene in result))
+        duplicate_old = [
+            {"scene_type": "photo", "photo_id": "p1", "scene_id": "id-a", "preserve_full_frame": True},
+            {"scene_type": "photo", "photo_id": "p1", "scene_id": "id-b"},
+        ]
+        duplicate_new = [
+            {"scene_type": "photo", "photo_id": "p2", "scene_id": "id-a"},
+            {"scene_type": "photo", "photo_id": "p1"},
+        ]
+        restored = _restore_preserve_full_frame_flags(duplicate_new, duplicate_old)
+        self.assertTrue(all("preserve_full_frame" not in scene for scene in restored))
 
 
 class CreatorWebTests(unittest.TestCase):
@@ -211,6 +248,31 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn(status, {400, 404})
         with self.assertRaises(ValueError):
             self.app._project_dir("../outside")
+
+    def test_full_frame_flag_is_serialized_only_when_true_and_resets_on_photo_replacement(self):
+        manifest = self.app._manifest(self.project)
+        for item in manifest["photos"]:
+            item["dimensions"] = {"width": 60, "height": 40}
+        self.write_json("manifest.json", manifest)
+        saved = self.app.save_storyboard(self.project_id, {"title": "Kadry", "scenes": [
+            {"photo_id": self.ids[0], "caption": "Kadr", "duration_s": 5, "preserve_full_frame": True},
+        ]})
+        self.assertTrue(saved["scenes"][0]["preserve_full_frame"])
+        self.assertTrue(saved["scenes"][0]["scene_id"])
+        preview_html = (self.project / "storyboard_preview.html").read_text(encoding="utf-8")
+        self.assertIn("Pełne zdjęcie · tło rozmyte", preview_html)
+        summary = self.app.project(self.project_id)
+        api_scene = summary["storyboard"]["scenes"][0]
+        self.assertEqual((api_scene["width"], api_scene["height"]), (60, 40))
+        self.assertTrue(api_scene["crop_eligible"])
+        self.assertAlmostEqual(api_scene["top_crop_percent"], 5.9375)
+        self.assertAlmostEqual(api_scene["bottom_crop_percent"], 9.6875)
+        replaced = self.app.edit_scene(self.project_id, {"action": "replace", "index": 0, "photo_id": self.ids[1]})
+        self.assertNotIn("preserve_full_frame", replaced["storyboard"]["scenes"][0])
+        saved_false = self.app.save_storyboard(self.project_id, {"title": "Kadry", "scenes": [
+            {"photo_id": self.ids[1], "caption": "Kadr", "duration_s": 5, "preserve_full_frame": False},
+        ]})
+        self.assertNotIn("preserve_full_frame", saved_false["scenes"][0])
 
     def test_alternatives_default_to_saved_storyboard_exclusions_and_allow_explicit_opt_in(self):
         path = f"/api/project/{self.project_id}/alternatives/{self.ids[1]}"

@@ -214,6 +214,22 @@ class RendererTests(unittest.TestCase):
         finally:
             frame.close()
 
+    def test_full_frame_option_is_inert_for_noneligible_images_and_blur_mode(self):
+        widescreen = self.root / "inert-16x9.png"
+        Image.new("RGB", (640, 360), (80, 120, 160)).save(widescreen)
+        fill_default = prepare_scene_frame(widescreen, 320, 180, landscape_fit="fill")
+        fill_preserve = prepare_scene_frame(widescreen, 320, 180, landscape_fit="fill", preserve_full_frame=True)
+        blur_default = prepare_scene_frame(self.source / "day 1.jpg", 320, 180, landscape_fit="blur")
+        blur_preserve = prepare_scene_frame(self.source / "day 1.jpg", 320, 180, landscape_fit="blur", preserve_full_frame=True)
+        try:
+            self.assertEqual(fill_default.tobytes(), fill_preserve.tobytes())
+            self.assertEqual(blur_default.tobytes(), blur_preserve.tobytes())
+        finally:
+            fill_default.close()
+            fill_preserve.close()
+            blur_default.close()
+            blur_preserve.close()
+
     def test_horizontal_scene_crop_uses_normalized_vertical_bias(self):
         oriented = Mock(width=800, height=400)
         prepared = Mock()
@@ -474,6 +490,18 @@ class RendererTests(unittest.TestCase):
         explicit_default = self.root / "pace-explicit-default.yaml"
         explicit_default.write_text("render:\n  transition_s: 1.0\n", encoding="utf-8")
         self.assertIsNone(_pace_transition_seconds(self.project / "storyboard.json", explicit_default))
+
+    def test_preserved_frame_retains_its_global_motion_slot(self):
+        profile = RenderProfile("draft", 320, 180, 10, "ultrafast", 35, "96k")
+        scenes = [
+            RenderScene(1, self.ids[0], "", 2.0, self.source / "day 1.jpg", "day 1.jpg", 40, 80,
+                        preserve_full_frame=True),
+            RenderScene(2, None, "Chapter", 1.0, None, "Plansza", 0, 0, scene_type="title_card"),
+            RenderScene(3, self.ids[1], "", 2.0, self.source / "day 2.jpg", "day 2.jpg", 40, 80),
+        ]
+        plan = build_timeline_plan(scenes, profile, RenderConfig(transition_s=0.2), credits_duration_s=1.0)
+        scene_segments = [segment for segment in plan.segments if segment.kind == "scene"]
+        self.assertEqual([segment.motion_index for segment in scene_segments], [0, None, 1])
 
     def test_timeline_compensates_exactly_for_each_xfade_overlap(self):
         profile = RenderProfile("draft", 1920, 1080, 30, "superfast", 25, "192k")
@@ -2486,6 +2514,70 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertEqual(video_stream["r_frame_rate"], "10/1")
             self.assertAlmostEqual(float(video_stream["duration"]), result["total_frames"] / 10, delta=1e-6)
             self.assertAlmostEqual(float(probe_data["format"]["duration"]), result["duration_s"], delta=1e-6)
+
+    def test_preserved_photo_frames_are_static_and_keep_edge_markers_through_xfade_render(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            source.mkdir()
+            project.mkdir()
+            ids = ["200000000001", "200000000002"]
+            palette = [((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)),
+                       ((255, 0, 255), (0, 255, 255), (255, 128, 0), (255, 255, 255))]
+            for index, colors in enumerate(palette):
+                image = Image.new("RGB", (400, 300), (90, 100, 110))
+                pixels = image.load()
+                for (x0, y0), color in zip(((0, 0), (350, 0), (0, 250), (350, 250)), colors):
+                    for y in range(y0, y0 + 50):
+                        for x in range(x0, x0 + 50):
+                            pixels[x, y] = color
+                image.save(source / f"photo{index}.png")
+                image.close()
+            (project / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA, "project_id": "preserve-smoke",
+                "source_root": str(source), "photos": [
+                    {"photo_id": photo_id, "relative_path": f"photo{index}.png"}
+                    for index, photo_id in enumerate(ids)
+                ],
+            }), encoding="utf-8")
+            (project / "storyboard.json").write_text(json.dumps({
+                "schema_version": STORYBOARD_SCHEMA, "title": "Pełne kadry", "scenes": [
+                    {"scene_order": index + 1, "scene_type": "photo", "photo_id": photo_id,
+                     "caption": "", "duration_s": 2.5, "preserve_full_frame": True}
+                    for index, photo_id in enumerate(ids)
+                ],
+            }), encoding="utf-8")
+            config = root / "fast.yaml"
+            config.write_text(
+                "render:\n  landscape_fit: fill\n  transition_s: 0.2\n  intro_duration_s: 0.5\n"
+                "  first_scene_fade_in_s: 0\n  last_scene_fade_out_s: 0\n  credits_duration_s: 0.5\n"
+                "  credit_seconds_per_line: 0.1\n  outro_duration_s: 0.2\n"
+                "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 10\n"
+                "      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
+                encoding="utf-8",
+            )
+            output = project / "preserve.mp4"
+            result = run_render("preserve-smoke", project_dir=project, config_path=config, output_path=output)
+            self.assertEqual(result["scene_count"], 2)
+            ffmpeg = shutil.which("ffmpeg")
+            frames = []
+            for seek in (1.8, 2.4):
+                frame_path = root / f"frame-{seek}.png"
+                subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", str(seek),
+                                "-i", str(output), "-frames:v", "1", "-y", str(frame_path)],
+                               check=True, capture_output=True, text=True)
+                frames.append(Image.open(frame_path).convert("RGB"))
+            try:
+                self.assertEqual(frames[0].size, (320, 180))
+                self.assertEqual(frames[0].tobytes(), frames[1].tobytes(), "full-frame photo should not use Ken Burns motion")
+                # The 4:3 source is contained in the 16:9 canvas at x=40..279.
+                for point, color in (((45, 5), palette[0][0]), ((274, 5), palette[0][1]),
+                                     ((45, 174), palette[0][2]), ((274, 174), palette[0][3])):
+                    actual = frames[0].getpixel(point)
+                    self.assertLess(max(abs(actual[channel] - color[channel]) for channel in range(3)), 80)
+            finally:
+                for frame in frames:
+                    frame.close()
 
     def test_long_project_packages_concat_to_exact_h264_frame_count(self):
         with tempfile.TemporaryDirectory() as temporary:

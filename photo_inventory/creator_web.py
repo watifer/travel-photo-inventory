@@ -29,12 +29,62 @@ from .ai.config import load_api_key, normalize_model_name
 from .core import _is_link_or_junction as _core_is_link_or_junction
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, safe_project_id
+from .render import crop_eligibility_and_bands
 
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
 
+
+
+def _restore_preserve_full_frame_flags(new_scenes: list[dict[str, Any]], old_scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Transfer opt-in flags one-to-one by stable scene_id, then by photo occurrence."""
+    by_scene_id = {
+        scene.get("scene_id"): scene for scene in old_scenes
+        if isinstance(scene, dict) and isinstance(scene.get("scene_id"), str)
+        and scene.get("scene_type", "photo") == "photo"
+    }
+    used: set[int] = set()
+    queues: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for index, scene in enumerate(old_scenes):
+        if isinstance(scene, dict) and scene.get("scene_type", "photo") == "photo" and isinstance(scene.get("photo_id"), str):
+            queues.setdefault(scene["photo_id"], []).append((index, scene))
+    result = []
+    for raw in new_scenes:
+        scene = dict(raw)
+        if scene.get("scene_type", "photo") != "photo" or not isinstance(scene.get("photo_id"), str):
+            scene.pop("preserve_full_frame", None)
+            result.append(scene)
+            continue
+        stable_id = scene.get("scene_id") if isinstance(scene.get("scene_id"), str) else None
+        stable_match = by_scene_id.get(stable_id) if stable_id else None
+        match_index = next((index for index, old in enumerate(old_scenes) if old is stable_match), None) if stable_match is not None else None
+        if stable_match is not None:
+            if match_index in used or stable_match.get("photo_id") != scene.get("photo_id"):
+                if match_index is not None:
+                    used.add(match_index)
+                match = None
+            else:
+                match = stable_match
+        else:
+            match = None
+            for old_index, candidate in queues.get(scene["photo_id"], []):
+                if old_index not in used:
+                    match, match_index = candidate, old_index
+                    break
+        if match is not None and match_index is not None:
+            used.add(match_index)
+            if isinstance(match.get("scene_id"), str):
+                scene["scene_id"] = match["scene_id"]
+            if match.get("preserve_full_frame") is True:
+                scene["preserve_full_frame"] = True
+            else:
+                scene.pop("preserve_full_frame", None)
+        else:
+            scene.pop("preserve_full_frame", None)
+        result.append(scene)
+    return result
 
 
 def render_page(token: str) -> bytes:
@@ -558,6 +608,14 @@ class CreatorApp:
         except Exception:
             return 5.0
 
+    def _crop_vertical_bias(self) -> float:
+        try:
+            from .render import load_render_config
+            config, _profiles, _directory = load_render_config(self.config_path)
+            return config.crop_vertical_bias
+        except Exception:
+            return 0.38
+
     def _summary(self, project_id: str, folder: Path) -> dict[str, Any]:
         manifest = self._manifest(folder)
         photos = manifest["photos"]
@@ -598,6 +656,25 @@ class CreatorApp:
                 concepts = self._read_json(folder / "story_concepts.json", "pomysłów na opowieść")
             except ValueError:
                 concepts = None
+        crop_bias = self._crop_vertical_bias()
+        photos_by_id = {item.get("photo_id"): item for item in photos if isinstance(item, dict)}
+        if isinstance(storyboard, dict) and isinstance(storyboard.get("scenes"), list):
+            for scene in storyboard["scenes"]:
+                if not isinstance(scene, dict):
+                    continue
+                media = photos_by_id.get(scene.get("photo_id"), {})
+                dimensions = media.get("dimensions") if isinstance(media.get("dimensions"), dict) else {}
+                width = media.get("width") or dimensions.get("width") or dimensions.get("width_px")
+                height = media.get("height") or dimensions.get("height") or dimensions.get("height_px")
+                scene["width"] = width if isinstance(width, int) and not isinstance(width, bool) else None
+                scene["height"] = height if isinstance(height, int) and not isinstance(height, bool) else None
+                crop = crop_eligibility_and_bands(scene["width"], scene["height"], crop_bias) if scene["width"] and scene["height"] else {
+                    "crop_eligible": False, "top_crop_percent": 0.0, "bottom_crop_percent": 0.0,
+                    "crop_vertical_bias": crop_bias,
+                }
+                scene.update(crop)
+                if scene.get("scene_type", "photo") != "photo" or scene.get("preserve_full_frame") is not True:
+                    scene.pop("preserve_full_frame", None)
         return {
             "project_id": project_id,
             "title": state.get("project_name") or project_id,
@@ -605,6 +682,7 @@ class CreatorApp:
             "total_photo_count": len(photos),
             "video_count": sum(1 for photo in photos if photo.get("media_type") == "video"),
             "video_default_clip_s": self._video_default_clip_s(),
+            "crop_vertical_bias": crop_bias,
             "episode_count": len(moments.get("episodes", [])),
             "selected_count": selected_count,
             "vision_completed_count": vision_completed,
@@ -1153,6 +1231,7 @@ class CreatorApp:
         ] if isinstance(old_scenes, list) else []
         preexisting_duplicates = {photo_id for photo_id in old_photo_ids if old_photo_ids.count(photo_id) > 1}
         seen = set()
+        seen_scene_ids: set[str] = set()
         cleaned = []
         for index, scene in enumerate(scenes, start=1):
             if not isinstance(scene, dict):
@@ -1211,6 +1290,29 @@ class CreatorApp:
             if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
             cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            scene_id = scene.get("scene_id")
+            if isinstance(scene_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id) and scene_id not in seen_scene_ids:
+                cleaned_scene["scene_id"] = scene_id
+                seen_scene_ids.add(scene_id)
+            elif scene_type != "title_card":
+                generated_scene_id = secrets.token_hex(12)
+                while generated_scene_id in seen_scene_ids:
+                    generated_scene_id = secrets.token_hex(12)
+                cleaned_scene["scene_id"] = generated_scene_id
+                seen_scene_ids.add(generated_scene_id)
+            if scene_type == "photo":
+                preserve = scene.get("preserve_full_frame", False)
+                if not isinstance(preserve, bool):
+                    raise ValueError("preserve_full_frame musi mieć wartość logiczną.")
+                if preserve:
+                    dimensions = media.get("dimensions") if isinstance(media.get("dimensions"), dict) else {}
+                    width = dimensions.get("width") or dimensions.get("width_px")
+                    height = dimensions.get("height") or dimensions.get("height_px")
+                    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+                        raise ValueError("Nie można włączyć pełnego kadru bez prawidłowych wymiarów zdjęcia.")
+                    if not crop_eligibility_and_bands(width, height, self._crop_vertical_bias())["crop_eligible"]:
+                        raise ValueError("Pełny kadr jest dostępny tylko dla zdjęć poziomych kwalifikujących się do przycięcia 16:9.")
+                    cleaned_scene["preserve_full_frame"] = True
             beat_index = scene.get("beat_index")
             if isinstance(beat_index, int) and not isinstance(beat_index, bool) and 1 <= beat_index <= 5:
                 cleaned_scene["beat_index"] = beat_index
@@ -1304,7 +1406,10 @@ class CreatorApp:
             elif action == "replace":
                 if scenes[index].get("scene_type", "photo") != "photo":
                     raise ValueError("Tę scenę można podmienić tylko innym zdjęciem.")
-                scenes[index]["photo_id"] = operation.get("photo_id")
+                new_photo_id = operation.get("photo_id")
+                if new_photo_id != scenes[index].get("photo_id"):
+                    scenes[index].pop("preserve_full_frame", None)
+                scenes[index]["photo_id"] = new_photo_id
             elif action == "replace-video":
                 if scenes[index].get("scene_type", "photo") != "photo":
                     raise ValueError("Klip może zastąpić tylko scenę zdjęciową.")
@@ -1333,6 +1438,14 @@ class CreatorApp:
                         scenes[index]["duration_s"] = float(end) - float(start)
                     scenes[index]["caption"] = ""
                 else:
+                    if "preserve_full_frame" in operation:
+                        preserve = operation["preserve_full_frame"]
+                        if not isinstance(preserve, bool):
+                            raise ValueError("preserve_full_frame musi mieć wartość logiczną.")
+                        if preserve:
+                            scenes[index]["preserve_full_frame"] = True
+                        else:
+                            scenes[index].pop("preserve_full_frame", None)
                     if "caption" in operation:
                         scenes[index]["caption"] = operation["caption"]
                         warnings = scenes[index].get("warnings", [])
@@ -1351,7 +1464,8 @@ class CreatorApp:
             project_id, {**storyboard, "scenes": scenes},
             allow_duplicates=operation.get("allow_duplicate") is True,
         )
-        return {"storyboard": saved, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
+        decorated = self._summary(project_id, folder).get("storyboard") or saved
+        return {"storyboard": decorated, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
 
     def _mask_key(self) -> dict[str, Any]:
         try:
@@ -1771,6 +1885,12 @@ class CreatorApp:
                                 photo_ids=missing_video_ids, include_videos=True, execute=True,
                                 stream=io.StringIO(), progress_callback=update,
                             )
+                prior_flag_scenes: list[dict[str, Any]] = []
+                try:
+                    prior_storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+                    prior_flag_scenes = [scene for scene in prior_storyboard.get("scenes", []) if isinstance(scene, dict)]
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
                 from .ai.pipeline import run_storyboard
                 update(0, 1, "Poprawiam scenariusz…" if payload.get("feedback") else "Układam scenariusz…")
                 result = run_storyboard(
@@ -1789,6 +1909,10 @@ class CreatorApp:
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
                 )
                 storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
+                if isinstance(storyboard_doc.get("scenes"), list):
+                    storyboard_doc["scenes"] = _restore_preserve_full_frame_flags(
+                        [scene for scene in storyboard_doc["scenes"] if isinstance(scene, dict)], prior_flag_scenes,
+                    )
                 storyboard_doc["title"] = payload.get("title") or storyboard_doc.get("title") or state.get("title") or project_id
                 concept_id = payload.get("concept")
                 concepts_path = folder / "story_concepts.json"

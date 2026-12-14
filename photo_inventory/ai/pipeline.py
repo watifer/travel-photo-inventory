@@ -1485,6 +1485,10 @@ def _validate_storyboard(
     scenes = list(scenes)
     normalizations: list[str] = []
     existing_scenes = existing_storyboard_to_revise.get("scenes", []) if isinstance(existing_storyboard_to_revise, dict) else []
+    existing_scene_ids = {
+        scene.get("scene_id"): scene for scene in existing_scenes
+        if isinstance(scene, dict) and isinstance(scene.get("scene_id"), str)
+    } if isinstance(existing_scenes, list) else {}
     existing_started_with_card = bool(
         isinstance(existing_scenes, list) and existing_scenes and isinstance(existing_scenes[0], dict)
         and existing_scenes[0].get("scene_type") == "title_card"
@@ -1638,6 +1642,10 @@ def _validate_storyboard(
             validated_scene = {"scene_order": order, "scene_type": "photo", "photo_id": photo_id,
                                "caption": caption.strip()[:500] if isinstance(caption, str) else "",
                                "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
+            scene_id = scene.get("scene_id")
+            original_scene = existing_scene_ids.get(scene_id) if isinstance(scene_id, str) else None
+            if original_scene is not None and original_scene.get("scene_type", "photo") == "photo" and original_scene.get("photo_id") == photo_id:
+                validated_scene["scene_id"] = scene_id
             if warnings:
                 validated_scene["warnings"] = warnings
         beat_index = scene.get("beat_index")
@@ -1707,6 +1715,8 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
             and isinstance(item.get("field"), str) and isinstance(item.get("message"), str)
         ) if isinstance(warnings, list) else ""
         caption_html = html.escape(scene["caption"]) if scene["caption"].strip() else '<span class="visual-breath">[bez napisu — oddech wizualny]</span>'
+        if scene.get("scene_type", "photo") == "photo" and scene.get("preserve_full_frame") is True:
+            caption_html = '<span class="preserve-frame-badge">Pełne zdjęcie · tło rozmyte</span><br>' + caption_html
         rows.append(
             "<tr>"
             f"<td>{scene['scene_order']}</td>"
@@ -1733,6 +1743,7 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
         "th{position:sticky;top:0;background:#edf1f4}"
         ".thumbnail{width:150px;height:100px;object-fit:contain;background:#e8ebee}"
         ".visual-breath{color:#687887;font-style:italic;font-size:.92em}"
+        ".preserve-frame-badge{display:inline-block;padding:.15rem .45rem;border-radius:999px;background:#e7f3f0;color:#14544f;font-size:.82em;font-weight:700}"
         ".plan-checks{margin:1rem 0;padding:.8rem 1rem;border:1px solid #d7dce1;border-radius:8px;background:#fff}"
         ".plan-checks h2{font-size:1.1rem;margin:.1rem 0}.plan-checks p{margin:.35rem 0}"
         "code{overflow-wrap:anywhere}"
