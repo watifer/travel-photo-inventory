@@ -31,7 +31,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_min_similarity": 0.77,
     "image_top_margin": 0.065,
     "text_min_similarity": 0.088,
-    "text_top_margin": 0.020,
+    "text_top_margin": 0.045,
+    "text_max_per_burst_gallery": 3,
+    "text_max_per_burst_alternatives": 2,
     "text_query_template": "zdjęcie przedstawiające {query}",
     "lexical_bonus": 0.06,
     "category_mismatch_penalty": 0.12,
@@ -94,7 +96,7 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
         ("image_min_similarity", 0.77),
         ("image_top_margin", 0.065),
         ("text_min_similarity", 0.088),
-        ("text_top_margin", 0.020),
+        ("text_top_margin", 0.045),
         ("lexical_bonus", 0.06),
         ("category_mismatch_penalty", 0.12),
     ):
@@ -103,6 +105,13 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
             values[key] = default
         else:
             values[key] = float(value)
+    for key, default in (
+        ("text_max_per_burst_gallery", 3),
+        ("text_max_per_burst_alternatives", 2),
+    ):
+        value = values.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            values[key] = default
     template = values.get("text_query_template")
     if not isinstance(template, str) or len(template) > 500 or (template.strip() and "{query}" not in template):
         values["text_query_template"] = DEFAULT_CONFIG["text_query_template"]

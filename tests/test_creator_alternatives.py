@@ -87,9 +87,10 @@ class LexicalSearchTests(unittest.TestCase):
                 "test", ids["base"], folder, photos, moments, "camel",
                 exclude_ids={ids["representative"]},
             )
-            scores = {card["photo_id"]: card["similarity"] for card in result["similar"]}
-            self.assertGreater(scores[ids["explicit"]], scores[ids["inherited"]])
-            self.assertEqual(set(scores), {ids["explicit"], ids["inherited"]})
+            cards = result["similar"]
+            self.assertEqual([card["photo_id"] for card in cards], [ids["explicit"], ids["inherited"]])
+            self.assertEqual([card["match_source"] for card in cards], ["lexical", "lexical"])
+            self.assertTrue(all(card["similarity"] is None for card in cards))
 
 
 if __name__ == "__main__":

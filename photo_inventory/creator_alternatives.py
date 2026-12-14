@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Any
 import unicodedata
 
+# Ranking-only nudges calibrated for the raw SigLIP 2 cosine scale.
+HYBRID_LEXICAL_WEIGHT = 0.030
+LEXICAL_ONLY_WEIGHT = 0.025
+LEXICAL_COSINE_TIEBREAK_WEIGHT = 0.004
+
 _STEM_SUFFIXES = ("owie", "ami", "ach", "owi", "em", "om", "ie", "y", "i", "a", "e", "u", "o")
 _POLISH_TRANSLATION = str.maketrans({"ł": "l", "ą": "a", "ć": "c", "ę": "e", "ń": "n", "ó": "o", "ś": "s", "ź": "z", "ż": "z"})
 
@@ -176,15 +181,24 @@ def rank_alternatives(
     vision_config: dict[str, Any] | None = None,
     exclude_ids: set[str] | None = None,
     result_limit: int = 12,
+    media_type: str = "all",
+    max_per_burst: int | None = None,
 ) -> dict[str, Any]:
     """Return local burst alternatives, semantic matches, or query results."""
     config = vision_config or {}
+    if media_type not in {"all", "photo", "video"}:
+        raise ValueError("media_type musi mieć wartość all, photo albo video.")
+    if media_type != "all":
+        by_id = {
+            candidate_id: photo for candidate_id, photo in by_id.items()
+            if ("video" if photo.get("media_type") == "video" else "photo") == media_type
+        }
     image_min = float(config.get("image_min_similarity", 0.77))
     image_margin = float(config.get("image_top_margin", 0.065))
     text_min = float(config.get("text_min_similarity", 0.088))
-    text_margin = float(config.get("text_top_margin", 0.020))
-    lexical_bonus = float(config.get("lexical_bonus", 0.06))
+    text_margin = float(config.get("text_top_margin", 0.045))
     category_penalty = float(config.get("category_mismatch_penalty", 0.12))
+    max_per_burst = max(1, int(max_per_burst or 1))
     same_ids: list[str] = []
     for episode in moments.get("episodes", []):
         if not isinstance(episode, dict):
@@ -253,95 +267,100 @@ def rank_alternatives(
                     burst_for_photo.setdefault(pid, burst_key)
 
     if query:
-        if query_embedding is not None and embeddings:
-            # ONNX text→image is intentionally content-only: filenames, folder
-            # tags, notes, and lexical bonuses cannot admit or reorder vectors.
-            onnx_results: dict[str, tuple[float, str]] = {}
-            for candidate_id, vector in embeddings.items():
-                if candidate_id in blocked or candidate_id not in by_id:
-                    continue
-                try:
-                    if len(query_embedding) != len(vector):
-                        continue
-                    vector_score = float(sum(float(a) * float(b) for a, b in zip(query_embedding, vector)))
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if vector_score < text_min:
-                    continue
-                burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
-                previous = onnx_results.get(burst_key)
-                if previous is None or vector_score > previous[0] or (vector_score == previous[0] and candidate_id < previous[1]):
-                    onnx_results[burst_key] = (vector_score, candidate_id)
-            text_cutoff = max(text_min, max((score for score, _candidate_id in onnx_results.values()), default=text_min) - text_margin)
-            cards = []
-            for score, candidate_id in sorted(
-                (item for item in onnx_results.values() if item[0] >= text_cutoff),
-                key=lambda pair: (-pair[0], pair[1]),
-)[:result_limit]:
-                card = _photo_card(project_id, by_id[candidate_id])
-                card["similarity"] = round(score, 3)
-                cards.append(card)
-            return {
-                "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
-                "similar": cards,
-            }
+        # Build independent lexical and visual evidence for the same filtered
+        # candidates. Lexical admission is deliberately never gated by cosine.
+        lexical_by_id: dict[str, tuple[float, bool]] = {}
+        cosine_by_id: dict[str, float] = {}
+        for candidate_id, photo in by_id.items():
+            if candidate_id in blocked:
+                continue
+            tags = photo.get("folder_tags", [])
+            if not isinstance(tags, list):
+                tags = []
+            own_fields = [
+                explicit_notes.get(candidate_id, ""),
+                str(photo.get("relative_path") or ""),
+                *(tag for tag in tags if isinstance(tag, str)),
+            ]
+            own_pass, own_strength = _lexical_strength(query, own_fields)
+            inherited_note = notes_by_id.get(candidate_id, "")
+            inherited_pass, inherited_strength = _lexical_strength(
+                query, [inherited_note] if inherited_note and candidate_id not in explicit_notes else []
+            )
+            if own_pass:
+                lexical_by_id[candidate_id] = (own_strength, True)
+            elif inherited_pass:
+                lexical_by_id[candidate_id] = (inherited_strength, False)
 
-        requested_terms = query_terms(query)
-        if requested_terms or query_embedding is not None:
-            query_results: dict[str, tuple[float, str]] = {}
-            for candidate_id, photo in by_id.items():
-                if candidate_id in blocked:
-                    continue
-                tags = photo.get("folder_tags", [])
-                if not isinstance(tags, list):
-                    tags = []
-                own_fields = [
-                    explicit_notes.get(candidate_id, ""),
-                    str(photo.get("relative_path") or ""),
-                    *(tag for tag in tags if isinstance(tag, str)),
-                ]
-                own_pass, own_strength = _lexical_strength(query, own_fields)
-                inherited_note = notes_by_id.get(candidate_id, "")
-                inherited_pass, inherited_strength = _lexical_strength(
-                    query, [inherited_note] if inherited_note and candidate_id not in explicit_notes else []
+            vector = (embeddings or {}).get(candidate_id)
+            if query_embedding is not None and vector is not None:
+                try:
+                    if len(query_embedding) == len(vector):
+                        cosine_by_id[candidate_id] = float(
+                            sum(float(a) * float(b) for a, b in zip(query_embedding, vector))
+                        )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        visual_eligible = [score for score in cosine_by_id.values() if score >= text_min]
+        best_onnx_cos = max(visual_eligible, default=None)
+        onnx_cutoff = (
+            max(text_min, best_onnx_cos - text_margin)
+            if best_onnx_cos is not None else None
+        )
+        # These nudges are calibrated on raw SigLIP 2 cosines and affect
+        # ordering only; the API similarity remains the unmodified cosine.
+        ranked: list[tuple[float, str, dict[str, Any]]] = []
+        for candidate_id, photo in by_id.items():
+            if candidate_id in blocked:
+                continue
+            cosine = cosine_by_id.get(candidate_id)
+            onnx_pass = (
+                cosine is not None and cosine >= text_min
+                and onnx_cutoff is not None and cosine >= onnx_cutoff
+            )
+            lexical = lexical_by_id.get(candidate_id)
+            lexical_pass = lexical is not None
+            if not onnx_pass and not lexical_pass:
+                continue
+            if onnx_pass and lexical_pass:
+                match_source = "hybrid"
+                lexical_strength, is_explicit = lexical
+                eff_weight = lexical_strength * (1.0 if is_explicit else 0.70)
+                rank_score = cosine + HYBRID_LEXICAL_WEIGHT * eff_weight
+            elif onnx_pass:
+                match_source = "onnx"
+                rank_score = cosine
+            else:
+                match_source = "lexical"
+                lexical_strength, is_explicit = lexical
+                eff_weight = lexical_strength * (1.0 if is_explicit else 0.70)
+                base = max(cosine, text_min) if cosine is not None else text_min
+                visual_tiebreak = (
+                    LEXICAL_COSINE_TIEBREAK_WEIGHT * max(0.0, cosine) / text_min
+                    if cosine is not None and text_min > 0 and cosine < text_min else 0.0
                 )
-                lexical_pass = own_pass or inherited_pass
-                if not lexical_pass:
-                    continue
-                is_explicit = own_pass
-                lexical_strength = own_strength if own_pass else inherited_strength
-                vector_score = None
-                vector = (embeddings or {}).get(candidate_id)
-                if query_embedding is not None and vector is not None:
-                    try:
-                        if len(query_embedding) == len(vector):
-                            # Stored vectors are float32-normalized on load; do
-                            # not remap SigLIP cosine into a generic [0,1] scale.
-                            vector_score = float(sum(float(a) * float(b) for a, b in zip(query_embedding, vector)))
-                    except (TypeError, ValueError, OverflowError):
-                        vector_score = None
-                query_categories = image_features(query)[1]
-                candidate_categories = image_features(inherited_note or explicit_notes.get(candidate_id, ""))[1]
-                mismatch = bool(query_categories and candidate_categories and query_categories.isdisjoint(candidate_categories))
-                visual_component = vector_score if vector_score is not None else text_min
-                if mismatch:
-                    visual_component -= category_penalty
-                source_weight = 1.0 if is_explicit else 0.70
-                combined = max(0.0, visual_component) + lexical_bonus * lexical_strength * source_weight
-                combined = min(1.0, combined)
-                burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
-                previous = query_results.get(burst_key)
-                if previous is None or combined > previous[0] or (combined == previous[0] and candidate_id < previous[1]):
-                    query_results[burst_key] = (combined, candidate_id)
-            query_cards = []
-            for score, candidate_id in sorted(query_results.values(), key=lambda pair: (-pair[0], pair[1]))[:result_limit]:
-                card = _photo_card(project_id, by_id[candidate_id])
-                card["similarity"] = round(score, 3)
-                query_cards.append(card)
-            return {
-                "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
-                "similar": query_cards,
-            }
+                rank_score = base + LEXICAL_ONLY_WEIGHT * eff_weight + visual_tiebreak
+            card = _photo_card(project_id, photo)
+            card["similarity"] = round(cosine, 3) if cosine is not None else None
+            card["match_source"] = match_source
+            ranked.append((rank_score, candidate_id, card))
+
+        ranked.sort(key=lambda item: (-round(item[0], 6), item[1]))
+        burst_counts: dict[str, int] = {}
+        query_cards = []
+        for _rank_score, candidate_id, card in ranked:
+            burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
+            if burst_counts.get(burst_key, 0) >= max_per_burst:
+                continue
+            burst_counts[burst_key] = burst_counts.get(burst_key, 0) + 1
+            query_cards.append(card)
+            if len(query_cards) >= result_limit:
+                break
+        return {
+            "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
+            "similar": query_cards,
+        }
 
     # Similar matches must have an actual Vision description. Inherited
     # burst context helps score an unselected base photo, but must not turn

@@ -586,6 +586,25 @@
         gap: 12px;
         margin-bottom: 10px;
       }
+      .alt-panel-controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        min-width: 0;
+        margin: 8px 0;
+      }
+      .alt-panel-controls label {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+      .alt-panel-controls > .btn {
+        flex: 0 1 auto;
+        max-width: 100%;
+        white-space: normal;
+      }
       .alt-legend {
         display: flex;
         gap: 12px;
@@ -3658,12 +3677,15 @@
             showAlternatives(index, photoId, showUsed.checked);
           };
           showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
-          panel.append(showUsedLabel);
           const hasOnnxIndex = Boolean(r.index_available);
           const indexButton = document.createElement("button");
           indexButton.type = "button";
           indexButton.className = hasOnnxIndex ? "btn ghost" : "btn secondary";
           indexButton.textContent = hasOnnxIndex ? "Odśwież indeks ONNX" : "Indeksuj zdjęcia lokalnie (ONNX)";
+          const panelControls = document.createElement("div");
+          panelControls.className = "alt-panel-controls";
+          panelControls.append(showUsedLabel, indexButton);
+          panel.append(panelControls);
           indexButton.onclick = async () => {
             indexButton.disabled = true;
             try {
@@ -3713,7 +3735,6 @@
               humanError(error);
             }
           };
-          panel.append(indexButton);
           appendAlternativeGroup(
             panel,
             "Ten sam moment",
@@ -3979,7 +4000,8 @@
                 }
                 return;
               }
-              const url = withExcludedPhotos(endpoint + "/search?query=" + encodeURIComponent(value), hiddenIds(), includeUsed);
+              const mediaSuffix = mediaFilter === "photo" ? "&media_type=photo" : "";
+              const url = withExcludedPhotos(endpoint + "/search?query=" + encodeURIComponent(value) + mediaSuffix, hiddenIds(), includeUsed);
               const response = await api(url, null, "GET");
               hint.textContent = String(response.matching_mode || "").startsWith("ONNX ·")
                 ? "ONNX · wyszukiwanie po treści zdjęć"

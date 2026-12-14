@@ -220,6 +220,8 @@ def evaluate_project(
             query_embedding=query_embedding,
             vision_config=config,
             result_limit=24,
+            media_type=media_type,
+            max_per_burst=config.get("text_max_per_burst_gallery", 3),
         )
         returned = result.get("similar", [])
         source_counts = Counter(

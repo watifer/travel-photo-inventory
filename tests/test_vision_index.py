@@ -81,9 +81,33 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["image_min_similarity"], 0.77)
             self.assertEqual(result["image_top_margin"], 0.065)
             self.assertEqual(result["text_min_similarity"], 0.088)
-            self.assertEqual(result["text_top_margin"], 0.020)
+            self.assertEqual(result["text_top_margin"], 0.045)
+            self.assertEqual(result["text_max_per_burst_gallery"], 3)
+            self.assertEqual(result["text_max_per_burst_alternatives"], 2)
             self.assertEqual(result["text_query_template"], "zdjęcie przedstawiające {query}")
             self.assertEqual(result["lexical_bonus"], 0.06)
+
+    def test_text_max_per_burst_config_rejects_nonpositive_and_boolean_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.yaml"
+            for invalid in ("0", "-2", "true", "false"):
+                with self.subTest(invalid=invalid):
+                    config.write_text(
+                        "vision_index:\n"
+                        f"  text_max_per_burst_gallery: {invalid}\n"
+                        f"  text_max_per_burst_alternatives: {invalid}\n",
+                        encoding="utf-8",
+                    )
+                    result = vision_index.load_vision_config(config)
+                    self.assertEqual(result["text_max_per_burst_gallery"], 3)
+                    self.assertEqual(result["text_max_per_burst_alternatives"], 2)
+            config.write_text(
+                "vision_index:\n  text_max_per_burst_gallery: 4\n  text_max_per_burst_alternatives: 7\n",
+                encoding="utf-8",
+            )
+            result = vision_index.load_vision_config(config)
+            self.assertEqual(result["text_max_per_burst_gallery"], 4)
+            self.assertEqual(result["text_max_per_burst_alternatives"], 7)
 
     def test_index_persistence_incremental_and_model_mismatch(self) -> None:
         try:
@@ -325,7 +349,10 @@ class VisionIndexOfflineTests(unittest.TestCase):
             ids = [card["photo_id"] for card in result["similar"]]
             self.assertNotIn("bbbbbbbbbbbb", ids)  # SigLIP cosine 0.04 is below threshold.
             self.assertIn("cccccccccccc", ids)  # Raw cosine 0.15 passes threshold.
-            self.assertNotIn("dddddddddddd", ids)  # ONNX ignores matching folder tags below visual threshold.
+            self.assertIn("dddddddddddd", ids)  # LEX admits matching tags despite a below-threshold cosine.
+            lexical_card = next(card for card in result["similar"] if card["photo_id"] == "dddddddddddd")
+            self.assertEqual(lexical_card["match_source"], "lexical")
+            self.assertEqual(lexical_card["similarity"], 0.02)
 
     def test_optional_imports_are_lazy_for_module_and_creator(self) -> None:
         optional = {name: None for name in ("numpy", "onnxruntime", "tokenizers", "huggingface_hub")}
