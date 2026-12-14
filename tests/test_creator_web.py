@@ -352,6 +352,34 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(response["matching_mode"], "Lokalny fallback leksykalny")
         self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
 
+    def test_gallery_media_type_is_validated_and_filtered_server_side(self):
+        manifest = self.app._manifest(self.project)
+        video_id = "abcdef123456"
+        manifest["photos"].append({
+            "photo_id": video_id, "relative_path": "day/clip.mp4",
+            "preview_path": f"previews/{video_id}.jpg", "media_type": "video",
+        })
+        self.write_json("manifest.json", manifest)
+        self.write_json("vision_notes.json", {"photos": [
+            {"photo_id": self.ids[1], "vision_notes": "Wielbłąd na pustyni."},
+            {"photo_id": video_id, "vision_notes": "Camels walking through a desert."},
+        ]})
+        with patch("photo_inventory.vision_index.model_status", return_value={"ready": False}):
+            photo_status, _type, photo_body = self.request(
+                f"/api/project/{self.project_id}/photos/search?query=camel&media_type=photo&include_used=1"
+            )
+            video_status, _type, video_body = self.request(
+                f"/api/project/{self.project_id}/photos/search?query=camel&media_type=video&include_used=1"
+            )
+        self.assertEqual(photo_status, 200)
+        self.assertEqual(video_status, 200)
+        self.assertEqual([p["photo_id"] for p in json.loads(photo_body)["photos"]], [self.ids[1]])
+        self.assertEqual([p["photo_id"] for p in json.loads(video_body)["photos"]], [video_id])
+        bad_status, _type, _body = self.request(
+            f"/api/project/{self.project_id}/photos/search?query=camel&media_type=audio"
+        )
+        self.assertEqual(bad_status, 400)
+
     def test_alternative_query_searches_notes_folder_tags_and_filenames_without_changing_burst_group(self):
         extra_ids = [f"{number:012d}" for number in range(3, 7)]
         manifest = self.app._manifest(self.project)
@@ -386,8 +414,7 @@ class CreatorWebTests(unittest.TestCase):
         response = json.loads(body)
         self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
         result_ids = {photo["photo_id"] for photo in response["similar_photos"]}
-        self.assertEqual(result_ids, set(extra_ids[:3]))
-        self.assertNotIn(extra_ids[3], result_ids, "Query search must still return at most one representative per burst")
+        self.assertEqual(result_ids, set(extra_ids), "Text alternatives now allow two representatives from a burst")
         self.assertFalse(set(self.ids) & result_ids)
 
     def test_visual_alternatives_ignore_filename_tags_and_use_default_point_seventy_seven_threshold(self):
@@ -451,7 +478,7 @@ class CreatorWebTests(unittest.TestCase):
             )["similar"]
 
         sparse = search([0.114, 0.089, 0.080])
-        self.assertEqual([card["similarity"] for card in sparse], [0.114])
+        self.assertEqual([card["similarity"] for card in sparse], [0.114, 0.089])
         dense = search([0.113, 0.108, 0.095])
         self.assertEqual([card["similarity"] for card in dense], [0.113, 0.108, 0.095])
         self.assertEqual(search([0.087, 0.080]), [])
@@ -477,9 +504,9 @@ class CreatorWebTests(unittest.TestCase):
             vision_config={"text_min_similarity": 0.10, "text_top_margin": 0.50, "lexical_bonus": 0.50, "category_mismatch_penalty": 0.50},
         )
         cards = result["similar"]
-        self.assertEqual([card["photo_id"] for card in cards], [ids[1], ids[2]])
-        self.assertEqual([card["similarity"] for card in cards], [0.4, 0.34])
-        self.assertNotIn(ids[4], [card["photo_id"] for card in cards], "Matching filename and tags cannot admit a visually poor image")
+        self.assertEqual([card["photo_id"] for card in cards], [ids[1], ids[2], ids[4]])
+        self.assertEqual([card["similarity"] for card in cards], [0.4, 0.34, 0.02])
+        self.assertEqual(cards[-1]["match_source"], "lexical", "A matching filename/tag must survive low cosine through LEX")
 
     def test_video_search_cards_expose_media_metadata_for_badges(self):
         photo_id, video_id = "111111111111", "abcdef123456"
@@ -725,8 +752,11 @@ class CreatorWebTests(unittest.TestCase):
         status, _content_type, page = self.request("/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        self.assertIn(".alt-panel{grid-column:1/-1", compact_style(html))
+        style = compact_style(html)
+        self.assertIn(".alt-panel{grid-column:1/-1", style)
+        self.assertIn(".alt-panel-controls{display:flex;flex-wrap:wrap", style)
         self.assertIn("alt-panel-head", html)
+        self.assertIn('panelControls.className = "alt-panel-controls"', compact_script(html))
         self.assertIn("Ten sam moment", html)
         self.assertIn("Podobny temat / kadr", html)
         self.assertIn("alt-search", html)
@@ -735,6 +765,7 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
         self.assertIn("Odśwież indeks ONNX", html)
         self.assertIn("/search?query=", html)
+        self.assertIn('mediaFilter==="photo"?"&media_type=photo":""', compact(compact_script(html)))
         self.assertIn("Pokaż też już użyte", html)
         self.assertIn("Szukaj po treści zdjęcia", html)
         self.assertIn("ONNX · podobieństwo obraz→obraz", html)

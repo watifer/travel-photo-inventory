@@ -940,6 +940,7 @@ class CreatorApp:
             project_id, photo_id, folder, by_id, moments, query,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
             exclude_ids=excluded,
+            max_per_burst=(vision_config.get("text_max_per_burst_alternatives", 2) if query else 1),
         )
         if query and query_embedding is not None and embeddings:
             result["matching_mode"] = "ONNX · tekst→obraz"
@@ -956,7 +957,10 @@ class CreatorApp:
         query: str,
         *,
         exclude_ids: list[str] | None = None,
+        media_type: str = "all",
     ) -> dict[str, Any]:
+        if media_type not in {"all", "photo", "video"}:
+            raise ValueError("media_type musi mieć wartość all, photo albo video.")
         if not isinstance(query, str) or not query.strip() or len(query) > 200:
             raise ValueError("Wpisz hasło wyszukiwania (maksymalnie 200 znaków).")
         query = query.strip()
@@ -989,7 +993,8 @@ class CreatorApp:
         result = rank_alternatives(
             project_id, "gallery-search-base", folder, by_id, moments, query,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
-            exclude_ids=excluded, result_limit=24,
+            exclude_ids=excluded, result_limit=24, media_type=media_type,
+            max_per_burst=vision_config.get("text_max_per_burst_gallery", 3),
         )
         result["matching_mode"] = (
             "ONNX · tekst→obraz" if query_embedding is not None and embeddings
@@ -2244,11 +2249,17 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     project_id = path.split("/")[3]
                     query_params = parse_qs(parsed.query, keep_blank_values=True)
                     query_values = query_params.get("query", [""])
+                    media_values = query_params.get("media_type", ["all"])
+                    if len(media_values) != 1 or media_values[0] not in {"all", "photo", "video"}:
+                        raise ValueError("media_type musi mieć wartość all, photo albo video.")
                     include_used = query_params.get("include_used") == ["1"]
                     supplied_excludes = [] if include_used else query_params.get("exclude_ids")
                     if supplied_excludes is not None and len(supplied_excludes) > 1000:
                         raise ValueError("Za dużo identyfikatorów wykluczonych zdjęć.")
-                    search = app.search_photos(project_id, query_values[0], exclude_ids=supplied_excludes)
+                    search = app.search_photos(
+                        project_id, query_values[0], exclude_ids=supplied_excludes,
+                        media_type=media_values[0],
+                    )
                     result = {"photos": search["similar"], "matching_mode": search["matching_mode"], "index_available": search["index_available"]}
                 elif re.fullmatch(r"/api/project/[^/]+/photos", path):
                     project_id = path.split("/")[3]
