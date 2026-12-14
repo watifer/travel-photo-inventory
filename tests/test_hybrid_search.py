@@ -6,7 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from photo_inventory.creator_alternatives import rank_alternatives
+from photo_inventory.creator_alternatives import (
+    LEXICAL_COSINE_TIEBREAK_WEIGHT,
+    LEXICAL_ONLY_WEIGHT,
+    _lexical_strength,
+    rank_alternatives,
+)
 
 
 class HybridSearchTests(unittest.TestCase):
@@ -130,6 +135,46 @@ class HybridSearchTests(unittest.TestCase):
         self.assertEqual([c["photo_id"] for c in cards], ["000000000051"])
         with self.assertRaises(ValueError):
             self.rank(candidates, media_type="audio")
+
+    def test_baobab_uses_stemmer_without_inheriting_tree_or_palm_aliases(self):
+        for query in ("baobab", "baobabu", "baobabów"):
+            with self.subTest(query=query):
+                self.assertEqual(_lexical_strength(query, ["w cieniu baobabu"]), (True, 1.0))
+                self.assertEqual(_lexical_strength(query, ["w cieniu palmy"]), (False, 0.0))
+                self.assertEqual(_lexical_strength(query, ["w cieniu drzewa"]), (False, 0.0))
+
+    def test_explicit_lexical_at_point_zero_seven_beats_threshold_onnx(self):
+        cards = self.rank(
+            {
+                "000000000071": {"score": 0.088},
+                "000000000072": {"score": 0.070, "note": "Filiżanka kawy."},
+            },
+            query="kawa",
+            text_margin=0.045,
+        )["similar"]
+        self.assertEqual([card["photo_id"] for card in cards], ["000000000072", "000000000071"])
+        self.assertEqual(cards[0]["match_source"], "lexical")
+        self.assertEqual(cards[1]["match_source"], "onnx")
+        lexical_rank_score = (
+            max(0.070, 0.088)
+            + LEXICAL_ONLY_WEIGHT
+            + LEXICAL_COSINE_TIEBREAK_WEIGHT * 0.070 / 0.088
+        )
+        self.assertAlmostEqual(lexical_rank_score, 0.10618, places=5)
+        self.assertGreater(lexical_rank_score, 0.088)
+
+    def test_strong_onnx_at_point_one_thirteen_beats_low_cosine_lexical(self):
+        cards = self.rank(
+            {
+                "000000000081": {"score": 0.113},
+                "000000000082": {"score": 0.060, "note": "Filiżanka kawy."},
+            },
+            query="kawa",
+            text_margin=0.045,
+        )["similar"]
+        self.assertEqual([card["photo_id"] for card in cards], ["000000000081", "000000000082"])
+        self.assertEqual([card["match_source"] for card in cards], ["onnx", "lexical"])
+        self.assertEqual([card["similarity"] for card in cards], [0.113, 0.060])
 
     def test_image_to_image_still_uses_one_best_card_per_burst(self):
         candidates = {

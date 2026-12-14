@@ -10,7 +10,7 @@ import unicodedata
 
 # Ranking-only nudges calibrated for the raw SigLIP 2 cosine scale.
 HYBRID_LEXICAL_WEIGHT = 0.030
-LEXICAL_ONLY_WEIGHT = 0.025
+LEXICAL_ONLY_WEIGHT = 0.015
 LEXICAL_COSINE_TIEBREAK_WEIGHT = 0.004
 
 _STEM_SUFFIXES = ("owie", "ami", "ach", "owi", "em", "om", "ie", "y", "i", "a", "e", "u", "o")
@@ -62,7 +62,7 @@ _MOTIF_ALIASES = {
     "cliff": {"klif", "klify", "klifie", "klifu", "klifem", "cliff", "cliffs", "skala", "skaly", "skalist", "skalisty", "skalista", "skaliste", "skalistego", "skalnym", "urwisko", "zbocze", "zboczu"},
     "camel": {"wielblad", "wielblada", "wielblady", "wielbladem", "wielbladow", "camel", "camels"},
     "cattle": {"krowa", "krowy", "krowe", "krowami", "byk", "bydlo", "cow", "cows", "cattle"},
-    "trees": {"baobab", "baobabu", "drzewo", "drzewa", "drzew", "palma", "palmy", "palm", "palms", "tree", "trees", "bananowiec", "bananowce"},
+    "trees": {"drzewo", "drzewa", "drzew", "palma", "palmy", "palm", "palms", "tree", "trees", "bananowiec", "bananowce"},
     "coconut": {"coconut", "coconuts", "kokos", "kokosa", "kokosy", "kokosow"},
     "coffee_terrace": {"kawa", "kawe", "kawy", "kawie", "kawę", "filizanka", "filizanki", "coffee", "coffees", "espresso", "taras", "tarasu", "tarasie"},
     "vehicle": {"terenowy", "terenowa", "terenowym", "samochod", "samochodu", "autem", "auto", "auta", "pojazd", "pojazdu", "car", "cars", "offroad", "jeep"},
