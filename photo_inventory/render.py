@@ -2301,9 +2301,13 @@ def build_ffmpeg_command(
             if scene.clip_start_s > 0:
                 command.extend(["-ss", f"{scene.clip_start_s:.9f}"])
             command.extend(["-t", f"{input_duration:.9f}", "-i", str(asset.primary)])
-        elif asset.is_video or (segment.kind == "scene" and segment.scene is not None and segment.scene.scene_type == "photo"):
-            # zoompan can animate a single photo input frame. Static title cards
-            # must loop so their full planned duration is available to xfade.
+        elif asset.is_video or (
+            segment.kind == "scene" and segment.scene is not None
+            and segment.scene.scene_type == "photo"
+            and not (config.landscape_fit == "fill" and segment.scene.preserve_full_frame)
+        ):
+            # Ken Burns filters animate one still frame; the opt-in composed
+            # full-frame asset is static and must be looped for its whole segment.
             command.extend(["-i", str(asset.primary)])
         else:
             command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.primary)])

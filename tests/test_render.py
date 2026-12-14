@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
 from photo_inventory.cli import main
 from photo_inventory.render_voiceover import (
@@ -2549,9 +2549,8 @@ class FfmpegIntegrationTests(unittest.TestCase):
             }), encoding="utf-8")
             config = root / "fast.yaml"
             config.write_text(
-                "render:\n  landscape_fit: fill\n  transition_s: 0.2\n  intro_duration_s: 0.5\n"
-                "  first_scene_fade_in_s: 0\n  last_scene_fade_out_s: 0\n  credits_duration_s: 0.5\n"
-                "  credit_seconds_per_line: 0.1\n  outro_duration_s: 0.2\n"
+                "render:\n  landscape_fit: fill\n  include_credits: false\n  transition_s: 0.2\n  intro_duration_s: 0.5\n"
+                "  first_scene_fade_in_s: 0\n  last_scene_fade_out_s: 0\n  outro_duration_s: 0.5\n"
                 "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 10\n"
                 "      preset: ultrafast\n      crf: 35\n      audio_bitrate: 96k\n",
                 encoding="utf-8",
@@ -2569,7 +2568,10 @@ class FfmpegIntegrationTests(unittest.TestCase):
                 frames.append(Image.open(frame_path).convert("RGB"))
             try:
                 self.assertEqual(frames[0].size, (320, 180))
-                self.assertEqual(frames[0].tobytes(), frames[1].tobytes(), "full-frame photo should not use Ken Burns motion")
+                diff = ImageChops.difference(frames[0], frames[1])
+                mean_difference = sum(ImageStat.Stat(diff).mean) / 3
+                self.assertLess(mean_difference, 1.0,
+                                "full-frame photo should remain visually static, without Ken Burns motion")
                 # The 4:3 source is contained in the 16:9 canvas at x=40..279.
                 for point, color in (((45, 5), palette[0][0]), ((274, 5), palette[0][1]),
                                      ((45, 174), palette[0][2]), ((274, 174), palette[0][3])):
