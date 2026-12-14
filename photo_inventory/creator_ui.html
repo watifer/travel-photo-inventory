@@ -525,13 +525,28 @@
         background: #e7f3f0;
         color: #14544f;
       }
-      .scene-thumb {
+      .scene-preview-frame {
         width: 155px;
-        height: 125px;
-        object-fit: contain;
-        background: #e8ebee;
+        aspect-ratio: 16 / 9;
+        overflow: hidden;
+        position: relative;
+        border-radius: 8px;
+        background: #111;
+        cursor: zoom-in;
+      }
+      .scene-thumb {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        background: #111;
         border-radius: 8px;
       }
+      .preserve-frame-control { display: block; margin: 8px 0; font-size: .88rem; }
+      .crop-modal-preview { position: relative; width: 100%; max-width: 720px; aspect-ratio: 16 / 9; margin: 12px auto; overflow: hidden; background: #111; }
+      .crop-modal-bg, .crop-modal-source { position: absolute; inset: 0; width: 100%; height: 100%; }
+      .crop-modal-bg { object-fit: cover; filter: blur(14px) brightness(.55); transform: scale(1.08); }
+      .crop-modal-source { object-fit: contain; }
+      .crop-band { position: absolute; left: 0; right: 0; background: rgba(225, 67, 48, .30); border-block: 1px solid rgba(255,255,255,.85); pointer-events: none; }
       .title-card-thumb {
         width: 155px;
         height: 125px;
@@ -1396,6 +1411,13 @@
             object-fit: contain;
           "
         />
+        <div class="crop-modal-preview hidden" id="cropModalPreview" aria-label="Podgląd kadru 16:9">
+          <img class="crop-modal-bg" id="cropModalBackground" alt="" />
+          <img class="crop-modal-source" id="cropModalSource" alt="Pełne zdjęcie w kadrze 16:9" />
+          <div class="crop-band" id="cropModalTopBand"></div>
+          <div class="crop-band" id="cropModalBottomBand"></div>
+        </div>
+        <label class="preserve-frame-control hidden" id="cropModalControl"><input type="checkbox" id="cropModalCheckbox" /> Zachowaj pełne zdjęcie (tło rozmyte)</label>
         <video
           id="lightboxVideo"
           controls
@@ -3079,9 +3101,16 @@
             visual.className = "scene-thumb";
             setImage(visual, "/api/projects/" + encodeURIComponent(project.project_id) + "/preview/" + encodeURIComponent(scene.photo_id));
             visual.alt = "Zdjęcie sceny " + (i + 1);
-            visual.title = "Kliknij, aby powiększyć zdjęcie";
-            visual.style.cursor = "zoom-in";
-            visual.onclick = () => openLightbox(scene.photo_id, i + 1);
+            visual.title = "Kliknij, aby zobaczyć podgląd kadru 16:9";
+            const bias = Number(scene.crop_vertical_bias ?? project.crop_vertical_bias ?? 0.38);
+            const cropActive = project?.state?.landscape_fit === "fill" && scene.crop_eligible === true && scene.preserve_full_frame !== true;
+            visual.style.objectFit = cropActive ? "cover" : "contain";
+            visual.style.objectPosition = `50% ${Math.max(0, Math.min(1, bias)) * 100}%`;
+            visual.onclick = () => openLightbox(scene.photo_id, i + 1, { cropScene: scene, sceneIndex: i });
+            const previewFrame = document.createElement("div");
+            previewFrame.className = "scene-preview-frame";
+            previewFrame.append(visual);
+            visual = previewFrame;
           }
           const body = document.createElement("div");
           const title = document.createElement("b");
@@ -3242,7 +3271,18 @@
           time.step = ".5";
           time.value = scene.duration_s ?? (isTitleCard ? 2.5 : 4);
           time.onchange = () => editScene({ action: "update", index: i, duration_s: Number(time.value) });
-          body.append(title, label, caption, time, actions);
+          body.append(title, label);
+          if (!isTitleCard && !isVideo && project?.state?.landscape_fit === "fill" && scene.crop_eligible === true) {
+            const preserveLabel = document.createElement("label");
+            preserveLabel.className = "preserve-frame-control";
+            const preserveCheckbox = document.createElement("input");
+            preserveCheckbox.type = "checkbox";
+            preserveCheckbox.checked = scene.preserve_full_frame === true;
+            preserveCheckbox.onchange = () => editScene({ action: "update", index: i, preserve_full_frame: preserveCheckbox.checked });
+            preserveLabel.append(preserveCheckbox, document.createTextNode(" Zachowaj pełne zdjęcie (tło rozmyte)"));
+            body.append(preserveLabel);
+          }
+          body.append(caption, time, actions);
           card.append(visual, body);
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
@@ -4020,6 +4060,8 @@
         lightboxVideo.load();
         lightboxVideo.classList.add("hidden");
         $("lightboxImage").classList.remove("hidden");
+        $("cropModalPreview").classList.add("hidden");
+        $("cropModalControl").classList.add("hidden");
         $("photoLightbox").classList.add("hidden");
         lightboxPhotoId = null;
         lightboxPrimaryHandler = null;
@@ -4072,6 +4114,28 @@
           lightboxVideo.classList.add("hidden");
           $("lightboxImage").classList.remove("hidden");
           $("lightboxImage").src = mediaUrl;
+        }
+        const cropScene = actions?.cropScene;
+        const cropPreview = $("cropModalPreview");
+        const cropControl = $("cropModalControl");
+        const modalCheckbox = $("cropModalCheckbox");
+        const cropPreviewActive = media.media_type !== "video" && cropScene?.crop_eligible === true;
+        cropPreview.classList.toggle("hidden", !cropPreviewActive);
+        cropControl.classList.toggle("hidden", !cropPreviewActive || project?.state?.landscape_fit !== "fill");
+        if (cropPreviewActive) {
+          $("cropModalBackground").src = mediaUrl;
+          $("cropModalSource").src = mediaUrl;
+          const topCrop = Math.max(0, Number(cropScene.top_crop_percent) || 0);
+          const bottomCrop = Math.max(0, Number(cropScene.bottom_crop_percent) || 0);
+          $("cropModalTopBand").style.height = `${topCrop}%`;
+          $("cropModalTopBand").style.top = "0";
+          $("cropModalBottomBand").style.height = `${bottomCrop}%`;
+          $("cropModalBottomBand").style.bottom = "0";
+          modalCheckbox.checked = cropScene.preserve_full_frame === true;
+          modalCheckbox.onchange = () => editScene({ action: "update", index: actions.sceneIndex, preserve_full_frame: modalCheckbox.checked });
+        } else {
+          $("cropModalBackground").removeAttribute("src");
+          $("cropModalSource").removeAttribute("src");
         }
         $("openSystemPhoto").textContent = media.media_type === "video"
           ? "Otwórz w systemowym odtwarzaczu"

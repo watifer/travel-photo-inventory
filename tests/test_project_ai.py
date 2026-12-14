@@ -1605,6 +1605,20 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(preserved["scenes"][0]["caption"], "INTRO")
         self.assertEqual(preserved["plan_checks"]["normalizations"], [])
 
+    def test_storyboard_validator_keeps_stable_scene_id_only_for_same_photo(self):
+        photo_id = "0123456789ab"
+        original = {"scene_type": "photo", "photo_id": photo_id, "scene_id": "stable-photo-1"}
+        same = _validate_storyboard({"title": "Kadry", "scenes": [
+            {"photo_id": photo_id, "scene_id": "stable-photo-1", "caption": "Widok", "duration_s": 4},
+        ]}, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=1,
+            existing_storyboard_to_revise={"scenes": [original]})
+        self.assertEqual(same["scenes"][0]["scene_id"], "stable-photo-1")
+        changed = _validate_storyboard({"title": "Kadry", "scenes": [
+            {"photo_id": photo_id, "scene_id": "other-id", "caption": "Widok", "duration_s": 4},
+        ]}, allowed_photo_ids={photo_id}, allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=1,
+            existing_storyboard_to_revise={"scenes": [original]})
+        self.assertNotIn("scene_id", changed["scenes"][0])
+
     def test_storyboard_ai_accepts_title_cards_and_prompt_preserves_them(self):
         photo_id = "0123456789ab"
         response = {"title": "Podróż", "story_plan": [
