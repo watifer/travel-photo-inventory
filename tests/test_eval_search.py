@@ -78,9 +78,13 @@ class EvalSearchTests(unittest.TestCase):
             script = Path(__file__).resolve().parents[1] / "tools" / "eval_search.py"
             env = dict(os.environ)
             env["PYTHONPATH"] = str(script.parents[1]) + os.pathsep + env.get("PYTHONPATH", "")
+            # Reproduce legacy Windows console defaults; the CLI must switch to
+            # UTF-8 before printing Polish query text and paths.
+            env["PYTHONIOENCODING"] = "cp1252"
             completed = subprocess.run(
                 [sys.executable, str(script), "--project", str(project), "--cases", str(cases), "--top-k", "3"],
-                cwd=script.parents[1], env=env, capture_output=True, text=True, check=False,
+                cwd=script.parents[1], env=env, capture_output=True,
+                text=True, encoding="utf-8", check=False,
             )
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn('"photos": 1', completed.stdout)

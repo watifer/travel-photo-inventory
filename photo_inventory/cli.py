@@ -174,6 +174,7 @@ def _ai_main(argv: list[str]) -> int:
     storyboard.add_argument("--participants", help="Osoby z pola ‘Kto był’ do wyboru narracji auto.")
     storyboard.add_argument("--execute", action="store_true", help="Jawnie zezwala na wywołanie Gemini API.")
     storyboard.add_argument("--force", action="store_true", help="Jawnie zezwala zastąpić istniejący storyboard.json.")
+    storyboard.add_argument("--no-visual-review", action="store_true", help="Pomiń drugi, multimodalny przegląd miniatur w tym uruchomieniu.")
 
     args = parser.parse_args(argv)
     if args.list_models:
@@ -237,6 +238,7 @@ def _ai_main(argv: list[str]) -> int:
                 participants=args.participants,
                 execute=args.execute,
                 force=args.force,
+                no_visual_review=args.no_visual_review,
             )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Błąd AI: {exc}", file=sys.stderr)

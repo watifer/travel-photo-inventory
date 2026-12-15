@@ -299,7 +299,8 @@ class AiPipelineTests(unittest.TestCase):
             "retry_initial_delay_s: 0.1\n"
             "retry_max_delay_s: 0.2\n"
             "min_scenes: 3\n"
-            "max_scenes: 8\n",
+            "max_scenes: 8\n"
+            "storyboard_visual_review: false\n",
             encoding="utf-8",
         )
         self.facts = self.root / "fakty.md"
@@ -941,7 +942,8 @@ class AiPipelineTests(unittest.TestCase):
         ids = self.write_project(1, with_vision_notes=True)
         vision_config = self.root / "vision-model-config.yaml"
         vision_config.write_text(
-            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n",
+            "model: models/main-flash\nvision_model: models/gemini-3.5-flash-lite\n"
+            "storyboard_visual_review: false\n",
             encoding="utf-8",
         )
         models_used = []
@@ -1140,6 +1142,270 @@ class AiPipelineTests(unittest.TestCase):
             if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
         ]
         self.assertEqual(resumed_ids, expected_retry_ids)
+
+    def _write_visual_review_config(self, *, extra: int = 2) -> Path:
+        path = self.root / "visual-review-config.yaml"
+        path.write_text(
+            "model: models/main-flash\n"
+            "vision_model: models/vision-stage-a\n"
+            "max_retries: 0\n"
+            "retry_initial_delay_s: 0.1\n"
+            "retry_max_delay_s: 0.2\n"
+            "min_scenes: 2\n"
+            "max_scenes: 3\n"
+            "storyboard_visual_review: true\n"
+            "storyboard_visual_max_candidates: 10\n"
+            "storyboard_visual_thumbnail_px: 512\n"
+            f"storyboard_oversample_extra: {extra}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    @staticmethod
+    def _stage_one_visual_story(ids, *, scene_order_ids=None, title_card=False):
+        ordered_ids = scene_order_ids or ids
+        scenes = []
+        for index, photo_id in enumerate(ordered_ids, start=1):
+            scenes.append({
+                "scene_order": index,
+                "photo_id": photo_id,
+                "caption": f"ROBOCZY PODPIS {photo_id}",
+                "duration_s": 4.5,
+                "uncertain": index == 4,
+                "facts_used": ["F1"],
+                "beat_index": 1,
+            })
+            if title_card and index == 1:
+                scenes.append({
+                    "scene_order": index + 1,
+                    "scene_type": "title_card",
+                    "photo_id": None,
+                    "caption": "Przejście do miasta",
+                    "duration_s": 2.5,
+                })
+        # Keep requested order numbers contiguous after inserting an optional card.
+        for index, scene in enumerate(scenes, start=1):
+            scene["scene_order"] = index
+        return {
+            "title": "Wspomnienia z podróży",
+            "story_plan": [{"beat_index": 1, "title": "Wyruszamy", "moment_ids": [], "note": "Pierwszy etap."}],
+            "scenes": scenes,
+        }
+
+    def test_no_visual_review_cli_flag_keeps_storyboard_text_only_and_explains_dry_run(self):
+        self.write_project(2, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            exit_code = main([
+                "ai", "storyboard", "--project-id", "test-project",
+                "--project-dir", str(self.project), "--config", str(config),
+                "--min-scenes", "1", "--max-scenes", "2", "--no-visual-review",
+            ])
+        self.assertEqual(exit_code, 0)
+        self.assertIn("wyłączono flagą --no-visual-review", output.getvalue())
+        self.assertIn("Miniatury nie zostaną wysłane do API.", output.getvalue())
+        self.assertIn("TRYB DRY-RUN", output.getvalue())
+        self.assertNotIn("Krok 2 (Vision): włączony", output.getvalue())
+
+    def test_storyboard_visual_review_oversamples_uses_alias_schema_and_saves_diagnostics(self):
+        ids = self.write_project(5, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+        calls = []
+
+        def generate(kwargs, _call):
+            contents = kwargs["contents"]
+            calls.append("step-one" if isinstance(contents, str) else "step-two")
+            self.assertEqual(kwargs["model"], "main-flash", "both storyboard steps use the configured main model")
+            if isinstance(contents, str):
+                self.assertIn("jawnie ustawiony zakres 4–5 scen", contents)
+                return SimpleNamespace(text=json.dumps(stage_one))
+            self.assertIsInstance(contents, list)
+            review_text = "\n".join(
+                part.text for part in contents if isinstance(getattr(part, "text", None), str)
+            )
+            self.assertIn("[C01]", review_text)
+            self.assertIn("[C05]", review_text)
+            self.assertNotIn("ROBOCZY PODPIS", review_text)
+            self.assertNotIn("C:/private/photos", review_text)
+            self.assertNotIn("latitude_decimal_degrees", review_text)
+            schema = kwargs["config"].response_json_schema
+            items_schema = schema["properties"]["items"]
+            item_schema = items_schema["items"]
+            self.assertEqual(item_schema["properties"]["alias"]["enum"], [f"C{i:02d}" for i in range(1, 6)])
+            self.assertEqual(item_schema["required"], ["alias", "caption"])
+            self.assertEqual(kwargs["config"].temperature, 0.2)
+            self.assertEqual(kwargs["config"].max_output_tokens, 8192)
+            self.assertEqual(kwargs["config"].http_options.timeout, 120_000)
+            return SimpleNamespace(text=json.dumps({"items": [
+                {"alias": "C01", "caption": "Kamienne uliczki budzą się do życia."},
+                {"alias": "C04", "caption": "Na końcu drogi czeka spokojny plac."},
+            ]}))
+
+        fake = FakeClient(generate)
+        progress = []
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, execute=True, client=fake,
+                stream=io.StringIO(), progress_callback=lambda *args: progress.append(args),
+            )
+
+        self.assertEqual(calls, ["step-one", "step-two"])
+        self.assertEqual(result["api_calls"], 2)
+        diagnostics = result["visual_review"]
+        self.assertTrue(diagnostics["used"])
+        self.assertFalse(diagnostics["fallback"])
+        self.assertEqual(diagnostics["candidates_count"], 5)
+        self.assertEqual(diagnostics["thumbnail_count"], 5)
+        self.assertEqual(diagnostics["kept_count"], 2)
+        self.assertEqual(diagnostics["dropped_photo_ids"], [ids[1], ids[2], ids[4]])
+        self.assertEqual(len(progress), 4)
+        self.assertIn("Etap 1/2", progress[0][2])
+        self.assertIn("Etap 2/2", progress[2][2])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["visual_review"], diagnostics)
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [ids[0], ids[3]])
+        self.assertEqual(saved["scenes"][0]["caption"], "Kamienne uliczki budzą się do życia.")
+        self.assertEqual(saved["scenes"][0]["duration_s"], 4.5)
+        self.assertTrue(saved["scenes"][1]["uncertain"], "Step 2 must not erase Stage 1 uncertainty metadata")
+        self.assertEqual(saved["scenes"][0]["beat_index"], 1)
+        self.assertEqual(saved["story_plan"][0]["title"], "Wyruszamy")
+
+    def test_storyboard_visual_review_retries_once_then_trims_fallback_endpoints(self):
+        ids = self.write_project(5, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+
+        def fail_review(kwargs, call_number):
+            if isinstance(kwargs["contents"], str):
+                return SimpleNamespace(text=json.dumps(stage_one))
+            return SimpleNamespace(text=json.dumps({"items": []}))
+
+        fake = FakeClient(fail_review)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, execute=True, client=fake, stream=output,
+            )
+
+        self.assertEqual(len(fake.models.calls), 3, "one Stage 1 call plus exactly two Step 2 attempts")
+        self.assertEqual(result["api_calls"], 3)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertEqual(result["scene_count"], 3)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            [scene["photo_id"] for scene in saved["scenes"]],
+            [ids[0], ids[2], ids[4]],
+            "deterministic fallback keeps the text draft's opening and finale",
+        )
+        self.assertIn("zapisuję bezpiecznie przycięty storyboard z Kroku 1", output.getvalue())
+
+    def test_storyboard_visual_review_without_any_safe_preview_uses_text_only_fallback(self):
+        ids = self.write_project(5, with_vision_notes=True)
+        for photo_id in ids:
+            (self.project / "previews" / f"{photo_id}.jpg").unlink()
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+        fake = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=json.dumps(stage_one)))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(len(fake.models.calls), 1, "text-only candidates must not trigger an image API call")
+        diagnostics = result["visual_review"]
+        self.assertFalse(diagnostics["used"])
+        self.assertTrue(diagnostics["fallback"])
+        self.assertEqual(diagnostics["thumbnail_count"], 0)
+        self.assertEqual(diagnostics["candidates_without_preview"], 5)
+        self.assertIn("brak dostępnych miniatur", diagnostics["fallback_reason"])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [ids[0], ids[2], ids[4]])
+
+    def test_visual_review_skips_repeated_video_cuts_to_preserve_stage_one_scenes(self):
+        photo_ids = self.write_project(2, with_vision_notes=True)
+        video_id = "abcdef123456"
+        _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["photos"].append({
+            **_photo(video_id, index=3), "relative_path": "clip.mp4", "media_type": "video",
+            "duration_s": 12.0, "has_audio": True,
+        })
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        notes_path = self.project / "vision_notes.json"
+        notes = json.loads(notes_path.read_text(encoding="utf-8"))
+        notes["photos"].append({
+            "photo_id": video_id, "media_type": "video", "duration_s": 12.0,
+            "has_audio": True, "taken_at": None, "folder_tags": [], "place_label": None,
+            "vision_notes": "Ruch uliczny w krótkim klipie.",
+        })
+        notes_path.write_text(json.dumps(notes), encoding="utf-8")
+        config = self._write_visual_review_config(extra=2)
+        stage_one = {"title": "Miasto", "scenes": [
+            {"scene_order": 1, "photo_id": photo_ids[0], "caption": "Początek.", "duration_s": 4.5, "facts_used": []},
+            {"scene_order": 2, "scene_type": "video", "photo_id": video_id, "duration_s": 5, "caption": "", "facts_used": []},
+            {"scene_order": 3, "scene_type": "video", "photo_id": video_id, "duration_s": 5, "caption": "", "facts_used": []},
+        ]}
+        fake = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=json.dumps(stage_one)))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                include_videos=True, min_scenes=3, max_scenes=3,
+                execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(len(fake.models.calls), 1)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertIn("wielokrotne cięcia tego samego klipu", result["visual_review"]["fallback_reason"])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual([scene["scene_type"] for scene in saved["scenes"]], ["photo", "video", "video"])
+        self.assertEqual([scene["photo_id"] for scene in saved["scenes"][1:]], [video_id, video_id])
+
+    def test_storyboard_visual_review_restores_chronology_and_keeps_title_cards(self):
+        ids = self.write_project(3, with_vision_notes=True)
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for index, photo in enumerate(manifest["photos"], start=1):
+            photo["taken_at"] = f"2026-04-0{index}T12:00:00+00:00"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(
+            ids, scene_order_ids=[ids[2], ids[1]], title_card=True,
+        )
+        # The two image candidates arrive in reverse chronology and Stage 2
+        # repeats that order; the chronological mode must still be authoritative.
+        stage_one["scenes"] = [
+            {"scene_order": 1, "photo_id": ids[2], "caption": "Szkic.", "duration_s": 4.5, "uncertain": False, "facts_used": []},
+            {"scene_order": 2, "scene_type": "title_card", "photo_id": None, "caption": "Przejście do miasta", "duration_s": 2.5},
+            {"scene_order": 3, "photo_id": ids[1], "caption": "Szkic.", "duration_s": 4.5, "uncertain": False, "facts_used": []},
+        ]
+
+        def choose_reverse_aliases(kwargs, _call):
+            if isinstance(kwargs["contents"], str):
+                return SimpleNamespace(text=json.dumps(stage_one))
+            return SimpleNamespace(text=json.dumps({"items": [
+                {"alias": "C01", "caption": "Późniejszy kadr."},
+                {"alias": "C02", "caption": "Wcześniejszy kadr."},
+            ]}))
+
+        fake = FakeClient(choose_reverse_aliases)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=3, max_scenes=3, ordering_mode="chronological",
+                execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(result["scene_count"], 3)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        scenes = saved["scenes"]
+        self.assertEqual([scene.get("scene_type", "photo") for scene in scenes], ["title_card", "photo", "photo"])
+        self.assertEqual([scene["photo_id"] for scene in scenes[1:]], [ids[1], ids[2]])
+        self.assertEqual(scenes[0]["caption"], "Przejście do miasta")
+        self.assertEqual(saved["plan_checks"]["stats"]["scene_count"], 3)
 
     def test_storyboard_sends_text_only_allowlisted_metadata_and_validates_fact_ids(self):
         ids = self.write_project(1, with_vision_notes=True)

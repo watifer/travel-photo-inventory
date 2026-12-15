@@ -28,14 +28,61 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .ai.config import load_api_key, normalize_model_name
 from .core import _is_link_or_junction as _core_is_link_or_junction
 from .creator_alternatives import rank_alternatives
-from .project_scan import _atomic_write_json, safe_project_id
+from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
 from .render import crop_eligibility_and_bands
 
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 
 
+def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
+    """Keep only bounded, non-sensitive review metrics in storyboard.json."""
+    if not isinstance(value, dict):
+        return None
+    flags = ("enabled", "used", "fallback")
+    if any(not isinstance(value.get(key), bool) for key in flags):
+        return None
+    cleaned: dict[str, Any] = {key: value[key] for key in flags}
+    reason = value.get("fallback_reason")
+    if reason is None:
+        cleaned["fallback_reason"] = None
+    elif isinstance(reason, str) and len(reason) <= 500 and not _contains_private_location_data(reason):
+        cleaned["fallback_reason"] = reason
+    else:
+        cleaned["fallback_reason"] = None
+    for key in ("candidates_count", "thumbnail_count", "candidates_without_preview", "kept_count", "retries"):
+        count = value.get(key)
+        if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 1_000_000:
+            cleaned[key] = count
+    dropped = value.get("dropped_photo_ids")
+    if isinstance(dropped, list):
+        cleaned["dropped_photo_ids"] = list(dict.fromkeys(
+            photo_id for photo_id in dropped[:1000]
+            if isinstance(photo_id, str) and PHOTO_ID_RE.fullmatch(photo_id)
+        ))
+    for key in ("thumbnails_kb", "duration_s"):
+        metric = value.get(key)
+        if (not isinstance(metric, bool) and isinstance(metric, (int, float))
+                and math.isfinite(float(metric)) and 0 <= float(metric) <= 1_000_000_000):
+            cleaned[key] = round(float(metric), 3)
+    return cleaned
 
+
+def _storyboard_job_completion(result: Any) -> str:
+    """Tell Creator users whether the saved storyboard used Vision or its fallback."""
+    if not isinstance(result, dict):
+        return "Gotowe."
+    review = result.get("visual_review")
+    if not isinstance(review, dict):
+        return "Gotowe — storyboard zapisany."
+    if review.get("fallback") is True:
+        reason = review.get("fallback_reason")
+        if isinstance(reason, str) and reason.startswith("Krok 2 nie powiódł się"):
+            return "Gotowe — przegląd miniatur Vision nie powiódł się; zapisano bezpieczny storyboard tekstowy z Etapu 1."
+        return "Gotowe — przegląd miniatur Vision pominięto; zapisano storyboard tekstowy z Etapu 1."
+    if review.get("used") is True:
+        return "Gotowe — storyboard ukończony po przeglądzie miniatur Vision."
+    return "Gotowe — storyboard zapisany bez przeglądu miniatur Vision."
 
 
 def _restore_preserve_full_frame_flags(new_scenes: list[dict[str, Any]], old_scenes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1353,6 +1400,13 @@ class CreatorApp:
                 if isinstance(item, dict) and isinstance(item.get("beat_index"), int)
                 and not isinstance(item.get("beat_index"), bool) and isinstance(item.get("title"), str)
             ]
+        visual_review = _clean_visual_review_diagnostics(storyboard.get("visual_review"))
+        if visual_review is not None:
+            result["visual_review"] = visual_review
+        elif isinstance(old, dict):
+            old_visual_review = _clean_visual_review_diagnostics(old.get("visual_review"))
+            if old_visual_review is not None:
+                result["visual_review"] = old_visual_review
         if preserve_plan_checks and isinstance(storyboard.get("plan_checks"), dict):
             result["plan_checks"] = storyboard["plan_checks"]
         _atomic_write_json(folder / "storyboard.json", result)
@@ -1633,7 +1687,15 @@ class CreatorApp:
                 message = message.replace(credential, "[ukryty klucz]")
         return message
 
-    def _start_job(self, label: str, action: Callable[[Callable[[int, int, str], None]], Any], *, project_id: str | None = None, job_type: str | None = None) -> str:
+    def _start_job(
+        self,
+        label: str,
+        action: Callable[[Callable[[int, int, str], None]], Any],
+        *,
+        project_id: str | None = None,
+        job_type: str | None = None,
+        completion_message: Callable[[Any], str] | None = None,
+    ) -> str:
         job_id = secrets.token_urlsafe(15)
         project_lock = self._project_lock(project_id) if project_id else None
         if project_lock:
@@ -1677,8 +1739,12 @@ class CreatorApp:
                     job = self.jobs[job_id]
                     job.update({"status": "error", "message": safe_error, "error": safe_error})
             else:
+                try:
+                    done_message = completion_message(result) if completion_message else "Gotowe."
+                except Exception:
+                    done_message = "Gotowe."
                 with self._jobs_lock:
-                    self.jobs[job_id].update({"status": "done", "message": "Gotowe.", "progress": 100, "result": result})
+                    self.jobs[job_id].update({"status": "done", "message": str(done_message)[:500], "progress": 100, "result": result})
             finally:
                 with self._jobs_lock:
                     self.active_render_jobs.discard(job_id)
@@ -1898,7 +1964,7 @@ class CreatorApp:
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
                 from .ai.pipeline import run_storyboard
-                update(0, 1, "Poprawiam scenariusz…" if payload.get("feedback") else "Układam scenariusz…")
+                update(0, 1, "Przygotowuję poprawę storyboardu…" if payload.get("feedback") else "Przygotowuję storyboard…")
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
                     project_dir=folder, concept=payload.get("concept"), answers=payload.get("answers"),
@@ -1913,6 +1979,7 @@ class CreatorApp:
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 15)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
+                    progress_callback=update,
                 )
                 storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
                 if isinstance(storyboard_doc.get("scenes"), list):
@@ -1931,8 +1998,15 @@ class CreatorApp:
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
                 self.save_storyboard(project_id, storyboard_doc, preserve_plan_checks=True)
-                return {"scene_count": result.get("scene_count", 0)}
-            return self._start_job("Układam scenariusz…", do_storyboard, project_id=project_id, job_type="storyboard")
+                response = {"scene_count": result.get("scene_count", 0)}
+                if isinstance(result.get("visual_review"), dict):
+                    response["visual_review"] = result["visual_review"]
+                return response
+            return self._start_job(
+                "Przygotowuję storyboard…", do_storyboard,
+                project_id=project_id, job_type="storyboard",
+                completion_message=_storyboard_job_completion,
+            )
         if action == "render":
             profile = payload.get("profile", "draft")
             if not isinstance(profile, str) or profile not in {"draft", "final"}:

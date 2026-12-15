@@ -9,6 +9,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+def _configure_utf8_streams() -> None:
+    """Keep Polish CLI output usable on Windows consoles with legacy code pages."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 DEFAULT_CASES = [
     {"query": query}
     for query in (
@@ -253,6 +264,7 @@ def evaluate_project(
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, type=Path, help="Katalog lokalnego projektu ze skanem zdjęć")
     parser.add_argument("--config", type=Path, help="Opcjonalny lokalny config.yaml")

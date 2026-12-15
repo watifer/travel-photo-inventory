@@ -53,6 +53,13 @@ pace: naturalne # spokojne | naturalne | dynamiczne
 min_scenes: 25
 max_scenes: 35
 
+# Opcjonalny drugi krok: przegląd miniatur przez skonfigurowany model Gemini.
+# --no-visual-review wyłącza go dla pojedynczego uruchomienia.
+storyboard_visual_review: true
+storyboard_visual_max_candidates: 40
+storyboard_visual_thumbnail_px: 512
+storyboard_oversample_extra: 6
+
 # Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
 tts:
   model: gemini-2.5-flash-preview-tts
