@@ -11,7 +11,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 
 from PIL import Image
 
@@ -44,6 +44,7 @@ from .config import (
     resolve_topic_tone,
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
+from .visual_review import VisualReviewPackage, build_visual_review_package
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
@@ -450,19 +451,34 @@ def _validate_schema_property_ordering(schema: dict[str, Any]) -> None:
     visit(schema)
 
 
-def _generate_config(schema: dict[str, Any], system_instruction: str, max_output_tokens: int) -> Any:
+def _generate_config(
+    schema: dict[str, Any],
+    system_instruction: str,
+    max_output_tokens: int,
+    *,
+    temperature: float | None = None,
+    timeout_ms: int | None = None,
+) -> Any:
     try:
         from google.genai import types
     except ImportError as exc:
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
     try:
         _validate_schema_property_ordering(schema)
-        return types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_json_schema=schema,
-            max_output_tokens=max_output_tokens,
-        )
+        config_options: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "response_json_schema": schema,
+            "max_output_tokens": max_output_tokens,
+        }
+        if temperature is not None:
+            config_options["temperature"] = temperature
+        if timeout_ms is not None:
+            config_options["http_options"] = types.HttpOptions(
+                timeout=timeout_ms,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            )
+        return types.GenerateContentConfig(**config_options)
     except Exception as exc:
         raise AiError(f"Nie można przygotować konfiguracji structured output ({type(exc).__name__}).") from exc
 
@@ -915,6 +931,12 @@ def _print_storyboard_plan(
     focus_person: str | None = None,
     narrator_mode: str = "auto",
     narrator_voice: str = "impersonal",
+    visual_review_enabled: bool = False,
+    visual_review_skip_reason: str | None = None,
+    visual_max_candidates: int = 40,
+    visual_thumbnail_px: int = 512,
+    oversample_min_scenes: int | None = None,
+    oversample_max_scenes: int | None = None,
 ) -> None:
     if execute:
         print("TRYB EXECUTE — jawnie zezwolono na wywołanie Gemini API dla tego etapu.", file=stream)
@@ -922,7 +944,28 @@ def _print_storyboard_plan(
         print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
     print(f"Projekt: {project_id} | model z config.yaml: {config.model}", file=stream)
     print(f"Docelowa liczba scen: {min_scenes}–{max_scenes} (nie więcej niż dostępnych zdjęć).", file=stream)
-    print("Wywołania Etapu B: dokładnie 1 tekstowe żądanie; obrazów ani bajtów obrazów nie będzie.", file=stream)
+    if visual_review_skip_reason is not None:
+        print(
+            f"Wywołania Etapu B: 1 logiczne żądanie tekstowe w Kroku 1 (do {config.max_retries} ponowień HTTP 429/5xx); "
+            f"Krok 2 (Vision) pominięty — {visual_review_skip_reason}.",
+            file=stream,
+        )
+        print("Miniatury nie zostaną wysłane do API.", file=stream)
+    elif visual_review_enabled:
+        print(
+            f"Wywołania Etapu B: 1 logiczne żądanie tekstowe w Kroku 1 (do {config.max_retries} ponowień HTTP 429/5xx) "
+            "oraz 1 żądanie multimodalne w Kroku 2 (maks. 1 dodatkowa próba Kroku 2).",
+            file=stream,
+        )
+        print(
+            f"Krok 2 (Vision): włączony warunkowo; po Kroku 1 wyśle do Gemini API do {visual_max_candidates} miniatur JPEG "
+            f"(dłuższy bok ≤{visual_thumbnail_px} px, bez EXIF/GPS), jeśli będzie co najmniej jeden dostępny podgląd.",
+            file=stream,
+        )
+    else:
+        print("Wywołania Etapu B: dokładnie 1 tekstowe żądanie; obrazów ani bajtów obrazów nie będzie.", file=stream)
+    if oversample_min_scenes is not None and oversample_max_scenes is not None:
+        print(f"Szkic Kroku 1: zakres nadpróbkowania {oversample_min_scenes}–{oversample_max_scenes} scen.", file=stream)
     print("Pola główne: topic, tone, facts_md, vision_notes[].", file=stream)
     print("Pola każdego vision_notes[]: photo_id, taken_at, folder_tags, place_label, vision_notes.", file=stream)
     print(f"Temat: {topic}", file=stream)
@@ -1912,6 +1955,421 @@ def _write_storyboard_preview(project_dir: Path, storyboard: dict[str, Any], pho
     return preview_path
 
 
+VISUAL_REVIEW_TEMPERATURE = 0.2
+VISUAL_REVIEW_TIMEOUT_MS = 120_000
+VISUAL_REVIEW_MAX_OUTPUT_TOKENS = 8192
+
+
+def _visual_review_response_schema(
+    package: VisualReviewPackage,
+    *,
+    min_items: int,
+    max_items: int,
+) -> dict[str, Any]:
+    """Compact contract: Step 2 can return only known aliases and captions."""
+    aliases = [candidate.alias for candidate in package.candidates]
+    if not aliases or min_items < 1 or max_items < min_items:
+        raise AiError("Nie można utworzyć schematu przeglądu miniatur dla pustej puli kandydatów.")
+    return {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": min_items,
+                "maxItems": max_items,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "alias": {"type": "string", "enum": aliases},
+                        "caption": {"type": "string", "minLength": 0, "maxLength": 500},
+                    },
+                    "required": ["alias", "caption"],
+                    "additionalProperties": False,
+                    "propertyOrdering": ["alias", "caption"],
+                },
+            },
+        },
+        "required": ["items"],
+        "additionalProperties": False,
+        "propertyOrdering": ["items"],
+    }
+
+
+def _visual_review_concept(
+    concept: dict[str, Any] | None,
+    photo_id_to_alias: dict[str, str],
+) -> dict[str, Any] | None:
+    if not isinstance(concept, dict):
+        return None
+    result: dict[str, Any] = {}
+    for key in ("id", "working_title", "narrative_approach"):
+        value = concept.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            result[key] = value
+        elif isinstance(value, str):
+            result[key] = value[:160] if key == "working_title" else value[:600]
+    beats = concept.get("beats")
+    if isinstance(beats, list):
+        clean_beats = []
+        for beat in beats[:5]:
+            if not isinstance(beat, dict):
+                continue
+            item: dict[str, Any] = {}
+            for key in ("beat_index", "title", "summary", "moment_ids"):
+                value = beat.get(key)
+                if key == "moment_ids" and isinstance(value, list):
+                    item[key] = [entry[:80] for entry in value[:5] if isinstance(entry, str)]
+                elif key == "beat_index" and isinstance(value, int) and not isinstance(value, bool):
+                    item[key] = value
+                elif key in {"title", "summary"} and isinstance(value, str):
+                    item[key] = value[:80] if key == "title" else value[:240]
+            anchors = beat.get("anchor_photo_ids")
+            if isinstance(anchors, list):
+                item["anchor_aliases"] = [
+                    photo_id_to_alias[photo_id]
+                    for photo_id in anchors
+                    if isinstance(photo_id, str) and photo_id in photo_id_to_alias
+                ]
+            clean_beats.append(item)
+        result["beats"] = clean_beats
+    return result
+
+
+def _story_plan_for_visual_review(storyboard: dict[str, Any]) -> list[dict[str, Any]]:
+    plan = storyboard.get("story_plan")
+    if not isinstance(plan, list):
+        return []
+    result = []
+    for item in plan[:5]:
+        if not isinstance(item, dict):
+            continue
+        title, note = item.get("title"), item.get("note")
+        if not isinstance(title, str) or not isinstance(note, str):
+            continue
+        if _contains_private_location_data(title) or _contains_private_location_data(note):
+            continue
+        result.append({
+            "beat_index": item.get("beat_index"),
+            "title": title[:80],
+            "moment_ids": [value[:80] for value in item.get("moment_ids", [])[:5] if isinstance(value, str)]
+            if isinstance(item.get("moment_ids"), list) else [],
+            "note": note[:300],
+        })
+    return result
+
+
+def _storyboard_visual_review_contents(
+    package: VisualReviewPackage,
+    *,
+    facts: FilmFacts,
+    topic: str,
+    tone: str,
+    concept: dict[str, Any] | None,
+    stage_one: dict[str, Any],
+    answers: str,
+    ordering_mode: str,
+    focus_person: str | None,
+    narrator_mode: str,
+    narrator_voice: str,
+    participants: str | None,
+    pace: str,
+    narration_mode: str,
+    min_scenes: int,
+    max_scenes: int,
+) -> list[Any]:
+    try:
+        from google.genai import types
+    except ImportError as exc:
+        raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+
+    context = {
+        "title": str(stage_one.get("title", ""))[:200],
+        "topic": topic[:240],
+        "tone": tone[:240],
+        "facts_md": facts.text[:8000],
+        "selected_concept": _visual_review_concept(concept, package.photo_id_to_alias),
+        "story_plan": _story_plan_for_visual_review(stage_one),
+        "answers_to_questions": answers[:1200],
+        "ordering_mode": ordering_mode,
+        "focus_person": focus_person,
+        "narrator_mode": narrator_mode,
+        "narrator_voice": narrator_voice,
+        "narrator_guidance": _narrator_guidance(narrator_voice),
+        "people_present": (participants or "")[:180],
+        "pace": pace,
+        "narration_mode": narration_mode,
+        "target_scene_range": {"min_scenes": min_scenes, "max_scenes": max_scenes},
+        "preserve_existing_title_cards": True,
+    }
+    instructions = (
+        "Obejrzyj wszystkie miniatury po kolei, bez pomijania. Odrzuć najsłabsze wizualnie, nietrafione merytorycznie "
+        "i zbędnie powtarzające się kadry; zwykle zredukuj nadwyżkę do jawnego zakresu scen, stawiając jakość ponad liczbę. "
+        "Zwracaj krótkie, konkretne podpisy po polsku zakotwiczone wyłącznie w szczegółach widocznych na odpowiadającej "
+        "miniaturze oraz faktach i nazwach z notatek/odpowiedzi użytkownika. Nie opisuj niewidocznych elementów ani nie używaj "
+        "ogólnikowych sloganów. Nie otrzymujesz roboczych podpisów z Etapu 1 — nie próbuj ich odtwarzać. "
+        "Dla [brak podglądu] oprzyj się wyłącznie na krótkich vision_notes; podpisz ostrożnie albo odrzuć, jeśli kandydat nie jest kluczowy. "
+        "Przy ordering_mode=chronological zachowaj chronologię; Python dodatkowo ją przywróci. "
+        "Zwróć wyłącznie obiekt JSON z uporządkowaną listą items. Każdy element MUSI zawierać wyłącznie alias i caption; "
+        "alias musi pochodzić z przekazanej listy, a aliasy nie mogą się powtarzać. Plansze title_card zostaną zachowane przez Python, "
+        "więc nie umieszczaj ich w items. Dla klipu wideo caption ma być pusty. Nie wymyślaj photo_id ani nowych pól."
+    )
+    parts: list[Any] = [types.Part.from_text(text=(
+        instructions + "\nKontekst storyboardu (bez roboczych podpisów):\n"
+        + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+    ))]
+    for candidate in package.candidates:
+        metadata = candidate.media
+        taken_at = metadata.get("taken_at")
+        if not isinstance(taken_at, str) or _contains_private_location_data(taken_at):
+            taken_at = "brak"
+        else:
+            taken_at = taken_at[:40]
+        place = _safe_place_label(metadata.get("place_label")) or "brak"
+        beat_index = candidate.scene.get("beat_index")
+        beat_text = str(beat_index) if isinstance(beat_index, int) and not isinstance(beat_index, bool) else "brak"
+        label = f"[{candidate.alias}] data={taken_at} miejsce={place} beat={beat_text}"
+        if candidate.moment_id:
+            label += f" moment={candidate.moment_id[:80]}"
+        if candidate.media_type == "video":
+            label += " medium=video"
+        if candidate.has_image:
+            parts.append(types.Part.from_text(text=label))
+            assert candidate.image_bytes is not None
+            parts.append(types.Part.from_bytes(data=candidate.image_bytes, mime_type="image/jpeg"))
+        else:
+            notes = candidate.vision_notes.strip()
+            if _contains_private_location_data(notes):
+                notes = ""
+            notes = notes[:240] or "brak dostępnych vision_notes"
+            parts.append(types.Part.from_text(text=(
+                f"{label} [brak podglądu] vision_notes={notes}. "
+                "Podpisz ostrożnie lub odrzuć, jeśli kandydat nie jest kluczowy."
+            )))
+    return parts
+
+
+def _merge_visual_review_items(
+    response: dict[str, Any],
+    package: VisualReviewPackage,
+    stage_one_scenes: list[dict[str, Any]],
+    *,
+    min_items: int,
+    max_items: int,
+) -> list[dict[str, Any]]:
+    """Reconcile alias-only edits with immutable scene/media metadata from Step 1."""
+    items = response.get("items")
+    if not isinstance(items, list):
+        raise AiError("Krok 2 nie zwrócił listy items.")
+    if not min_items <= len(items) <= max_items:
+        raise AiError(f"Krok 2 musi zwrócić od {min_items} do {max_items} kandydatów.")
+    candidates_by_alias = {candidate.alias: candidate for candidate in package.candidates}
+    used_aliases: set[str] = set()
+    selected: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"alias", "caption"}:
+            raise AiError("Krok 2 może zwrócić wyłącznie pola alias i caption.")
+        alias, caption = item.get("alias"), item.get("caption")
+        if not isinstance(alias, str) or alias not in candidates_by_alias:
+            raise AiError("Krok 2 zwrócił alias spoza dozwolonej puli.")
+        if alias in used_aliases:
+            raise AiError("Krok 2 powtórzył alias kandydata.")
+        if not isinstance(caption, str) or len(caption) > 500:
+            raise AiError("Krok 2 zwrócił nieprawidłowy caption.")
+        used_aliases.add(alias)
+        candidate = candidates_by_alias[alias]
+        scene = copy.deepcopy(candidate.scene)
+        scene["caption"] = "" if candidate.media_type == "video" else caption.strip()
+        # Caption was rewritten from scratch; Step 1 fact attributions and
+        # warnings are no longer reliable. Stable edit metadata stays local.
+        scene["facts_used"] = []
+        scene["uncertain"] = bool(scene.get("uncertain", False)) or not candidate.has_image
+        scene.pop("warnings", None)
+        stage_order = candidate.scene.get("scene_order")
+        scene["_visual_review_stage_order"] = stage_order if isinstance(stage_order, int) else len(selected) + 1
+        selected.append(scene)
+
+    if not any(scene.get("scene_type", "photo") in {"photo", "video"} for scene in selected):
+        raise AiError("Krok 2 nie zachował żadnej sceny foto/wideo.")
+
+    # Title cards are not editable by the alias-only contract. Reinsert each
+    # original card beside the nearest retained chapter scene from Step 1.
+    stage_media = sorted(
+        (scene for scene in stage_one_scenes if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}),
+        key=lambda scene: scene.get("scene_order", 0),
+    )
+    selected_orders = {
+        scene.get("_visual_review_stage_order")
+        for scene in selected if isinstance(scene.get("_visual_review_stage_order"), int)
+    }
+    before: dict[int, list[dict[str, Any]]] = {}
+    after: dict[int, list[dict[str, Any]]] = {}
+    unattached: list[dict[str, Any]] = []
+    cards = sorted(
+        (scene for scene in stage_one_scenes if isinstance(scene, dict) and scene.get("scene_type") == "title_card"),
+        key=lambda scene: scene.get("scene_order", 0),
+    )
+    for original in cards:
+        card = copy.deepcopy(original)
+        original_order = card.get("scene_order", 0)
+        card["_visual_review_stage_order"] = original_order if isinstance(original_order, int) else 0
+        preceding_orders = [
+            scene.get("scene_order", 0) for scene in stage_media
+            if isinstance(scene.get("scene_order"), int)
+            and scene["scene_order"] < original_order
+            and scene.get("scene_order") in selected_orders
+        ]
+        following_orders = [
+            scene.get("scene_order", 0) for scene in stage_media
+            if isinstance(scene.get("scene_order"), int)
+            and scene["scene_order"] > original_order
+            and scene.get("scene_order") in selected_orders
+        ]
+        if following_orders:
+            before.setdefault(min(following_orders), []).append(card)
+        elif preceding_orders:
+            after.setdefault(max(preceding_orders), []).append(card)
+        else:
+            unattached.append(card)
+
+    # Preserve the model's Step-2 order. The source order is kept separately so
+    # chronology/title-card reconciliation can still refer to Step 1.
+    for index, scene in enumerate(selected, start=1):
+        scene["scene_order"] = index
+    result: list[dict[str, Any]] = []
+    for scene in selected:
+        source_order = scene.get("_visual_review_stage_order")
+        if isinstance(source_order, int):
+            result.extend(before.get(source_order, []))
+        result.append(scene)
+        if isinstance(source_order, int):
+            result.extend(after.get(source_order, []))
+    result.extend(unattached)
+    for index, scene in enumerate(result, start=1):
+        scene["scene_order"] = index
+    return result
+
+
+def _reconcile_story_plan(storyboard: dict[str, Any]) -> None:
+    scenes = storyboard.get("scenes", [])
+    if not isinstance(scenes, list):
+        return
+    plan = storyboard.get("story_plan")
+    if not isinstance(plan, list):
+        return
+    assigned = {
+        scene.get("beat_index") for scene in scenes if isinstance(scene, dict)
+        and isinstance(scene.get("beat_index"), int) and not isinstance(scene.get("beat_index"), bool)
+    }
+    retained = [
+        item for item in plan if isinstance(item, dict)
+        and isinstance(item.get("beat_index"), int) and not isinstance(item.get("beat_index"), bool)
+        and item.get("beat_index") in assigned
+    ]
+    index_map = {
+        item["beat_index"]: new_index for new_index, item in enumerate(retained, start=1)
+    }
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            continue
+        old_index = scene.get("beat_index")
+        if isinstance(old_index, int) and not isinstance(old_index, bool) and old_index in index_map:
+            scene["beat_index"] = index_map[old_index]
+        elif "beat_index" in scene:
+            scene.pop("beat_index", None)
+    if retained:
+        storyboard["story_plan"] = [
+            {**item, "beat_index": index_map[item["beat_index"]]}
+            for item in retained
+        ]
+    else:
+        storyboard.pop("story_plan", None)
+
+
+def _trim_storyboard_to_limit(storyboard: dict[str, Any], max_scenes: int) -> dict[str, Any]:
+    """Evenly trim an oversampled draft while preserving its opening and finale."""
+    result = copy.deepcopy(storyboard)
+    scenes = result.get("scenes")
+    if not isinstance(scenes, list) or len(scenes) <= max_scenes:
+        return result
+    if max_scenes < 1:
+        raise AiError("max_scenes musi wynosić co najmniej 1.")
+    count = len(scenes)
+    if max_scenes == 1:
+        selected_indexes = [0]
+    else:
+        selected_indexes = sorted({
+            round(index * (count - 1) / (max_scenes - 1))
+            for index in range(max_scenes)
+        })
+        selected_indexes[0] = 0
+        selected_indexes[-1] = count - 1
+    result["scenes"] = [copy.deepcopy(scenes[index]) for index in selected_indexes]
+    for order, scene in enumerate(result["scenes"], start=1):
+        scene["scene_order"] = order
+    _reconcile_story_plan(result)
+    return result
+
+
+def _restore_visual_chronology(
+    scenes: list[dict[str, Any]],
+    stage_one_scenes: list[dict[str, Any]],
+    media_by_id: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Restore time/order deterministically and keep title cards beside chapters."""
+    media_scenes = [scene for scene in scenes if scene.get("scene_type", "photo") in {"photo", "video"}]
+    cards = [scene for scene in scenes if scene.get("scene_type") == "title_card"]
+    stage_order = {
+        scene.get("photo_id"): scene.get("scene_order", index)
+        for index, scene in enumerate(stage_one_scenes, start=1)
+        if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+        and isinstance(scene.get("photo_id"), str)
+    }
+    media_scenes.sort(key=lambda scene: (
+        1 if _parse_taken_at(media_by_id.get(scene.get("photo_id"), {}).get("taken_at")) is None else 0,
+        _parse_taken_at(media_by_id.get(scene.get("photo_id"), {}).get("taken_at"))
+        or datetime.max.replace(tzinfo=timezone.utc),
+        scene.get("_visual_review_stage_order", stage_order.get(scene.get("photo_id"), 0)),
+    ))
+    selected_by_id = {scene.get("photo_id"): scene for scene in media_scenes if isinstance(scene.get("photo_id"), str)}
+    stage_media = sorted(
+        (scene for scene in stage_one_scenes if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}),
+        key=lambda scene: scene.get("scene_order", 0),
+    )
+    before: dict[str, list[dict[str, Any]]] = {}
+    after: dict[str, list[dict[str, Any]]] = {}
+    unattached: list[dict[str, Any]] = []
+    for card in cards:
+        original_order = card.get("_visual_review_stage_order", 0)
+        previous = next((
+            scene.get("photo_id") for scene in reversed(stage_media)
+            if scene.get("scene_order", 0) < original_order and scene.get("photo_id") in selected_by_id
+        ), None)
+        following = next((
+            scene.get("photo_id") for scene in stage_media
+            if scene.get("scene_order", 0) > original_order and scene.get("photo_id") in selected_by_id
+        ), None)
+        if following is not None:
+            before.setdefault(following, []).append(card)
+        elif previous is not None:
+            after.setdefault(previous, []).append(card)
+        else:
+            unattached.append(card)
+    key = lambda scene: scene.get("_visual_review_stage_order", 0)
+    for collection in (*before.values(), *after.values(), unattached):
+        collection.sort(key=key)
+    result: list[dict[str, Any]] = []
+    for scene in media_scenes:
+        photo_id = scene.get("photo_id")
+        result.extend(before.get(photo_id, []))
+        result.append(scene)
+        result.extend(after.get(photo_id, []))
+    result.extend(unattached)
+    for order, scene in enumerate(result, start=1):
+        scene["scene_order"] = order
+        scene.pop("_visual_review_stage_order", None)
+    return result
+
+
 def run_storyboard(
     project_id: str,
     *,
@@ -1935,9 +2393,11 @@ def run_storyboard(
     video_default_clip_s: float = 5.0,
     execute: bool = False,
     force: bool = False,
+    no_visual_review: bool = False,
     client: Any | None = None,
     sleep=time.sleep,
     stream: TextIO | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     output = stream or sys.stdout
     if isinstance(video_default_clip_s, bool) or not isinstance(video_default_clip_s, (int, float)) or not math.isfinite(float(video_default_clip_s)) or video_default_clip_s <= 0:
@@ -2075,6 +2535,50 @@ def run_storyboard(
         except (OSError, UnicodeError, json.JSONDecodeError):
             existing_scene_count = 0
     target_max_scenes = min(MAX_STORY_SCENES, max(requested_max, existing_scene_count) if feedback_text else min(requested_max, len(photos) + feedback_video_count))
+    if not isinstance(no_visual_review, bool):
+        raise AiError("no_visual_review musi mieć wartość logiczną.")
+    visual_review_enabled = config.storyboard_visual_review and not no_visual_review
+    visual_review_skip_reason: str | None = None
+    if no_visual_review:
+        visual_review_skip_reason = "wyłączono flagą --no-visual-review"
+    elif not config.storyboard_visual_review:
+        visual_review_skip_reason = "wyłączono w config.yaml przez storyboard_visual_review: false"
+    elif feedback_text:
+        # Feedback mode can carry hand-edited cards, repeated video cuts, and
+        # stable scene references. Keep its legacy one-call editing contract.
+        visual_review_skip_reason = "tryb poprawy istniejącego storyboardu zachowuje ręczne sceny i klipy"
+    elif target_min_scenes > config.storyboard_visual_max_candidates:
+        visual_review_skip_reason = (
+            f"min_scenes ({target_min_scenes}) przekracza limit kandydatów "
+            f"({config.storyboard_visual_max_candidates})"
+        )
+
+    stage_one_min_scenes = target_min_scenes
+    stage_one_max_scenes = target_max_scenes
+    oversample_min_scenes: int | None = None
+    oversample_max_scenes: int | None = None
+    visual_review_planned = visual_review_enabled and visual_review_skip_reason is None
+    if visual_review_planned:
+        pool_size = len(photos)
+        oversample_max_scenes = min(
+            pool_size,
+            target_max_scenes + config.storyboard_oversample_extra,
+            config.storyboard_visual_max_candidates,
+        )
+        oversample_min_scenes = min(
+            pool_size,
+            target_min_scenes + config.storyboard_oversample_extra,
+            oversample_max_scenes,
+        )
+        if oversample_max_scenes < target_min_scenes:
+            visual_review_planned = False
+            visual_review_skip_reason = "pula kandydatów jest mniejsza niż wymagane minimum scen"
+            oversample_min_scenes = None
+            oversample_max_scenes = None
+        else:
+            stage_one_min_scenes = max(1, oversample_min_scenes)
+            stage_one_max_scenes = max(stage_one_min_scenes, oversample_max_scenes)
+
     target = folder / "storyboard.json"
     target_exists = target.exists()
     _print_storyboard_plan(
@@ -2096,6 +2600,12 @@ def run_storyboard(
         focus_person=focus_person,
         narrator_mode=narrator_mode,
         narrator_voice=narrator_voice,
+        visual_review_enabled=visual_review_enabled,
+        visual_review_skip_reason=visual_review_skip_reason,
+        visual_max_candidates=config.storyboard_visual_max_candidates,
+        visual_thumbnail_px=config.storyboard_visual_thumbnail_px,
+        oversample_min_scenes=oversample_min_scenes,
+        oversample_max_scenes=oversample_max_scenes,
     )
     print(f"Tempo: {selected_pace}.", file=output)
     if not execute:
@@ -2106,7 +2616,8 @@ def run_storyboard(
             "min_scenes": target_min_scenes,
             "max_scenes": target_max_scenes,
             "pace": selected_pace,
-            "api_calls": 1,
+            "api_calls": 2 if visual_review_planned else 1,
+            "max_api_calls": (1 + config.max_retries) + (2 if visual_review_planned else 0),
         }
     if target_exists and not force and not feedback_text:
         raise AiError("storyboard.json już istnieje i nie został nadpisany. Dodaj --force albo użyj --feedback.")
@@ -2126,8 +2637,8 @@ def run_storyboard(
         resolved_tone,
         facts,
         vision_notes,
-        min_scenes=target_min_scenes,
-        max_scenes=target_max_scenes,
+        min_scenes=stage_one_min_scenes,
+        max_scenes=stage_one_max_scenes,
         pace=selected_pace,
         concept=concept_data,
         answers=answer_text,
@@ -2143,8 +2654,21 @@ def run_storyboard(
         include_videos=include_videos,
         video_default_clip_s=video_default_clip_s,
     )
+    if progress_callback is not None:
+        if visual_review_planned:
+            progress_callback(0, 2, "Etap 1/2: tworzę tekstowy szkic storyboardu z nadmiarem kadrów…")
+        else:
+            progress_callback(0, 1, "Etap 1/1: tworzę tekstowy szkic storyboardu…")
+    storyboard_api_calls = 0
+    visual_review_api_calls = 0
+
+    def generate_stage_one() -> Any:
+        nonlocal storyboard_api_calls
+        storyboard_api_calls += 1
+        return gemini.models.generate_content(model=config.model, contents=prompt, config=request_config)
+
     response = call_with_retry(
-        lambda: gemini.models.generate_content(model=config.model, contents=prompt, config=request_config),
+        generate_stage_one,
         max_retries=config.max_retries,
         initial_delay_s=config.retry_initial_delay_s,
         max_delay_s=config.retry_max_delay_s,
@@ -2156,12 +2680,12 @@ def run_storyboard(
         photo["photo_id"]: photo for photo in photos
         if include_videos and photo.get("media_type") == "video"
     }
-    storyboard = _validate_storyboard(
+    stage_one = _validate_storyboard(
         _response_json(response),
         allowed_photo_ids=allowed_ids,
         allowed_fact_ids=facts.ids,
-        min_scenes=target_min_scenes,
-        max_scenes=target_max_scenes,
+        min_scenes=stage_one_min_scenes,
+        max_scenes=stage_one_max_scenes,
         allowed_video_media=allowed_videos,
         existing_video_refs=existing_video_refs,
         include_videos=include_videos,
@@ -2171,7 +2695,314 @@ def run_storyboard(
         concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
         ordering_mode=ordering_mode,
     )
-    media_by_id = {item.get("photo_id"): item for item in all_photos if isinstance(item, dict) and isinstance(item.get("photo_id"), str)}
+    media_by_id = {
+        item.get("photo_id"): item for item in all_photos
+        if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+    }
+    if progress_callback is not None:
+        if visual_review_planned:
+            progress_callback(1, 2, "Etap 1/2 zakończony; przygotowuję paczkę miniatur do przeglądu…")
+        else:
+            progress_callback(1, 1, "Etap 1/1: dobór kandydatów zakończony.")
+
+    storyboard = stage_one
+    stage_one_media_ids = list(dict.fromkeys(
+        scene.get("photo_id") for scene in stage_one.get("scenes", [])
+        if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+        and isinstance(scene.get("photo_id"), str)
+    ))
+    visual_review_diagnostics: dict[str, Any] | None = None
+    if config.storyboard_visual_review:
+        visual_review_diagnostics = {
+            "enabled": visual_review_enabled,
+            "used": False,
+            "fallback": False,
+            "fallback_reason": visual_review_skip_reason,
+            "candidates_count": 0,
+            "thumbnail_count": 0,
+            "candidates_without_preview": 0,
+            "kept_count": len(stage_one_media_ids),
+            "dropped_photo_ids": [],
+            "thumbnails_kb": 0.0,
+            "duration_s": 0.0,
+            "retries": 0,
+        }
+    if visual_review_enabled:
+        if visual_review_planned:
+            visual_started = time.monotonic()
+            stage_one_video_ids = [
+                scene.get("photo_id") for scene in stage_one.get("scenes", [])
+                if isinstance(scene, dict) and scene.get("scene_type") == "video"
+                and isinstance(scene.get("photo_id"), str)
+            ]
+            if len(stage_one_video_ids) != len(set(stage_one_video_ids)):
+                visual_review_skip_reason = (
+                    "szkic zawiera wielokrotne cięcia tego samego klipu; zachowuję bez zmian układ z Kroku 1"
+                )
+            moment_by_photo_id: dict[str, str] = {}
+            for episode in moments_document.get("episodes", []):
+                if not isinstance(episode, dict) or not isinstance(episode.get("moment_id"), str):
+                    continue
+                for photo_id in episode.get("photo_ids", []):
+                    if isinstance(photo_id, str):
+                        moment_by_photo_id.setdefault(photo_id, episode["moment_id"])
+            vision_notes_by_id = {
+                item["photo_id"]: item.get("vision_notes", "")
+                for item in vision_notes
+                if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+            }
+            package = build_visual_review_package(
+                stage_one.get("scenes", []),
+                media_by_id,
+                vision_notes_by_id,
+                max_candidates=config.storyboard_visual_max_candidates,
+                thumbnail_px=config.storyboard_visual_thumbnail_px,
+                photo_bytes_loader=lambda media: _read_preview_bytes(folder, media),
+                video_bytes_loader=lambda media: _video_contact_sheet_bytes(folder, _manifest, media),
+                moment_by_photo_id=moment_by_photo_id,
+            )
+            visual_review_diagnostics["candidates_count"] = len(package.candidates)
+            visual_review_diagnostics["thumbnail_count"] = package.thumbnail_count
+            visual_review_diagnostics["candidates_without_preview"] = package.candidates_without_preview
+            visual_review_diagnostics["thumbnails_kb"] = round(package.thumbnails_kb, 2)
+            package_ids = {candidate.photo_id for candidate in package.candidates}
+            dropped_ids = [photo_id for photo_id in stage_one_media_ids if photo_id not in package_ids]
+            visual_review_diagnostics["dropped_photo_ids"] = dropped_ids
+            title_cards = [
+                scene for scene in stage_one.get("scenes", [])
+                if isinstance(scene, dict) and scene.get("scene_type") == "title_card"
+            ]
+            review_min_items = max(1, target_min_scenes - len(title_cards))
+            review_max_items = min(
+                len(package.candidates),
+                target_max_scenes - len(title_cards),
+            )
+            if visual_review_skip_reason is None and package.thumbnail_count == 0:
+                visual_review_skip_reason = "brak dostępnych miniatur (has_image=True)"
+            elif visual_review_skip_reason is None and review_max_items < review_min_items:
+                visual_review_skip_reason = (
+                    f"po odjęciu {len(title_cards)} zachowanych plansz paczka {len(package.candidates)} kandydatów "
+                    f"nie może spełnić min_scenes={target_min_scenes}"
+                )
+            if visual_review_skip_reason is not None:
+                storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+                visual_review_diagnostics["fallback"] = True
+                visual_review_diagnostics["fallback_reason"] = visual_review_skip_reason
+                visual_review_diagnostics["kept_count"] = sum(
+                    scene.get("scene_type", "photo") in {"photo", "video"}
+                    for scene in storyboard.get("scenes", []) if isinstance(scene, dict)
+                )
+                fallback_ids = {
+                    scene.get("photo_id") for scene in storyboard.get("scenes", [])
+                    if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+                }
+                visual_review_diagnostics["dropped_photo_ids"] = [
+                    photo_id for photo_id in stage_one_media_ids if photo_id not in fallback_ids
+                ]
+                if progress_callback is not None:
+                    progress_callback(
+                        2, 2,
+                        f"Etap 2/2 pominięty — {visual_review_skip_reason}; zapisuję wersję tekstową z Etapu 1.",
+                    )
+                visual_review_diagnostics["duration_s"] = round(max(0.0, time.monotonic() - visual_started), 2)
+                print(f"Krok 2 (Vision) pominięty — {visual_review_skip_reason}; używam Kroku 1.", file=output)
+                print(
+                    "Metryki Vision: "
+                    f"kandydaci={visual_review_diagnostics['candidates_count']}, "
+                    f"miniatury={package.thumbnail_count}, bez podglądu={package.candidates_without_preview}, "
+                    f"wybrane={visual_review_diagnostics['kept_count']}, "
+                    f"pakiet={visual_review_diagnostics['thumbnails_kb']:.2f} KB, "
+                    f"czas={visual_review_diagnostics['duration_s']:.2f} s, ponowienia=0, fallback=tak.",
+                    file=output,
+                )
+            else:
+                reviewed_storyboard: dict[str, Any] | None = None
+                last_review_error: Exception | None = None
+                attempts_used = 0
+                try:
+                    review_schema = _visual_review_response_schema(
+                        package,
+                        min_items=review_min_items,
+                        max_items=review_max_items,
+                    )
+                    review_config = _generate_config(
+                        review_schema,
+                        "Wykonaj ostrożny, oparty na obrazie przegląd wyboru zdjęć i podpisów. Zwróć tylko JSON zgodny ze schematem.",
+                        VISUAL_REVIEW_MAX_OUTPUT_TOKENS,
+                        temperature=VISUAL_REVIEW_TEMPERATURE,
+                        timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
+                    )
+                    contents = _storyboard_visual_review_contents(
+                        package,
+                        facts=facts,
+                        topic=resolved_topic,
+                        tone=resolved_tone,
+                        concept=concept_data,
+                        stage_one=stage_one,
+                        answers=answer_text,
+                        ordering_mode=ordering_mode,
+                        focus_person=focus_person,
+                        narrator_mode=narrator_mode,
+                        narrator_voice=narrator_voice,
+                        participants=participants,
+                        pace=selected_pace,
+                        narration_mode=narration_mode,
+                        min_scenes=target_min_scenes,
+                        max_scenes=target_max_scenes,
+                    )
+                    if progress_callback is not None:
+                        progress_callback(1, 2, "Etap 2/2: przegląd miniatur (Vision) i dopracowanie podpisów…")
+                    for attempt in (1, 2):
+                        attempts_used = attempt
+                        print(f"Przegląd miniatur (Vision): próba {attempt}/2.", file=output)
+                        try:
+                            visual_review_api_calls += 1
+                            review_response = gemini.models.generate_content(
+                                model=config.model,
+                                contents=contents,
+                                config=review_config,
+                            )
+                            review_data = _response_json(review_response)
+                            merged_scenes = _merge_visual_review_items(
+                                review_data,
+                                package,
+                                stage_one.get("scenes", []),
+                                min_items=review_min_items,
+                                max_items=review_max_items,
+                            )
+                            stage_two_response: dict[str, Any] = {
+                                "title": stage_one["title"],
+                                "scenes": merged_scenes,
+                            }
+                            if isinstance(stage_one.get("story_plan"), list):
+                                stage_two_response["story_plan"] = stage_one["story_plan"]
+                            reviewed_storyboard = _validate_storyboard(
+                                stage_two_response,
+                                allowed_photo_ids=allowed_ids,
+                                allowed_fact_ids=facts.ids,
+                                min_scenes=target_min_scenes,
+                                max_scenes=target_max_scenes,
+                                allowed_video_media=allowed_videos,
+                                include_videos=include_videos,
+                                video_default_clip_s=video_default_clip_s,
+                                allowed_moment_ids=_moment_ids(moments_document),
+                                concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+                                ordering_mode=ordering_mode,
+                            )
+                            if not target_min_scenes <= len(reviewed_storyboard["scenes"]) <= target_max_scenes:
+                                raise AiError("Krok 2 nie spełnił docelowego zakresu liczby scen.")
+                            candidate_by_id = {candidate.photo_id: candidate for candidate in package.candidates}
+                            card_order_by_caption: dict[str, list[int]] = {}
+                            for card in title_cards:
+                                caption = card.get("caption", "")
+                                card_order_by_caption.setdefault(caption if isinstance(caption, str) else "", []).append(
+                                    card.get("scene_order", 0) if isinstance(card.get("scene_order"), int) else 0,
+                                )
+                            for scene in reviewed_storyboard["scenes"]:
+                                if scene.get("scene_type") in {"photo", "video"}:
+                                    candidate = candidate_by_id.get(scene.get("photo_id"))
+                                    if candidate is not None:
+                                        scene["_visual_review_stage_order"] = candidate.scene.get("scene_order", 0)
+                                elif scene.get("scene_type") == "title_card":
+                                    caption = scene.get("caption", "")
+                                    positions = card_order_by_caption.get(caption, [])
+                                    if positions:
+                                        scene["_visual_review_stage_order"] = positions.pop(0)
+                            if ordering_mode == "chronological":
+                                reviewed_storyboard["scenes"] = _restore_visual_chronology(
+                                    reviewed_storyboard["scenes"], stage_one.get("scenes", []), media_by_id,
+                                )
+                            else:
+                                for order, scene in enumerate(reviewed_storyboard["scenes"], start=1):
+                                    scene["scene_order"] = order
+                                    scene.pop("_visual_review_stage_order", None)
+                            _reconcile_story_plan(reviewed_storyboard)
+                            reviewed_storyboard["plan_checks"] = _build_plan_checks(
+                                reviewed_storyboard,
+                                ordering_mode=ordering_mode,
+                                media_by_id=media_by_id,
+                                concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+                                normalizations=reviewed_storyboard.get("plan_checks", {}).get("normalizations", []),
+                            )
+                            break
+                        except Exception as exc:
+                            last_review_error = exc
+                            reviewed_storyboard = None
+                            if attempt == 1:
+                                print("Krok 2 (Vision) nie powiódł się; ponawiam raz z tą samą paczką miniatur.", file=output)
+                            else:
+                                print(f"Krok 2 (Vision) zakończył się błędem po 2 próbach ({type(exc).__name__}).", file=output)
+                except Exception as exc:
+                    last_review_error = exc
+                    reviewed_storyboard = None
+                    attempts_used = 0
+                    print(f"Nie udało się przygotować Kroku 2 (Vision) ({type(exc).__name__}).", file=output)
+
+                visual_review_diagnostics["retries"] = max(0, attempts_used - 1)
+                visual_review_diagnostics["duration_s"] = round(max(0.0, time.monotonic() - visual_started), 2)
+                if reviewed_storyboard is not None:
+                    storyboard = reviewed_storyboard
+                    selected_ids = {
+                        scene.get("photo_id") for scene in storyboard.get("scenes", [])
+                        if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+                    }
+                    visual_review_diagnostics["used"] = True
+                    visual_review_diagnostics["kept_count"] = len(selected_ids)
+                    visual_review_diagnostics["dropped_photo_ids"] = [
+                        photo_id for photo_id in stage_one_media_ids if photo_id not in selected_ids
+                    ]
+                    if progress_callback is not None:
+                        progress_callback(2, 2, "Etap 2/2: przegląd miniatur zakończony.")
+                else:
+                    storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+                    visual_review_diagnostics["fallback"] = True
+                    visual_review_diagnostics["fallback_reason"] = (
+                        f"Krok 2 nie powiódł się po {attempts_used or 1} próbach "
+                        f"({type(last_review_error).__name__ if last_review_error else 'błąd konfiguracji'}); użyto Kroku 1"
+                    )
+                    visual_review_diagnostics["kept_count"] = sum(
+                        scene.get("scene_type", "photo") in {"photo", "video"}
+                        for scene in storyboard.get("scenes", []) if isinstance(scene, dict)
+                    )
+                    selected_ids = {
+                        scene.get("photo_id") for scene in storyboard.get("scenes", [])
+                        if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+                    }
+                    visual_review_diagnostics["dropped_photo_ids"] = [
+                        photo_id for photo_id in stage_one_media_ids if photo_id not in selected_ids
+                    ]
+                    if progress_callback is not None:
+                        progress_callback(2, 2, "Etap 2/2: przegląd miniatur nie powiódł się — używam wersji tekstowej z Etapu 1.")
+                    print("Krok 2 (Vision) zawiódł; zapisuję bezpiecznie przycięty storyboard z Kroku 1.", file=output)
+                visual_review_diagnostics["duration_s"] = round(max(0.0, time.monotonic() - visual_started), 2)
+                print(
+                    "Metryki Vision: "
+                    f"kandydaci={visual_review_diagnostics['candidates_count']}, "
+                    f"miniatury={package.thumbnail_count}, bez podglądu={package.candidates_without_preview}, "
+                    f"wybrane={visual_review_diagnostics['kept_count']}, "
+                    f"pakiet={visual_review_diagnostics['thumbnails_kb']:.2f} KB, "
+                    f"czas={visual_review_diagnostics['duration_s']:.2f} s, "
+                    f"ponowienia={visual_review_diagnostics['retries']}, "
+                    f"fallback={'tak' if visual_review_diagnostics['fallback'] else 'nie'}.",
+                    file=output,
+                )
+        else:
+            storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+            visual_review_diagnostics["fallback"] = True
+            visual_review_diagnostics["fallback_reason"] = visual_review_skip_reason
+            visual_review_diagnostics["kept_count"] = sum(
+                scene.get("scene_type", "photo") in {"photo", "video"}
+                for scene in storyboard.get("scenes", []) if isinstance(scene, dict)
+            )
+            fallback_ids = {
+                scene.get("photo_id") for scene in storyboard.get("scenes", [])
+                if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
+            }
+            visual_review_diagnostics["dropped_photo_ids"] = [
+                photo_id for photo_id in stage_one_media_ids if photo_id not in fallback_ids
+            ]
+    else:
+        storyboard = stage_one
     for warning in storyboard.pop("_validation_warnings", []):
         print(f"Ostrzeżenie: {warning}", file=output)
     if feedback_text and existing_video_refs:
@@ -2210,6 +3041,8 @@ def run_storyboard(
     storyboard["narrator_mode"] = narrator_mode
     storyboard["narrator_voice"] = narrator_voice
     storyboard["participants"] = participants or ""
+    if visual_review_diagnostics is not None:
+        storyboard["visual_review"] = visual_review_diagnostics
     if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)
@@ -2222,8 +3055,9 @@ def run_storyboard(
         "photo_count": len(vision_notes),
         "scene_count": len(storyboard["scenes"]),
         "pace": selected_pace,
-        "api_calls": 1,
+        "api_calls": storyboard_api_calls + visual_review_api_calls,
         "storyboard_preview": str(preview_path),
+        **({"visual_review": visual_review_diagnostics} if visual_review_diagnostics is not None else {}),
     }
 
 
