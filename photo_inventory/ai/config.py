@@ -19,6 +19,10 @@ DEFAULT_STORYBOARD_MAX_OUTPUT_TOKENS = 16384
 DEFAULT_MIN_SCENES = 15
 DEFAULT_MAX_SCENES = 35
 DEFAULT_MAX_VISION_PHOTOS = 150
+DEFAULT_STORYBOARD_VISUAL_REVIEW = True
+DEFAULT_STORYBOARD_VISUAL_MAX_CANDIDATES = 40
+DEFAULT_STORYBOARD_VISUAL_THUMBNAIL_PX = 512
+DEFAULT_STORYBOARD_OVERSAMPLE_EXTRA = 6
 DEFAULT_PACE = "naturalne"
 PACE_VALUES = ("spokojne", "naturalne", "dynamiczne")
 MAX_STORY_SCENES = 1000
@@ -47,6 +51,10 @@ class AiConfig:
     pace: str = DEFAULT_PACE
     vision_model: str | None = None
     use_folder_tags: bool = False
+    storyboard_visual_review: bool = DEFAULT_STORYBOARD_VISUAL_REVIEW
+    storyboard_visual_max_candidates: int = DEFAULT_STORYBOARD_VISUAL_MAX_CANDIDATES
+    storyboard_visual_thumbnail_px: int = DEFAULT_STORYBOARD_VISUAL_THUMBNAIL_PX
+    storyboard_oversample_extra: int = DEFAULT_STORYBOARD_OVERSAMPLE_EXTRA
 
 
 def repository_root() -> Path:
@@ -121,6 +129,10 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
     if not isinstance(use_folder_tags, bool):
         use_folder_tags = False
 
+    storyboard_visual_review = raw.get("storyboard_visual_review", DEFAULT_STORYBOARD_VISUAL_REVIEW)
+    if not isinstance(storyboard_visual_review, bool):
+        raise AiError(f"Pole `storyboard_visual_review` w {config_path.name} musi mieć wartość true albo false.")
+
     return AiConfig(
         model=model.strip(),
         vision_model=vision_model,
@@ -135,6 +147,10 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         max_vision_photos=integer("max_vision_photos", DEFAULT_MAX_VISION_PHOTOS, 0, 5000),
         pace=pace,
         use_folder_tags=use_folder_tags,
+        storyboard_visual_review=storyboard_visual_review,
+        storyboard_visual_max_candidates=integer("storyboard_visual_max_candidates", DEFAULT_STORYBOARD_VISUAL_MAX_CANDIDATES, 1, 1000),
+        storyboard_visual_thumbnail_px=integer("storyboard_visual_thumbnail_px", DEFAULT_STORYBOARD_VISUAL_THUMBNAIL_PX, 1, 512),
+        storyboard_oversample_extra=integer("storyboard_oversample_extra", DEFAULT_STORYBOARD_OVERSAMPLE_EXTRA, 1, 1000),
     )
 
 

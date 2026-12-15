@@ -299,7 +299,8 @@ class AiPipelineTests(unittest.TestCase):
             "retry_initial_delay_s: 0.1\n"
             "retry_max_delay_s: 0.2\n"
             "min_scenes: 3\n"
-            "max_scenes: 8\n",
+            "max_scenes: 8\n"
+            "storyboard_visual_review: false\n",
             encoding="utf-8",
         )
         self.facts = self.root / "fakty.md"
