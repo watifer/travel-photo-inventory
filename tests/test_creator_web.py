@@ -1460,6 +1460,15 @@ class CreatorWebTests(unittest.TestCase):
                 {"photo_id": self.ids[0], "caption": "x" * 501, "duration_s": 5},
             ]})
 
+    def test_creator_save_normalizes_whitespace_caption_and_previews_a_visual_breath(self):
+        saved = self.app.save_storyboard(self.project_id, {"title": "Oddech", "scenes": [
+            {"photo_id": self.ids[0], "caption": " \t\n" * 167, "duration_s": 5},
+        ]})
+        self.assertEqual(saved["scenes"][0]["caption"], "")
+        self.assertEqual(saved["scenes"][0]["duration_s"], 5.0)
+        preview = (self.project / "storyboard_preview.html").read_text(encoding="utf-8")
+        self.assertIn("[bez napisu — oddech wizualny]", preview)
+
     def test_make_story_uses_empty_title_without_storyboard_fallback(self):
         page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
         script = compact(compact_script(page))

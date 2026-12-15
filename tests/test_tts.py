@@ -24,6 +24,7 @@ from photo_inventory.tts import (
     decode_audio,
     is_spoken_scene,
     load_tts_config,
+    normalize_text,
     preflight_tts_clip,
     prepare_tts_clip,
     trim_and_normalize,
@@ -61,9 +62,11 @@ class TtsTests(unittest.TestCase):
     def test_title_cards_are_never_selected_for_speech(self):
         self.assertFalse(is_spoken_scene({"scene_type": "title_card", "caption": "Czytaj mnie"}))
         self.assertFalse(is_spoken_scene({"scene_type": "title_card", "caption": ""}))
-        self.assertFalse(is_spoken_scene({"caption": "  "}))
+        self.assertFalse(is_spoken_scene({"caption": "  \n\t"}))
         self.assertTrue(is_spoken_scene({"scene_type": "photo", "caption": "Czytany podpis"}))
         self.assertTrue(is_spoken_scene(SimpleNamespace(caption="legacy photo")))
+        with self.assertRaisesRegex(TTSError, "Nie ma tekstu"):
+            normalize_text(" \n\t ")
 
     def test_gemini_backend_forces_v1beta_http_api_version(self):
         with patch("google.genai.types.HttpOptions") as http_options, patch("google.genai.Client") as client:

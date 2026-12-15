@@ -1337,11 +1337,14 @@ class CreatorApp:
             caption = scene.get("caption", "")
             if scene_type == "video":
                 caption = ""
-            if not isinstance(caption, str) or len(caption) > 500:
+            if not isinstance(caption, str):
+                raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
+            caption = caption.strip()
+            if len(caption) > 500:
                 raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
             if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
-            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption, "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
             scene_id = scene.get("scene_id")
             if isinstance(scene_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id) and scene_id not in seen_scene_ids:
                 cleaned_scene["scene_id"] = scene_id

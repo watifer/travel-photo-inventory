@@ -1235,12 +1235,13 @@ class AiPipelineTests(unittest.TestCase):
             item_schema = items_schema["items"]
             self.assertEqual(item_schema["properties"]["alias"]["enum"], [f"C{i:02d}" for i in range(1, 6)])
             self.assertEqual(item_schema["required"], ["alias", "caption"])
+            self.assertEqual(item_schema["properties"]["caption"]["minLength"], 0)
             self.assertEqual(kwargs["config"].temperature, 0.2)
             self.assertEqual(kwargs["config"].max_output_tokens, 8192)
             self.assertEqual(kwargs["config"].http_options.timeout, 120_000)
             return SimpleNamespace(text=json.dumps({"items": [
                 {"alias": "C01", "caption": "Kamienne uliczki budzą się do życia."},
-                {"alias": "C04", "caption": "Na końcu drogi czeka spokojny plac."},
+                {"alias": "C04", "caption": " \t "},
             ]}))
 
         fake = FakeClient(generate)
@@ -1269,6 +1270,8 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual([scene["photo_id"] for scene in saved["scenes"]], [ids[0], ids[3]])
         self.assertEqual(saved["scenes"][0]["caption"], "Kamienne uliczki budzą się do życia.")
         self.assertEqual(saved["scenes"][0]["duration_s"], 4.5)
+        self.assertEqual(saved["scenes"][1]["caption"], "", "whitespace-only Step 2 captions normalize to a visual breath")
+        self.assertEqual(saved["scenes"][1]["duration_s"], 4.5, "blank captions do not shorten scenes")
         self.assertTrue(saved["scenes"][1]["uncertain"], "Step 2 must not erase Stage 1 uncertainty metadata")
         self.assertEqual(saved["scenes"][0]["beat_index"], 1)
         self.assertEqual(saved["story_plan"][0]["title"], "Wyruszamy")
