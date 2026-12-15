@@ -38,12 +38,14 @@ from .config import (
     FilmFacts,
     load_ai_config,
     load_api_key,
+    load_storyboard_style_examples,
     MAX_STORY_SCENES,
     PACE_VALUES,
     load_film_facts,
     resolve_topic_tone,
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
+from .style_metrics import compute_style_metrics
 from .visual_review import VisualReviewPackage, build_visual_review_package
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
@@ -1966,14 +1968,34 @@ def _visual_review_response_schema(
     min_items: int,
     max_items: int,
 ) -> dict[str, Any]:
-    """Compact contract: Step 2 can return only known aliases and captions."""
+    """Compact Step 2 contract: known aliases, optional threads, and captions."""
     aliases = [candidate.alias for candidate in package.candidates]
     if not aliases or min_items < 1 or max_items < min_items:
         raise AiError("Nie można utworzyć schematu przeglądu miniatur dla pustej puli kandydatów.")
     return {
         "type": "object",
         "properties": {
-            "items": {
+            "story_threads": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "theme": {"type": "string", "minLength": 1, "maxLength": 160},
+                        "aliases": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 3,
+                            "items": {"type": "string", "enum": aliases},
+                        },
+                    },
+                    "required": ["theme", "aliases"],
+                    "additionalProperties": False,
+                    "propertyOrdering": ["theme", "aliases"],
+                },
+            },
+            "scenes": {
                 "type": "array",
                 "minItems": min_items,
                 "maxItems": max_items,
@@ -1981,17 +2003,18 @@ def _visual_review_response_schema(
                     "type": "object",
                     "properties": {
                         "alias": {"type": "string", "enum": aliases},
+                        "silent": {"type": "boolean"},
                         "caption": {"type": "string", "minLength": 0, "maxLength": 500},
                     },
                     "required": ["alias", "caption"],
                     "additionalProperties": False,
-                    "propertyOrdering": ["alias", "caption"],
+                    "propertyOrdering": ["alias", "silent", "caption"],
                 },
             },
         },
-        "required": ["items"],
+        "required": ["scenes"],
         "additionalProperties": False,
-        "propertyOrdering": ["items"],
+        "propertyOrdering": ["story_threads", "scenes"],
     }
 
 
@@ -2076,6 +2099,7 @@ def _storyboard_visual_review_contents(
     narration_mode: str,
     min_scenes: int,
     max_scenes: int,
+    style_examples: list[dict[str, Any]],
 ) -> list[Any]:
     try:
         from google.genai import types
@@ -2101,17 +2125,35 @@ def _storyboard_visual_review_contents(
         "target_scene_range": {"min_scenes": min_scenes, "max_scenes": max_scenes},
         "preserve_existing_title_cards": True,
     }
+    if style_examples:
+        context["style_examples"] = style_examples
     instructions = (
         "Obejrzyj wszystkie miniatury po kolei, bez pomijania. Odrzuć najsłabsze wizualnie, nietrafione merytorycznie "
         "i zbędnie powtarzające się kadry; zwykle zredukuj nadwyżkę do jawnego zakresu scen, stawiając jakość ponad liczbę. "
-        "Zwracaj krótkie, konkretne podpisy po polsku zakotwiczone wyłącznie w szczegółach widocznych na odpowiadającej "
-        "miniaturze oraz faktach i nazwach z notatek/odpowiedzi użytkownika. Nie opisuj niewidocznych elementów ani nie używaj "
-        "ogólnikowych sloganów. Nie otrzymujesz roboczych podpisów z Etapu 1 — nie próbuj ich odtwarzać. "
+        "Buduj spokojną, spójną narrację zamiast katalogu kadrów. Podpisuj po polsku, konkretnie i zwykle w 5–12 słowach; "
+        "unikaj podpisów dłuższych niż 14 słów. Każdy podpis ma być samodzielną, domkniętą myślą. "
+        "Opieraj go wyłącznie na szczegółach widocznych w danej miniaturze oraz jawnych faktach i nazwach z notatek/odpowiedzi użytkownika. "
+        "Nie dopowiadaj pogody, emocji, relacji, przyczyn ani zdarzeń, których dane nie potwierdzają; nie przenoś detali między kadrami. "
+        "Nie wymyślaj imion, nazwisk ani dokładnych nazw miejsc. Używaj nazwy osoby/miejsca wyłącznie wtedy, gdy podał ją użytkownik; "
+        "nie identyfikuj osób po wyglądzie. Nie używaj mechanicznych openerów „Na zdjęciu widać…”, „Oto…”, „Może…”, „Tutaj…”. "
         "Dla [brak podglądu] oprzyj się wyłącznie na krótkich vision_notes; podpisz ostrożnie albo odrzuć, jeśli kandydat nie jest kluczowy. "
-        "Przy ordering_mode=chronological zachowaj chronologię; Python dodatkowo ją przywróci. "
-        "Zwróć wyłącznie obiekt JSON z uporządkowaną listą items. Każdy element MUSI zawierać wyłącznie alias i caption; "
-        "alias musi pochodzić z przekazanej listy, a aliasy nie mogą się powtarzać. Plansze title_card zostaną zachowane przez Python, "
-        "więc nie umieszczaj ich w items. Dla klipu wideo caption ma być pusty. Nie wymyślaj photo_id ani nowych pól."
+        "Motyw łączący wolno prowadzić wyłącznie wstecz: caption może lekko nawiązać do wcześniejszej sceny tylko w tej samej "
+        "jawnie wskazanej mikro-sekwencji; nigdy nie zapowiadaj przyszłego kadru ani nie zostawiaj wiszącego zaimka. "
+        "story_threads są opcjonalną, wewnętrzną wskazówką do 0–3 naturalnych mikro-sekwencji po 2–3 bezpośrednio sąsiadujące "
+        "sceny photo. Każdy wątek ma theme i wyłącznie aliasy zdjęć, które zwracasz w scenes. Nie obejmuj wątkiem video ani planszy "
+        "title_card; nie wymuszaj nici bez widocznej lub podanej podstawy. Theme nie jest podpisem ani źródłem faktów. "
+        "Milczenie jest rytmem montażu, nie brakującym podpisem: silent=true oznacza, że Python zapisze pusty caption nawet jeśli "
+        "podasz w caption tekst; silent=false lub brak pola zachowuje przycięty caption, a pusty caption pozostaje pusty bez zastępowania "
+        "tekstem Etapu 1. Puste photo stosuj tylko jako bezpośrednie drugie ujęcie tej samej chwili/miejsca po ujęciu "
+        "wprowadzającym albo jako pojedynczą pauzę po co najmniej 4–5 podpisanych zdjęciach na mocnym, samodzielnym kadrze. "
+        "Nigdy nie rób pustego otwarcia ani zamknięcia, dwóch pustych photo pod rząd; przy maksymalnie 12 zdjęciach dopuść "
+        "0–1, w dłuższym filmie najwyżej około 10–15%, a jeśli film zawiera video, najlepiej nie wyciszaj zdjęć. "
+        "Dla video caption i tak jest pusty. Przykłady style_examples pokazują wyłącznie formę, rytm i relacyjną ciszę: "
+        "nie kopiuj z nich obrazów, faktów, miejsc, imion ani sformułowań; dane bieżącego projektu są jedyną podstawą treści. "
+        "Nie otrzymujesz roboczych podpisów z Etapu 1 — nie próbuj ich odtwarzać. Przy ordering_mode=chronological zachowaj chronologię; "
+        "Python dodatkowo ją przywróci. Zwróć wyłącznie JSON z opcjonalnym story_threads przed wymaganą listą scenes. "
+        "Każdy element scenes MUSI zawierać wyłącznie alias i caption oraz opcjonalne boolean silent; alias musi pochodzić "
+        "z przekazanej puli i nie może się powtarzać. Nie zwracaj plansz title_card, photo_id ani żadnych innych pól."
     )
     parts: list[Any] = [types.Part.from_text(text=(
         instructions + "\nKontekst storyboardu (bez roboczych podpisów):\n"
@@ -2148,6 +2190,54 @@ def _storyboard_visual_review_contents(
     return parts
 
 
+def _clean_visual_review_story_threads(
+    value: Any,
+    scenes: list[dict[str, Any]],
+    package: VisualReviewPackage,
+) -> list[dict[str, Any]]:
+    """Keep only short, adjacent, selected photo-only threads with known aliases."""
+    if not isinstance(value, list):
+        return []
+    candidate_by_alias = {candidate.alias: candidate for candidate in package.candidates}
+    scene_position_by_alias: dict[str, int] = {}
+    for position, scene in enumerate(scenes):
+        if not isinstance(scene, dict) or scene.get("scene_type", "photo") != "photo":
+            continue
+        photo_id = scene.get("photo_id")
+        alias = package.photo_id_to_alias.get(photo_id) if isinstance(photo_id, str) else None
+        candidate = candidate_by_alias.get(alias) if isinstance(alias, str) else None
+        if candidate is not None and candidate.media_type == "photo":
+            scene_position_by_alias[alias] = position
+
+    cleaned: list[dict[str, Any]] = []
+    used_aliases: set[str] = set()
+    for item in value[:10]:
+        if not isinstance(item, dict) or set(item) != {"theme", "aliases"}:
+            continue
+        theme, raw_aliases = item.get("theme"), item.get("aliases")
+        if (not isinstance(theme, str) or not theme.strip() or len(theme.strip()) > 160
+                or _contains_private_location_data(theme)):
+            continue
+        if not isinstance(raw_aliases, list):
+            continue
+        aliases = list(dict.fromkeys(
+            alias for alias in raw_aliases
+            if isinstance(alias, str) and alias in scene_position_by_alias
+        ))
+        aliases.sort(key=scene_position_by_alias.__getitem__)
+        aliases = aliases[:3]
+        if len(aliases) < 2 or set(aliases) & used_aliases:
+            continue
+        positions = [scene_position_by_alias[alias] for alias in aliases]
+        if any(right != left + 1 for left, right in zip(positions, positions[1:])):
+            continue
+        cleaned.append({"theme": theme.strip(), "aliases": aliases})
+        used_aliases.update(aliases)
+        if len(cleaned) >= 3:
+            break
+    return cleaned
+
+
 def _merge_visual_review_items(
     response: dict[str, Any],
     package: VisualReviewPackage,
@@ -2156,19 +2246,23 @@ def _merge_visual_review_items(
     min_items: int,
     max_items: int,
 ) -> list[dict[str, Any]]:
-    """Reconcile alias-only edits with immutable scene/media metadata from Step 1."""
-    items = response.get("items")
+    """Merge response scenes with immutable metadata; resolve silent to caption."""
+    items = response.get("scenes")
     if not isinstance(items, list):
-        raise AiError("Krok 2 nie zwrócił listy items.")
+        raise AiError("Krok 2 nie zwrócił listy scenes.")
     if not min_items <= len(items) <= max_items:
         raise AiError(f"Krok 2 musi zwrócić od {min_items} do {max_items} kandydatów.")
     candidates_by_alias = {candidate.alias: candidate for candidate in package.candidates}
     used_aliases: set[str] = set()
     selected: list[dict[str, Any]] = []
     for item in items:
-        if not isinstance(item, dict) or set(item) != {"alias", "caption"}:
-            raise AiError("Krok 2 może zwrócić wyłącznie pola alias i caption.")
+        if (not isinstance(item, dict) or not {"alias", "caption"}.issubset(item)
+                or set(item) - {"alias", "silent", "caption"}):
+            raise AiError("Krok 2 wymaga alias i caption oraz dopuszcza wyłącznie opcjonalne silent.")
         alias, caption = item.get("alias"), item.get("caption")
+        silent = item.get("silent")
+        if "silent" in item and not isinstance(silent, bool):
+            raise AiError("Pole silent z Kroku 2 musi mieć wartość logiczną.")
         if not isinstance(alias, str) or alias not in candidates_by_alias:
             raise AiError("Krok 2 zwrócił alias spoza dozwolonej puli.")
         if alias in used_aliases:
@@ -2178,7 +2272,15 @@ def _merge_visual_review_items(
         used_aliases.add(alias)
         candidate = candidates_by_alias[alias]
         scene = copy.deepcopy(candidate.scene)
-        scene["caption"] = "" if candidate.media_type == "video" else caption.strip()
+        normalized_caption = caption.strip()
+        if scene.get("scene_type") == "title_card":
+            scene["caption"] = normalized_caption
+        elif candidate.media_type == "video" or silent is True:
+            scene["caption"] = ""
+        else:
+            scene["caption"] = normalized_caption
+        # `silent` is a transient Step 2 instruction, never a storyboard field.
+        scene.pop("silent", None)
         # Caption was rewritten from scratch; Step 1 fact attributions and
         # warnings are no longer reliable. Stable edit metadata stays local.
         scene["facts_used"] = []
@@ -2832,6 +2934,7 @@ def run_storyboard(
                         temperature=VISUAL_REVIEW_TEMPERATURE,
                         timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
                     )
+                    style_examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
                     contents = _storyboard_visual_review_contents(
                         package,
                         facts=facts,
@@ -2849,6 +2952,7 @@ def run_storyboard(
                         narration_mode=narration_mode,
                         min_scenes=target_min_scenes,
                         max_scenes=target_max_scenes,
+                        style_examples=style_examples,
                     )
                     if progress_callback is not None:
                         progress_callback(1, 2, "Etap 2/2: przegląd miniatur (Vision) i dopracowanie podpisów…")
@@ -2916,6 +3020,11 @@ def run_storyboard(
                                 for order, scene in enumerate(reviewed_storyboard["scenes"], start=1):
                                     scene["scene_order"] = order
                                     scene.pop("_visual_review_stage_order", None)
+                            threads = _clean_visual_review_story_threads(
+                                review_data.get("story_threads"), reviewed_storyboard["scenes"], package,
+                            )
+                            if threads:
+                                reviewed_storyboard["story_threads"] = threads
                             _reconcile_story_plan(reviewed_storyboard)
                             reviewed_storyboard["plan_checks"] = _build_plan_checks(
                                 reviewed_storyboard,
@@ -3042,7 +3151,27 @@ def run_storyboard(
     storyboard["narrator_voice"] = narrator_voice
     storyboard["participants"] = participants or ""
     if visual_review_diagnostics is not None:
+        if visual_review_diagnostics.get("used") is not True:
+            storyboard.pop("story_threads", None)
+            visual_review_diagnostics.pop("story_threads", None)
+        elif storyboard.get("story_threads"):
+            visual_review_diagnostics["story_threads"] = storyboard["story_threads"]
+    style_metrics = compute_style_metrics(storyboard)
+    storyboard["style_metrics"] = style_metrics
+    if visual_review_diagnostics is not None:
+        visual_review_diagnostics["style_metrics"] = style_metrics
         storyboard["visual_review"] = visual_review_diagnostics
+    print(
+        "Metryki stylu: "
+        f"sceny={style_metrics['media_scene_count']}, "
+        f"puste={style_metrics['empty_caption_count']} ({style_metrics['empty_caption_ratio']:.0%}), "
+        f"słowa={style_metrics['caption_word_count_total']}, "
+        f">14={style_metrics['captions_over_14_words']}, "
+        f"widać/słychać={style_metrics['see_say_opener_count']}, "
+        f"kruche-otwarcia={style_metrics['fragile_opener_count']}, "
+        f"powtórzone-otwarcia={style_metrics['repeated_two_word_opener_excess']}.",
+        file=output,
+    )
     if target.exists() and not force and not feedback_text:
         raise AiError("storyboard.json pojawił się w trakcie generowania; wynik nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, storyboard)
@@ -3057,6 +3186,7 @@ def run_storyboard(
         "pace": selected_pace,
         "api_calls": storyboard_api_calls + visual_review_api_calls,
         "storyboard_preview": str(preview_path),
+        "style_metrics": style_metrics,
         **({"visual_review": visual_review_diagnostics} if visual_review_diagnostics is not None else {}),
     }
 

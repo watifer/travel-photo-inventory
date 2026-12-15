@@ -211,7 +211,13 @@ Notatki są opcjonalne. `--facts` przyjmuje zarówno dotychczasowe `fakty.md` z 
 
 Liczbę scen kontrolują `min_scenes` i `max_scenes` w `config.yaml` (domyślnie 25–35; bezpieczne maksimum 65); opcje `--min-scenes` i `--max-scenes` pozwalają testować różne długości z tej samej puli zdjęć. `--pace` przyjmuje `spokojne`, `naturalne` (domyślne) lub `dynamiczne` i jest zapisywane w `storyboard.json`. Tempo wpływa na sugerowany czas scen i domyślny czas przejścia renderera; dodaj `render.transition_s` do konfiguracji tylko wtedy, gdy chcesz jawnie zablokować własny czas przejścia.
 
-Prompt celuje w 25–35% kadrów bez podpisu (`caption: ""`) — np. szeroki plan z napisem, a potem detal lub klimat jako wizualny oddech — oraz maksymalnie 1–2 mosty narracyjne w całym filmie. Puste podpisy są oznaczane w `storyboard_preview.html` i renderowane bez warstwy tekstowej. Ton ma być naturalny, ciepły, lekko ciekawostkowy, bez katalogowego lukru i frazesów. `facts_used` może zawierać wyłącznie istniejące identyfikatory `[F#]` (bez nawiasów); luźne notatki nie są traktowane jako identyfikatory faktów. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API.
+Zdjęcia mają domyślnie krótki, konkretny podpis; pusty `caption` jest rzadkim wyjątkiem montażowym (np. drugie ujęcie tej samej chwili po kadrze wprowadzającym albo pojedyncza pauza po kilku podpisanych zdjęciach). Nie używaj pustego otwarcia/zamknięcia ani dwóch pustych zdjęć pod rząd; dla maksymalnie 12 zdjęć dopuść 0–1 pusty podpis, w dłuższym filmie najwyżej około 10–15%, a przy klipach wideo najlepiej nie wyciszaj zdjęć. Puste podpisy są oznaczane w `storyboard_preview.html`, nie tworzą paska napisów ani mowy i nie skracają sceny. Opcjonalne `silent` w odpowiedzi Kroku 2 jest jedynie instrukcją generowania: zostaje scalone z `caption` i nie jest zapisywane w storyboardzie. Wygenerowane `style_metrics` są migawką; ręczna edycja ich nie przelicza. Do świeżego, tylko do odczytu porównania użyj:
+
+```powershell
+python tools/eval_storyboard_style.py --label "przed=porownanie/przed/storyboard.json" --label "po=porownanie/po/storyboard.json"
+```
+
+Podmień ścieżki na dwa porównywane storyboardy (można też wskazać katalog projektu). Ewaluator liczy heurystyki od nowa z `scenes`; to nie jest ocena jakości narracji. Ton ma być naturalny, ciepły, lekko ciekawostkowy, bez katalogowego lukru i frazesów. `facts_used` może zawierać wyłącznie istniejące identyfikatory `[F#]` (bez nawiasów); luźne notatki nie są traktowane jako identyfikatory faktów. Surowy GPS, `relative_path`, `preview_path` ani `source_root` nie trafiają do API.
 
 ### Etap C — lokalny renderer MP4
 

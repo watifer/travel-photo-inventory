@@ -26,6 +26,7 @@ from photo_inventory.cli import main as cli_main
 from photo_inventory.creator_web import (
     CreatorApp,
     _clean_state,
+    _clean_visual_review_diagnostics,
     _restore_preserve_full_frame_flags,
     _send_download_response,
     create_server,
@@ -1440,6 +1441,81 @@ class CreatorWebTests(unittest.TestCase):
         edited = self.app.edit_scene(self.project_id, {"action": "update", "index": 1, "caption": "Ręcznie poprawiony kadr."})
         self.assertNotIn("plan_checks", edited["storyboard"])
         self.assertNotIn("Kontrola planu", preview_path.read_text(encoding="utf-8"))
+
+    def test_storyboard_save_round_trips_sanitized_threads_and_generation_metrics(self):
+        review = {
+            "enabled": True,
+            "used": True,
+            "fallback": False,
+            "fallback_reason": None,
+            "story_threads": [
+                {"theme": "cień i światło", "aliases": ["C01", "C02"], "extra": "discard"},
+                {"theme": "nieznany alias", "aliases": ["C99", "not-an-alias"]},
+            ],
+            "style_metrics": {
+                "media_scene_count": 999,
+                "empty_caption_count": 7,
+                "empty_caption_ratio": 1.5,
+                "captions_over_14_words": 2.5,
+                "unknown": 12,
+                "participle_tail_count": True,
+            },
+        }
+        supplied_metrics = {
+            "media_scene_count": 999,
+            "empty_caption_count": 7,
+            "empty_caption_ratio": 0.25,
+            "caption_word_count_total": 22,
+            "unknown": 12,
+            "fragile_opener_count": float("nan"),
+        }
+        saved = self.app.save_storyboard(self.project_id, {
+            "title": "Wątek i oddech",
+            "story_threads": review["story_threads"],
+            "style_metrics": supplied_metrics,
+            "visual_review": review,
+            "scenes": [
+                {"photo_id": self.ids[0], "caption": "Pierwszy kadr.", "duration_s": 5},
+                {"photo_id": self.ids[1], "caption": "Drugi kadr.", "duration_s": 5},
+            ],
+        })
+        expected_threads = [{"theme": "cień i światło", "aliases": ["C01", "C02"]}]
+        expected_metrics = {
+            "media_scene_count": 999,
+            "empty_caption_count": 7,
+            "empty_caption_ratio": 0.25,
+            "caption_word_count_total": 22,
+        }
+        self.assertEqual(saved["story_threads"], expected_threads)
+        self.assertEqual(saved["style_metrics"], expected_metrics)
+        self.assertEqual(saved["visual_review"]["story_threads"], expected_threads)
+        self.assertEqual(saved["visual_review"]["style_metrics"], {
+            "media_scene_count": 999,
+            "empty_caption_count": 7,
+        })
+        self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["style_metrics"], expected_metrics)
+
+    def test_clean_visual_review_diagnostics_filters_invalid_optional_style_metadata(self):
+        cleaned = _clean_visual_review_diagnostics({
+            "enabled": True, "used": True, "fallback": False,
+            "duration_s": 10 ** 400,
+            "story_threads": [
+                {"theme": "woda i kamienie", "aliases": ["C01", "C02", "C01"]},
+                {"theme": "za krótki", "aliases": ["C03"]},
+                {"theme": "zła ścieżka C:/private", "aliases": ["C04", "C05"]},
+            ],
+            "style_metrics": {
+                "media_scene_count": 10 ** 400,
+                "empty_caption_count": 2,
+                "empty_caption_ratio": 0.4,
+                "see_say_opener_count": float("inf"),
+                "caption_word_count_total": -1,
+                "unrecognized": 4,
+            },
+        })
+        self.assertEqual(cleaned["story_threads"], [{"theme": "woda i kamienie", "aliases": ["C01", "C02"]}])
+        self.assertEqual(cleaned["style_metrics"], {"empty_caption_count": 2, "empty_caption_ratio": 0.4})
+        self.assertNotIn("duration_s", cleaned)
 
     def test_concept_cards_render_beats_safely_and_legacy_without_beats(self):
         page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
