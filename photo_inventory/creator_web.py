@@ -247,7 +247,7 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("pace", "naturalne")
     previous.setdefault("ordering_mode", "auto")
     previous.setdefault("duration_preset", "standard")
-    previous.setdefault("min_scenes", 25)
+    previous.setdefault("min_scenes", 15)
     previous.setdefault("max_scenes", 35)
     previous.setdefault("include_credits", True)
     previous.setdefault("ai_include_videos", False)
@@ -1805,6 +1805,7 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
+                    answers=payload.get("answers", state.get("answers", "")),
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
@@ -1909,7 +1910,7 @@ class CreatorApp:
                     narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
                     include_videos=state.get("ai_include_videos", False),
                     video_default_clip_s=self._video_default_clip_s(),
-                    min_scenes=payload.get("min_scenes", state.get("min_scenes", 25)),
+                    min_scenes=payload.get("min_scenes", state.get("min_scenes", 15)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
                 )

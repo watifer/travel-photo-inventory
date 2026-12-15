@@ -1,6 +1,7 @@
 """Two-stage, opt-in Gemini story planning with local resumable state."""
 from __future__ import annotations
 
+import copy
 import html
 import io
 import json
@@ -71,7 +72,11 @@ Dopuszczaj wyłącznie naturalne, oparte na realnych danych mikro-sekwencje 2–
 
 EDIT_STYLE_OVERRIDE_RULE = """Wyraźna prośba użytkownika o styl, ton, konwencję lub długość ma pierwszeństwo przed domyślnymi wytycznymi stylistycznymi. Nigdy nie znosi to prawdziwości faktów (notatki/place_label), nieautorytatywności vision_notes, reguł video/title_card ani formatu odpowiedzi."""
 
+USER_FACTS_PRIORITY_RULE = """PRIORYTET KONTEKSTU UŻYTKOWNIKA: notatki użytkownika (facts_md/user_notes) i odpowiedzi na pytania pomocnicze są najważniejszym źródłem konkretnych nazw własnych i faktów o miejscach, wycieczkach i osobach. Używaj podanych nazw zamiast zastępować je ogólnymi frazesami podróżniczymi. Nie dopowiadaj niczego, czego użytkownik nie potwierdził; widoczne cechy kadru opieraj na vision_notes, a place_label traktuj jako podany kontekst miejsca."""
+
 STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny, kreatywny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i notatek użytkownika.
+
+""" + USER_FACTS_PRIORITY_RULE + """
 
 ŹRÓDŁA I LOKALIZACJE: Fakty oraz nazwy miejsc jawnie podane w facts_md, answers_to_questions lub user_feedback są wiarygodnym kontekstem użytkownika. place_label jest metadanymi projektu. Nie podważaj kraju ani miejsca wyłącznie dlatego, że skały, plaża lub pustynia nie wyglądają stereotypowo. Piksele nie potwierdzają ani nie obalają Omanu lub innej lokalizacji. Jeśli użytkownik podał Oman, użyj tej informacji, chyba że inne jawne dane użytkownika jej przeczą. vision_notes służą do opisu widocznych obiektów i pory dnia.
 
@@ -81,7 +86,7 @@ Każdy podpis photo ma pasować do widocznych cech kadru; nie dodawaj obiektów,
 
 Unikaj inwentaryzowania kadrów, katalogowego tonu i frazesów. Każdy niepusty caption photo musi być gramatycznie domknięty; wspólny wątek i ograniczone mikro-sekwencje opisuje dalsza reguła narracji. Zwróć wyłącznie strukturę zgodną ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
-CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego oraz opcjonalnie 3–5 beats w kolejności beat_index od 1 do N. Każdy beat ma krótki title, jedno zwięzłe zdanie summary i moment_ids wybrane wyłącznie spośród moment_id przekazanych w moments. Etapy zakotwicz wyłącznie w rzeczywistych momentach, taken_at, vision_notes i notatkach użytkownika; nie wymyślaj faktów, scen ani łuku sprzecznego z materiałem. Beaty opisują możliwą organizację materiału, nie obiecują zdarzeń, których dane nie potwierdzają. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Pola working_title, narrative_approach, summary, description oraz tytuły/opisy beats są wyłącznie dla widza lub twórcy filmu: mają opisywać konkretny pomysł i przebieg historii widoczny w materiale. Nie mogą zawierać meta-odniesień do zasad tworzenia ani danych wejściowych; nie pisz w nich o regułach promptu, trzymaniu się wyłącznie faktów, niezmyślaniu historii, unikaniu uogólnień lub upiększeń, lektorze/narratorze w pierwszej osobie liczby mnogiej ani o vision_notes, moments lub notatkach. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. """ + USER_FACTS_PRIORITY_RULE + """ Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego oraz obowiązkowo 3–5 beats w kolejności beat_index od 1 do N. Każdy beat ma krótki title, jedno zwięzłe zdanie summary, moment_ids wybrane wyłącznie spośród moment_id przekazanych w moments oraz 2–3 anchor_photo_ids z opisanej puli zdjęć (lub mniej, jeśli cała pula jest mniejsza). Gdy istnieją momenty, zakotwicz beat w co najmniej jednym z nich; każdy beat musi mieć co najmniej jeden poprawny moment_id albo anchor_photo_id. Etapy zakotwicz wyłącznie w rzeczywistych momentach, taken_at, vision_notes i notatkach użytkownika; nie wymyślaj faktów, scen ani łuku sprzecznego z materiałem. Beaty opisują możliwą organizację materiału, nie obiecują zdarzeń, których dane nie potwierdzają. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Pola working_title, narrative_approach, summary, description oraz tytuły/opisy beats są wyłącznie dla widza lub twórcy filmu: mają opisywać konkretny pomysł i przebieg historii widoczny w materiale. Nie mogą zawierać meta-odniesień do zasad tworzenia ani danych wejściowych; nie pisz w nich o regułach promptu, trzymaniu się wyłącznie faktów, niezmyślaniu historii, unikaniu uogólnień lub upiększeń, lektorze/narratorze w pierwszej osobie liczby mnogiej ani o vision_notes, moments lub notatkach. Nie powtarzaj pomysłów z previous_concepts_to_avoid: unikaj ich tytułów, osi narracyjnych i streszczeń, a nowe trzy koncepcje odróżnij od wcześniejszych. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -1015,13 +1020,13 @@ def _story_prompt(
             "Nie dodawaj nowych scen wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy i video_audio; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
         )
     return (
-        action + voiceover_guidance + video_guidance + f"Zwróć od {min_scenes} do {max_scenes} scen włącznie; każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
         "Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md, answers_to_questions, user_feedback lub place_label; nie wnioskuj ich z pikseli ani vision_notes. Nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Nie wymyślaj nazw, osób ani faktów. "
         "HIERARCHIA ordering_mode: auto — selected_concept ma pierwszeństwo; jego motyw i łuk prowadzą dobór oraz kolejność i mogą przestawiać kadry względem taken_at. Jeśli kolejność odbiega od chronologii, nie sugeruj fałszywego porządku łącznikami typu „potem”, „następnego dnia”, „wreszcie” ani „od razu”. chronological — rzeczywista chronologia taken_at ma bezwzględne pierwszeństwo; koncepcja nadaje ton i akcenty, ale nie przestawia wydarzeń. thematic/person — zachowaj wskazaną oś grupowania lub focus_person przy realizacji motywu koncepcji; przy odejściu od taken_at obowiązuje ten sam zakaz fałszywych łączników czasowych. "
-        "STORY_PLAN: jeśli selected_concept_beats istnieją, rozpisz plan etapów w story_plan z beat_index numerowanym kolejno od 1 do N i przypisz sceny do tych etapów. Jeśli pomijasz nieosiągalny beat koncepcji, przenumeruj pozostałe etapy od 1. Oprzyj przypisania tylko na rzeczywistych moment_ids, taken_at, vision_notes i notatkach; gdy dla etapu brak realnych ujęć, pomiń beat zamiast wymyślać sceny. Zachowaj znaczenie etapów, lecz nie obiecuj niepotwierdzonych zdarzeń. Przy ordering_mode=auto realizuj plan, nawet gdy wymaga przestawienia czasu; w chronological nie przestawiaj żadnego photo ani video względem taken_at — przypisz beat_index do materiału w rzeczywistej kolejności. W innych trybach umieszczaj klipy video w kontekście ich taken_at/moment, nie losowo w środku innego dnia. "
+        "STORY_PLAN: jeśli selected_concept_beats istnieją, rozpisz plan etapów w story_plan z beat_index numerowanym kolejno od 1 do N i przypisz sceny do tych etapów. Jeśli pomijasz nieosiągalny beat koncepcji, przenumeruj pozostałe etapy od 1. Oprzyj przypisania tylko na rzeczywistych moment_ids, taken_at, vision_notes i notatkach; gdy dla etapu brak realnych ujęć, pomiń beat zamiast wymyślać sceny. Zachowaj znaczenie etapów, lecz nie obiecuj niepotwierdzonych zdarzeń. Przy ordering_mode=auto realizuj plan, nawet gdy wymaga przestawienia czasu; w chronological nie przestawiaj żadnego photo ani video względem taken_at — przypisz beat_index do materiału w rzeczywistej kolejności. W innych trybach umieszczaj klipy video w kontekście ich taken_at/moment, nie losowo w środku innego dnia. anchor_photo_ids z wybranego beatu są wyłącznie podpowiedziami/kandydatami; nie są obowiązkowymi scenami i nie wciskaj ich na siłę, jeśli lepsze zdjęcie realizuje beat albo kandydat nie pasuje. "
         "TITLE_CARD: stosuj wyłącznie na rzeczywistej granicy rozdziału/etapu, nigdy jako Scena 1 (otwarcie obsługuje INTRO) ani wewnątrz mikro-sekwencji 2–3 photo; nie rozdzielaj mikro-sekwencji planszą ani video. Przy rewizji zachowaj istniejącą ręczną planszę otwierającą, jeśli była już pierwsza w existing_storyboard_to_revise. "
         "MIKRO-SEKWENCJE: tylko jeśli realne vision_notes, moments lub notatki użytkownika układają się w naturalne stopniowanie, rozważ sekwencję 2–3 sąsiednich scen photo rozwijających wspólną myśl (np. plan ogólny → detal → odkrycie). Każdy caption nadal jest krótkim, kompletnym gramatycznie zdaniem/frazą, bez wiszącego przyimka, urwania ani wielokropka; silniejsze nawiązanie znaczeniowe do poprzedniego kadru wolno stosować wyłącznie wewnątrz tej sekwencji. Sekwencja nie może obejmować ani przecinać sceny video lub title_card — przed każdym video lub title_card domknij myśl. Limit na film: 0–3 sekwencje, najwyżej 1 na około 15 scen, tylko gdy materiał na to pozwala; nie wymyślaj obiektów, zdarzeń ani przeżyć. W pierwszych kadrach budujących napięcie celuj w 3–7 słów. Krótsze duration_s jest wskazówką wyłącznie w ramach podanego tempa i ograniczeń; nie skracaj sceny poniżej czasu potrzebnego na przeczytanie caption przez lektora. "
         "Przykład struktury, nie treści: „Brzeg wygląda zwyczajnie. → Z bliska widać drobne kopczyki. → W jednym z nich ktoś mieszka.” To wyłącznie ilustracja układu: nie kopiuj obiektów ani sformułowań i nie dopisuj przeżyć, jeśli nie wynikają wprost z danych projektu. "
@@ -1150,37 +1155,80 @@ def _moment_ids(moments_document: dict[str, Any]) -> set[str]:
     } if isinstance(moments_document, dict) and isinstance(moments_document.get("episodes"), list) else set()
 
 
-def _clean_concept_beats(value: Any, allowed_moment_ids: set[str]) -> list[dict[str, Any]] | None:
-    if not isinstance(value, list) or not 3 <= len(value) <= 5:
+def _clean_concept_beats(
+    value: Any,
+    allowed_moment_ids: set[str],
+    allowed_photo_ids: set[str] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    allowed_photos = allowed_photo_ids or set()
+    stats = diagnostics if diagnostics is not None else {}
+    stats.setdefault("filtered_ids_count", 0)
+    stats.setdefault("invalid_beats_count", 0)
+    stats.setdefault("retry_needed", False)
+    if not isinstance(value, list):
+        stats["retry_needed"] = True
+        stats["invalid_beats_count"] += 1
         return None
-    cleaned = []
-    for position, beat in enumerate(value, start=1):
+    if not 3 <= len(value) <= 5:
+        stats["retry_needed"] = True
+        stats["invalid_beats_count"] += abs(3 - min(5, len(value))) if len(value) < 3 else len(value) - 5
+    cleaned: list[dict[str, Any]] = []
+    for beat in value[:5]:
         if not isinstance(beat, dict):
-            return None
-        index, title, summary, moment_ids = (
-            beat.get("beat_index"), beat.get("title"), beat.get("summary"), beat.get("moment_ids")
+            stats["retry_needed"] = True
+            stats["invalid_beats_count"] += 1
+            continue
+        index = beat.get("beat_index")
+        title, summary = beat.get("title"), beat.get("summary")
+        moment_ids = beat.get("moment_ids")
+        anchor_ids = beat.get("anchor_photo_ids", [])
+        valid_shape = (
+            not isinstance(index, bool) and isinstance(index, int) and 1 <= index <= 5
+            and isinstance(title, str) and bool(title.strip()) and len(title.strip()) <= 80
+            and isinstance(summary, str) and bool(summary.strip()) and len(summary.strip()) <= 240
+            and len([part for part in re.split(r"(?<=[.!?])\s+", summary.strip()) if part.strip()]) == 1
+            and isinstance(moment_ids, list) and isinstance(anchor_ids, list)
         )
-        if isinstance(index, bool) or not isinstance(index, int) or index != position:
-            return None
-        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 80:
-            return None
-        if not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 240:
-            return None
-        if len([part for part in re.split(r"(?<=[.!?])\s+", summary.strip()) if part.strip()]) != 1:
-            return None
-        if not isinstance(moment_ids, list) or any(not isinstance(item, str) for item in moment_ids):
-            return None
+        if not valid_shape:
+            stats["retry_needed"] = True
+            stats["invalid_beats_count"] += 1
+            continue
+        valid_moments = []
+        for item in moment_ids:
+            if isinstance(item, str) and item in allowed_moment_ids:
+                if item not in valid_moments:
+                    valid_moments.append(item)
+            else:
+                stats["filtered_ids_count"] += 1
+        valid_anchors = []
+        for item in anchor_ids:
+            if isinstance(item, str) and item in allowed_photos:
+                if item not in valid_anchors:
+                    valid_anchors.append(item)
+            else:
+                stats["filtered_ids_count"] += 1
+        if not valid_moments and not valid_anchors:
+            stats["retry_needed"] = True
+            stats["invalid_beats_count"] += 1
+            continue
         cleaned.append({
-            "beat_index": index,
+            "beat_index": len(cleaned) + 1,
             "title": title.strip(),
             "summary": summary.strip(),
-            "moment_ids": list(dict.fromkeys(item for item in moment_ids if item in allowed_moment_ids)),
+            "moment_ids": valid_moments,
+            "anchor_photo_ids": valid_anchors[:3],
         })
+    if len(cleaned) < 3:
+        stats["retry_needed"] = True
+    stats["valid_beats_count"] = len(cleaned)
     return cleaned
 
 
 def _validate_concepts(
     response: dict[str, Any], *, allowed_moment_ids: set[str] | None = None,
+    allowed_photo_ids: set[str] | None = None,
+    beat_diagnostics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     questions = response.get("questions")
     concepts = response.get("concepts")
@@ -1202,12 +1250,68 @@ def _validate_concepts(
         if not 3 <= sentence_count <= 4:
             raise AiError("Podejście każdej koncepcji musi zawierać 3–4 krótkie zdania.")
         cleaned_concept = {"id": expected_id, "working_title": title.strip(), "narrative_approach": approach.strip()}
+        stats: dict[str, Any] = {"concept_id": expected_id, "filtered_ids_count": 0, "invalid_beats_count": 0, "retry_needed": False}
         if "beats" in concept:
-            beats = _clean_concept_beats(concept.get("beats"), allowed_moment_ids or set())
+            beats = _clean_concept_beats(
+                concept.get("beats"), allowed_moment_ids or set(), allowed_photo_ids, stats,
+            )
             if beats is not None:
                 cleaned_concept["beats"] = beats
+        else:
+            stats["retry_needed"] = True
+            stats["invalid_beats_count"] = 1
+        if beat_diagnostics is not None:
+            beat_diagnostics.append(stats)
         cleaned.append(cleaned_concept)
     return {"schema_version": STORY_CONCEPTS_SCHEMA, "questions": [q.strip() for q in questions], "concepts": cleaned}
+
+
+def _concept_summary(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.strip().split())
+    if not text:
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+    return (sentence or text)[:240]
+
+
+def _history_key(item: dict[str, str]) -> tuple[str, str]:
+    normalize = lambda value: " ".join(re.findall(r"\w+", value.casefold()))
+    return normalize(item["working_title"]), normalize(item["summary"])
+
+
+def _concept_history(document: Any) -> list[dict[str, str]]:
+    """Return the last nine distinct prior concepts, including this saved batch."""
+    if not isinstance(document, dict):
+        return []
+    gathered: list[dict[str, str]] = []
+    previous = document.get("previous_concepts", [])
+    if isinstance(previous, list):
+        for item in previous:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("working_title", item.get("title"))
+            summary = item.get("summary", item.get("narrative_approach"))
+            if isinstance(title, str) and title.strip() and isinstance(summary, str) and summary.strip():
+                gathered.append({"working_title": title.strip()[:120], "summary": _concept_summary(summary)})
+    concepts = document.get("concepts", [])
+    if isinstance(concepts, list):
+        for item in concepts:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("working_title", item.get("title"))
+            summary = item.get("summary") or item.get("narrative_approach") or item.get("description")
+            if isinstance(title, str) and title.strip() and isinstance(summary, str) and summary.strip():
+                gathered.append({"working_title": title.strip()[:120], "summary": _concept_summary(summary)})
+    unique: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in gathered:
+        key = _history_key(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique[-9:]
 
 
 def run_concepts(
@@ -1220,6 +1324,7 @@ def run_concepts(
     focus_person: str | None = None,
     narrator_mode: str = "auto",
     participants: str | None = None,
+    answers: str = "",
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -1241,6 +1346,16 @@ def run_concepts(
     facts = load_film_facts(facts_path)
     config = load_ai_config(config_path)
     target = folder / "story_concepts.json"
+    existing_concepts: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded_concepts = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AiError(f"Nie można odczytać istniejących pomysłów ({type(exc).__name__}); poprzedni plik pozostawiono bez zmian.") from exc
+        if isinstance(loaded_concepts, dict):
+            existing_concepts = loaded_concepts
+    previous_concepts = _concept_history(existing_concepts)
+    answers = _read_answers(answers)
     print(("TRYB EXECUTE" if execute else "TRYB DRY-RUN — nie wywołano API") + f" · Etap B1 · {len(vision_notes)} zdjęć · 3 koncepcje.", file=output)
     if target.exists() and not force:
         print("story_concepts.json już istnieje; użyj --force, aby je zastąpić.", file=output)
@@ -1250,6 +1365,8 @@ def run_concepts(
         raise AiError("story_concepts.json już istnieje. Dodaj --force, aby je zastąpić.")
     request_payload = {
         "user_notes": facts.text,
+        "answers_to_questions": answers,
+        "previous_concepts_to_avoid": previous_concepts,
         "vision_notes": vision_notes,
         "ordering_mode": ordering_mode,
         "focus_person": focus_person,
@@ -1265,24 +1382,51 @@ def run_concepts(
             moments_document,
             {photo["photo_id"] for photo in photos},
         ),
-        "beat_guidance": "Każdy beat (jeśli go zwracasz) musi być zakotwiczony w moment_id z moments, taken_at, vision_notes lub notatkach użytkownika. Nie dopisuj nieistniejących moment_id, faktów ani łuku sprzecznego z projektem.",
+        "beat_guidance": "Zwróć 3–5 beatów na każdą koncepcję. Gdy moments zawiera epizody, wybierz co najmniej jeden ich moment_id; podaj 2–3 anchor_photo_ids z photo_id przekazanych w vision_notes (lub mniej, jeśli pula jest mniejsza). Wybieraj wyłącznie istniejące ID; beat musi mieć co najmniej jedno zakotwiczenie moment_id lub anchor_photo_id. Nie dopisuj faktów ani łuku sprzecznego z projektem.",
     }
     api_key = load_api_key()
     gemini = client or create_client(api_key)
-    request_config = _generate_config(STORY_CONCEPTS_RESPONSE_SCHEMA, CONCEPTS_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
-    response = call_with_retry(
-        lambda: gemini.models.generate_content(
+    concept_response_schema = copy.deepcopy(STORY_CONCEPTS_RESPONSE_SCHEMA)
+    anchor_schema = concept_response_schema["properties"]["concepts"]["items"]["properties"]["beats"]["items"]["properties"]["anchor_photo_ids"]
+    anchor_schema["minItems"] = min(2, len(photos))
+    anchor_schema["maxItems"] = min(3, len(photos))
+    request_config = _generate_config(concept_response_schema, CONCEPTS_SYSTEM_INSTRUCTION, config.storyboard_max_output_tokens)
+    max_attempts = max(1, config.max_retries + 1)
+    attempts_used = 0
+    filtered_ids_count = 0
+    result: dict[str, Any] | None = None
+    for attempt in range(1, max_attempts + 1):
+        attempts_used = attempt
+        response = call_with_retry(
+            lambda: gemini.models.generate_content(
+                model=config.model,
+                contents="Wygeneruj koncepcje filmu na podstawie danych JSON:\n" + json.dumps(request_payload, ensure_ascii=False),
+                config=request_config,
+            ),
+            max_retries=config.max_retries,
+            initial_delay_s=config.retry_initial_delay_s,
+            max_delay_s=config.retry_max_delay_s,
+            sleep=sleep,
             model=config.model,
-            contents="Wygeneruj koncepcje filmu na podstawie danych JSON:\n" + json.dumps(request_payload, ensure_ascii=False),
-            config=request_config,
-        ),
-        max_retries=config.max_retries,
-        initial_delay_s=config.retry_initial_delay_s,
-        max_delay_s=config.retry_max_delay_s,
-        sleep=sleep,
-        model=config.model,
-    )
-    result = _validate_concepts(_response_json(response), allowed_moment_ids=_moment_ids(moments_document))
+        )
+        attempt_diagnostics: list[dict[str, Any]] = []
+        result = _validate_concepts(
+            _response_json(response),
+            allowed_moment_ids=_moment_ids(moments_document),
+            allowed_photo_ids={photo["photo_id"] for photo in photos},
+            beat_diagnostics=attempt_diagnostics,
+        )
+        filtered_ids_count += sum(item.get("filtered_ids_count", 0) for item in attempt_diagnostics)
+        needs_retry = any(item.get("retry_needed") for item in attempt_diagnostics)
+        if not needs_retry:
+            break
+        if attempt < max_attempts:
+            print(f"Ostrzeżenie: brakuje poprawnych beatów; ponawiam generowanie ({attempt}/{max_attempts}).", file=output)
+        else:
+            print("Ostrzeżenie: po wyczerpaniu prób zachowuję koncepcje i dostępne poprawne beaty.", file=output)
+    assert result is not None
+    print(f"Próby generowania: {attempts_used}/{max_attempts}; odfiltrowane nieprawidłowe ID: {filtered_ids_count}.", file=output)
+    result["previous_concepts"] = previous_concepts
     if target.exists() and not force:
         raise AiError("story_concepts.json pojawił się w trakcie generowania; nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, result)
@@ -1293,7 +1437,11 @@ def run_concepts(
         print("Pytania pomocnicze:", file=output)
         for question in result["questions"]:
             print(f"  • {question}", file=output)
-    return {"dry_run": False, "concept_count": 3, "question_count": len(result["questions"]), "api_calls": 1}
+    return {
+        "dry_run": False, "concept_count": 3, "question_count": len(result["questions"]),
+        "api_calls": attempts_used, "attempts_used": attempts_used,
+        "filtered_ids_count": filtered_ids_count,
+    }
 
 def _clean_story_plan(value: Any, allowed_moment_ids: set[str]) -> list[dict[str, Any]] | None:
     if not isinstance(value, list):
@@ -1895,7 +2043,10 @@ def run_storyboard(
                 raise AiError(f"Nie znaleziono koncepcji {effective_concept} w story_concepts.json.")
         if isinstance(concept_data, dict) and "beats" in concept_data:
             concept_data = dict(concept_data)
-            cleaned_beats = _clean_concept_beats(concept_data.get("beats"), _moment_ids(moments_document))
+            cleaned_beats = _clean_concept_beats(
+                concept_data.get("beats"), _moment_ids(moments_document),
+                {photo["photo_id"] for photo in photos},
+            )
             if cleaned_beats is None:
                 concept_data.pop("beats", None)
             else:

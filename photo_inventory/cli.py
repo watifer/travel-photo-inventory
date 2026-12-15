@@ -147,6 +147,7 @@ def _ai_main(argv: list[str]) -> int:
     concepts.add_argument("--project-dir", help="Katalog wyników skanu; domyślnie data/story_projects/<id>/.")
     concepts.add_argument("--config", help="Lokalny plik YAML modelu/ustawień; domyślnie config.yaml.")
     concepts.add_argument("--facts", help="Opcjonalny plik zwykłych notatek lub faktów z [F1].")
+    concepts.add_argument("--answers", help="Odpowiedzi na pytania pomocnicze jako ścieżka do pliku lub krótki tekst.")
     concepts.add_argument("--ordering", choices=("auto", "chronological", "thematic", "person"), default="auto")
     concepts.add_argument("--focus-person", help="Opcjonalny opis bohatera dla układu person.")
     concepts.add_argument("--narrator", choices=("auto", "we", "i", "impersonal"), default="auto", help="Spójny podmiot narracji (domyślnie auto).")
@@ -212,6 +213,7 @@ def _ai_main(argv: list[str]) -> int:
                 focus_person=args.focus_person,
                 narrator_mode=args.narrator,
                 participants=args.participants,
+                answers=args.answers,
                 execute=args.execute,
                 force=args.force,
             )

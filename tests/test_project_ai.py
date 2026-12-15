@@ -31,6 +31,7 @@ from photo_inventory.ai.pipeline import (
     _story_prompt,
     _sort_chronological_scenes,
     _build_plan_checks,
+    _concept_history,
     _generate_config,
     _validate_concepts,
     _validate_storyboard,
@@ -442,6 +443,10 @@ class AiPipelineTests(unittest.TestCase):
     def test_scene_count_settings_are_loaded_and_order_checked(self):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
+        defaults_path = self.root / "default-scene-counts.yaml"
+        defaults_path.write_text("model: models/mock-model\n", encoding="utf-8")
+        defaults = load_ai_config(defaults_path)
+        self.assertEqual((defaults.min_scenes, defaults.max_scenes), (15, 35))
         self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
         self.assertFalse(config.use_folder_tags)
         self.assertIsNone(config.vision_model, "legacy config without vision_model falls back to model")
@@ -615,25 +620,201 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, CONCEPTS_SYSTEM_INSTRUCTION)
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, STORYBOARD_SYSTEM_INSTRUCTION)
 
+    def test_short_storyboard_above_new_default_minimum_passes_validation(self):
+        photo_ids = [f"{index:012x}" for index in range(1, 17)]
+        result = _validate_storyboard(
+            {"title": "Zwięzła historia", "scenes": [
+                {"scene_order": index, "photo_id": photo_id, "caption": f"Kadr {index}.",
+                 "duration_s": 4.5, "uncertain": False, "facts_used": []}
+                for index, photo_id in enumerate(photo_ids, start=1)
+            ]},
+            allowed_photo_ids=set(photo_ids), allowed_fact_ids=frozenset(),
+            min_scenes=15, max_scenes=35,
+        )
+        self.assertEqual(len(result["scenes"]), 16)
+        self.assertEqual([scene["duration_s"] for scene in result["scenes"]], [4.5] * 16)
+
+    def test_story_prompt_prefers_quality_over_fillers_within_requested_range(self):
+        prompt = _story_prompt(
+            "podróż", "naturalny", FilmFacts("", frozenset(), None, None), [],
+            min_scenes=15, max_scenes=35, pace="dynamiczne",
+        )
+        self.assertIn("jakość, konkretność i spójność z koncepcją są ważniejsze", prompt)
+        self.assertIn("nigdy nie dodawaj scen-wypełniaczy", prompt)
+        self.assertIn("jawnie ustawiony zakres 15–35 scen", prompt)
+        self.assertIn("Tempo dynamiczne", prompt)
+        self.assertIn("podpisane 3.5–4.2 s", prompt)
+
     def test_concepts_beats_schema_validation_and_moment_id_filtering(self):
         concept_schema = STORY_CONCEPTS_RESPONSE_SCHEMA["properties"]["concepts"]["items"]
         beats_schema = concept_schema["properties"]["beats"]
         self.assertEqual((beats_schema["minItems"], beats_schema["maxItems"]), (3, 5))
         beat_schema = beats_schema["items"]
-        self.assertEqual(set(beat_schema["required"]), {"beat_index", "title", "summary", "moment_ids"})
+        self.assertEqual(set(beat_schema["required"]), {"beat_index", "title", "summary", "moment_ids", "anchor_photo_ids"})
+        self.assertIn("beats", concept_schema["required"])
+        self.assertEqual(concept_schema["properties"]["beats"]["minItems"], 3)
         response = {"questions": [], "concepts": [
             {"id": index, "working_title": f"Plan {index}", "narrative_approach": "Początek. Rozwinięcie. Finał.",
              "beats": [{"beat_index": beat, "title": f"Etap {beat}", "summary": "Rola zakotwiczona w materiale.",
-                        "moment_ids": ["moment-real", "moment-fake"]} for beat in (1, 2, 3)]}
+                        "moment_ids": ["moment-real", "moment-fake"],
+                        "anchor_photo_ids": ["photo-real", "photo-fake"]} for beat in (1, 2, 3)]}
             for index in (1, 2, 3)
         ]}
-        cleaned = _validate_concepts(response, allowed_moment_ids={"moment-real"})
+        diagnostics = []
+        cleaned = _validate_concepts(
+            response, allowed_moment_ids={"moment-real"}, allowed_photo_ids={"photo-real"},
+            beat_diagnostics=diagnostics,
+        )
         self.assertEqual(cleaned["concepts"][0]["beats"][0]["moment_ids"], ["moment-real"])
+        self.assertEqual(cleaned["concepts"][0]["beats"][0]["anchor_photo_ids"], ["photo-real"])
+        self.assertEqual(diagnostics[0]["filtered_ids_count"], 6)
+        self.assertFalse(diagnostics[0]["retry_needed"], "one invalid ID must not invalidate an otherwise grounded beat")
         legacy = _validate_concepts({"questions": [], "concepts": [
             {"id": index, "working_title": f"Legacy {index}", "narrative_approach": "Początek. Środek. Koniec."}
             for index in (1, 2, 3)
         ]})
         self.assertNotIn("beats", legacy["concepts"][0])
+
+    def test_previous_concept_history_deduplicates_and_keeps_last_nine(self):
+        history = [
+            {"working_title": f"Pomysł {index}", "summary": f"Opis {index}. Druga myśl."}
+            for index in range(1, 11)
+        ]
+        document = {
+            "previous_concepts": [history[0], history[1], *history],
+            "concepts": [
+                {"working_title": "Pomysł 10", "narrative_approach": "Opis 10. Dalszy opis."},
+                {"working_title": "Nowy tytuł", "narrative_approach": "Nowy opis. Dalszy opis."},
+            ],
+        }
+        saved = _concept_history(document)
+        self.assertEqual(len(saved), 9)
+        self.assertEqual([item["working_title"] for item in saved][-2:], ["Pomysł 10", "Nowy tytuł"])
+        self.assertEqual(len({(item["working_title"], item["summary"]) for item in saved}), 9)
+
+    def test_regenerating_concepts_sends_history_and_answers_and_saves_cumulative_history(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        old_doc = {
+            "schema_version": "story-concepts-v1",
+            "questions": [],
+            "concepts": [
+                {"id": index, "working_title": f"Stary pomysł {index}",
+                 "narrative_approach": f"Streszczenie {index}. Rozwinięcie. Zakończenie."}
+                for index in (1, 2, 3)
+            ],
+            "previous_concepts": [{"working_title": "Jeszcze starszy", "summary": "Dawny pomysł."}],
+        }
+        path = self.project / "story_concepts.json"
+        path.write_text(json.dumps(old_doc), encoding="utf-8")
+        observed = {}
+
+        def response(kwargs, _call):
+            observed["payload"] = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
+            return SimpleNamespace(text=json.dumps({
+                "questions": [],
+                "concepts": [
+                    {"id": index, "working_title": f"Nowy pomysł {index}",
+                     "narrative_approach": "Konkretna nazwa Omanu prowadzi opowieść. Druga myśl. Trzecia myśl."}
+                    for index in (1, 2, 3)
+                ],
+            }))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_concepts(
+                "test-project", facts_path=self.facts, config_path=self.config, project_dir=self.project,
+                answers="Gdzie rozpoczął się spacer?: W Muttrah.", execute=True, force=True,
+                client=FakeClient(response), stream=io.StringIO(),
+            )
+        self.assertEqual(observed["payload"]["answers_to_questions"], "Gdzie rozpoczął się spacer?: W Muttrah.")
+        history = observed["payload"]["previous_concepts_to_avoid"]
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history[0]["working_title"], "Jeszcze starszy")
+        self.assertEqual(history[-1]["working_title"], "Stary pomysł 3")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["previous_concepts"], history)
+        self.assertEqual(len(ids), 2)
+
+    def test_failed_concept_regeneration_preserves_old_file_and_history(self):
+        self.write_project(1, with_vision_notes=True)
+        path = self.project / "story_concepts.json"
+        original = {
+            "schema_version": "story-concepts-v1", "questions": [],
+            "concepts": [{"id": index, "working_title": f"Old {index}", "narrative_approach": "A. B. C."} for index in (1, 2, 3)],
+            "previous_concepts": [{"working_title": "Archive", "summary": "Stored summary."}],
+        }
+        original_bytes = json.dumps(original).encode()
+        path.write_bytes(original_bytes)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_concepts(
+                    "test-project", config_path=self.config, project_dir=self.project,
+                    execute=True, force=True,
+                    client=FakeClient(lambda _kwargs, _call: (_ for _ in ()).throw(RuntimeError("model failed"))),
+                    sleep=lambda _delay: None, stream=io.StringIO(),
+                )
+        self.assertEqual(path.read_bytes(), original_bytes)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["previous_concepts"], original["previous_concepts"])
+
+    def test_empty_concept_beats_retry_then_fall_back_to_remaining_grounded_beats(self):
+        ids = self.write_project(1, with_vision_notes=True)
+        calls = []
+
+        def response(_kwargs, call):
+            calls.append(call)
+            concepts = []
+            for concept_id in (1, 2, 3):
+                item = {
+                    "id": concept_id,
+                    "working_title": f"Etap {concept_id}",
+                    "narrative_approach": "Początek. Rozwinięcie. Zakończenie.",
+                }
+                if call > 1:
+                    item["beats"] = [
+                        {"beat_index": 1, "title": "Prawdziwy etap", "summary": "Widać istotny kadr.",
+                         "moment_ids": ["moment-001"], "anchor_photo_ids": [ids[0]]},
+                        {"beat_index": 2, "title": "Nieosiągalny etap", "summary": "Brak powiązanego kadru.",
+                         "moment_ids": ["nieistniejacy-moment"], "anchor_photo_ids": ["nieistniejace-id"]},
+                        {"beat_index": 3, "title": "Kolejny brak", "summary": "Brak drugiego powiązania.",
+                         "moment_ids": ["inny-nieistniejacy-moment"], "anchor_photo_ids": ["inne-nieistniejace-id"]},
+                    ]
+                concepts.append(item)
+            return SimpleNamespace(text=json.dumps({"questions": [], "concepts": concepts}))
+
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_concepts(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(response), sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(calls, [1, 2])
+        self.assertEqual(result["attempts_used"], 2)
+        self.assertEqual(result["filtered_ids_count"], 12)
+        self.assertIn("ponawiam generowanie", output.getvalue())
+        self.assertIn("zachowuję koncepcje i dostępne poprawne beaty", output.getvalue())
+        saved = json.loads((self.project / "story_concepts.json").read_text(encoding="utf-8"))
+        self.assertEqual([len(item.get("beats", [])) for item in saved["concepts"]], [1, 1, 1])
+        self.assertEqual(saved["concepts"][0]["beats"][0]["anchor_photo_ids"], ids)
+
+    def test_story_prompt_treats_beat_photo_anchors_as_optional_hints(self):
+        prompt = _story_prompt(
+            "podróż", "ciepły ton", FilmFacts("", frozenset(), None, None), [],
+            min_scenes=1, max_scenes=3,
+            concept={"id": 1, "working_title": "Szlak", "beats": [{
+                "beat_index": 1, "title": "Początek", "summary": "Pierwszy moment.",
+                "moment_ids": ["moment-001"], "anchor_photo_ids": ["ph-abc"],
+            }]},
+        )
+        payload = json.loads(prompt.split("JSON wejściowy:\n", 1)[1])
+        self.assertEqual(payload["selected_concept_beats"][0]["anchor_photo_ids"], ["ph-abc"])
+        self.assertIn("podpowiedziami/kandydatami", prompt)
+        self.assertIn("nie wciskaj ich na siłę", prompt)
+
+    def test_user_facts_priority_is_in_concept_and_storyboard_prompts(self):
+        self.assertIn("PRIORYTET KONTEKSTU UŻYTKOWNIKA", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("odpowiedzi na pytania pomocnicze", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("facts_md/user_notes", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("PRIORYTET KONTEKSTU UŻYTKOWNIKA", STORYBOARD_SYSTEM_INSTRUCTION)
+        self.assertIn("konkretnych nazw własnych", STORYBOARD_SYSTEM_INSTRUCTION)
 
     def test_generate_config_preserves_camelcase_property_ordering(self):
         story_plan_schema = STORYBOARD_RESPONSE_SCHEMA["properties"]["story_plan"]
@@ -767,10 +948,14 @@ class AiPipelineTests(unittest.TestCase):
 
         def concepts_response(kwargs, _call):
             models_used.append(kwargs["model"])
+            payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
+            moment_id = payload["moments"]["episodes"][0]["moment_id"]
             return SimpleNamespace(text=json.dumps({
                 "questions": [],
                 "concepts": [
-                    {"id": index, "working_title": f"Pomysł {index}", "narrative_approach": "Pierwsze zdanie. Drugie zdanie. Trzecie zdanie."}
+                    {"id": index, "working_title": f"Pomysł {index}", "narrative_approach": "Pierwsze zdanie. Drugie zdanie. Trzecie zdanie.",
+                     "beats": [{"beat_index": beat, "title": f"Etap {beat}", "summary": "Kadr zakotwiczony w podróży.",
+                                "moment_ids": [moment_id], "anchor_photo_ids": [ids[0]]} for beat in (1, 2, 3)]}
                     for index in (1, 2, 3)
                 ],
             }))
@@ -971,7 +1156,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIsInstance(prompt, str)
             self.assertIn("rodzinna podróż", prompt)
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
-            self.assertIn("Zwróć od 1 do 1 scen", prompt)
+            self.assertIn("jawnie ustawiony zakres 1–1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
             self.assertIn("Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md", prompt)
             self.assertIn("Nie przenoś detali między zdjęciami", prompt)
@@ -1084,13 +1269,15 @@ class AiPipelineTests(unittest.TestCase):
             self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, kwargs["contents"])
             payload = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
             self.assertTrue(payload["vision_notes"][0].get("burst_id"))
-            self.assertIn("moment_id z moments", payload["beat_guidance"])
+            self.assertIn("co najmniej jeden ich moment_id", payload["beat_guidance"])
+            self.assertIn("anchor_photo_ids", payload["beat_guidance"])
             real_moment_id = payload["moments"]["episodes"][0]["moment_id"]
             observed_moment_ids.append(real_moment_id)
             for concept_item in concepts_response["concepts"]:
                 concept_item["beats"] = [
                     {"beat_index": beat_index, "title": f"Etap {beat_index}", "summary": "Etap zakotwiczony w materiale.",
-                     "moment_ids": [real_moment_id, "hallucinated-moment"]}
+                     "moment_ids": [real_moment_id, "hallucinated-moment"],
+                     "anchor_photo_ids": [ids[0]]}
                     for beat_index in (1, 2, 3)
                 ]
             self.assertEqual(payload["ordering_mode"], "auto")
@@ -1126,6 +1313,8 @@ class AiPipelineTests(unittest.TestCase):
             if call == 1:
                 self.assertEqual(payload["selected_concept"]["id"], 2)
                 self.assertEqual(payload["selected_concept_beats"][0]["moment_ids"], observed_moment_ids)
+                self.assertEqual(payload["selected_concept_beats"][0]["anchor_photo_ids"], ids)
+                self.assertIn("podpowiedziami/kandydatami", prompt)
                 self.assertIn("Targ przy rzece", payload["answers_to_questions"])
                 self.assertIn("Gdańsku", payload["answers_to_questions"])
                 self.assertEqual(payload["ordering_mode"], "person")
