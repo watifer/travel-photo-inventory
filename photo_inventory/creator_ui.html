@@ -2340,7 +2340,7 @@
               $("downloadVideo").classList.remove("hidden");
               updateDownloadLink();
             } else if (project.stage === "storyboard") setStep(2);
-            $("taskStatus").textContent = job.status === "done" ? "Zadanie zakończone." : job.message;
+            $("taskStatus").textContent = job.status === "done" ? (job.message || "Zadanie zakończone.") : job.message;
           } catch (error) {
             humanError(error);
             $("taskStatus").textContent = `Zadanie zakończone, ale odświeżenie widoku nie powiodło się: ${error.message || "błąd połączenia"}`;
@@ -2765,7 +2765,7 @@
                   status.textContent =
                     "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
                 } else if (isFeedback) {
-                  status.textContent =
+                  status.textContent = j.message ||
                     "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
                 }
                 toast("Gotowe");

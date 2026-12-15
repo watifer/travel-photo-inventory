@@ -23,7 +23,13 @@ from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
 from photo_inventory.cli import main as cli_main
-from photo_inventory.creator_web import CreatorApp, _clean_state, _restore_preserve_full_frame_flags, _send_download_response, create_server
+from photo_inventory.creator_web import (
+    CreatorApp,
+    _clean_state,
+    _restore_preserve_full_frame_flags,
+    _send_download_response,
+    create_server,
+)
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
 from photo_inventory.project_scan import project_dir_for
 
@@ -721,7 +727,59 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(describe.call_args.kwargs["photo_ids"], [self.ids[0]])
         self.assertTrue(describe.call_args.kwargs["execute"])
         self.assertTrue(storyboard.called)
-        self.assertEqual(progress_seen_before_storyboard, ["Poprawiam scenariusz…"])
+        self.assertEqual(progress_seen_before_storyboard, ["Przygotowuję poprawę storyboardu…"])
+
+    def test_creator_storyboard_job_streams_two_stage_progress_and_reports_fallback(self):
+        diagnostics = {
+            "enabled": True,
+            "used": False,
+            "fallback": True,
+            "fallback_reason": "Krok 2 nie powiódł się po 2 próbach (TimeoutError); użyto Kroku 1",
+            "candidates_count": 4,
+            "thumbnail_count": 4,
+            "candidates_without_preview": 0,
+            "kept_count": 1,
+            "dropped_photo_ids": [self.ids[1]],
+            "thumbnails_kb": 36.5,
+            "duration_s": 12.25,
+            "retries": 1,
+        }
+        progress_messages = []
+
+        def fake_storyboard(_project_id, **kwargs):
+            callback = kwargs["progress_callback"]
+            for done, total, message in (
+                (0, 2, "Etap 1/2: tworzę tekstowy szkic storyboardu z nadmiarem kadrów…"),
+                (1, 2, "Etap 1/2 zakończony; przygotowuję paczkę miniatur do przeglądu…"),
+                (1, 2, "Etap 2/2: przegląd miniatur (Vision) i dopracowanie podpisów…"),
+                (2, 2, "Etap 2/2: przegląd miniatur nie powiódł się — używam wersji tekstowej z Etapu 1."),
+            ):
+                callback(done, total, message)
+                job_id = self.app.active_project_jobs[self.project_id]
+                progress_messages.append(self.app.job(job_id)["message"])
+            (self.project / "storyboard.json").write_text(json.dumps({
+                "title": "Wyjazd",
+                "visual_review": diagnostics,
+                "scenes": [{"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5}],
+            }), encoding="utf-8")
+            return {"scene_count": 1, "visual_review": diagnostics}
+
+        with patch("photo_inventory.ai.pipeline.run_storyboard", side_effect=fake_storyboard) as storyboard:
+            job_id = self.app.start_ai_job(self.project_id, "storyboard", {})
+            job = self.wait_job(job_id)
+
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(progress_messages, [
+            "Etap 1/2: tworzę tekstowy szkic storyboardu z nadmiarem kadrów…",
+            "Etap 1/2 zakończony; przygotowuję paczkę miniatur do przeglądu…",
+            "Etap 2/2: przegląd miniatur (Vision) i dopracowanie podpisów…",
+            "Etap 2/2: przegląd miniatur nie powiódł się — używam wersji tekstowej z Etapu 1.",
+        ])
+        self.assertTrue(callable(storyboard.call_args.kwargs["progress_callback"]))
+        self.assertEqual(job["message"], "Gotowe — przegląd miniatur Vision nie powiódł się; zapisano bezpieczny storyboard tekstowy z Etapu 1.")
+        self.assertTrue(job["result"]["visual_review"]["fallback"])
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["visual_review"], diagnostics)
 
     def test_storyboard_does_not_reanalyze_already_described_videos(self):
         video_id, _video_path = self._add_video_media()
@@ -746,7 +804,7 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(job["status"], "done", job["message"])
         describe.assert_not_called()
         self.assertTrue(storyboard.called)
-        self.assertEqual(progress_seen_before_storyboard, ["Układam scenariusz…"])
+        self.assertEqual(progress_seen_before_storyboard, ["Przygotowuję storyboard…"])
 
     def test_alternative_panel_is_full_width_and_actions_explain_duplicates_and_api_errors(self):
         status, _content_type, page = self.request("/")
@@ -1353,6 +1411,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("status>=400&&status<500", script)
         self.assertIn("activeJobPollStops", script)
         self.assertIn("for(conststopof[...activeJobPollStops])stop()", script)
+        self.assertIn('job.message||"Zadaniezakończone."', script)
+        self.assertIn("status.textContent=j.message||", script)
         self.assertIn('class="video-option-label"', page)
         self.assertIn('class="video-option-checkbox"', page)
         self.assertIn('width: 1.5em', page)
