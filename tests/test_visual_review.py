@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 from PIL import Image
 
 from photo_inventory.ai.client import AiError
-from photo_inventory.ai.config import load_ai_config
+from photo_inventory.ai.config import load_ai_config, load_storyboard_style_examples
 from photo_inventory.ai.visual_review import (
     _encode_thumbnail_jpeg,
     build_visual_review_package,
@@ -85,6 +86,50 @@ class StoryboardVisualConfigurationTests(unittest.TestCase):
         self.assertEqual(config.storyboard_visual_max_candidates, 41)
         self.assertEqual(config.storyboard_visual_thumbnail_px, 320)
         self.assertEqual(config.storyboard_oversample_extra, 7)
+
+    def test_packaged_style_examples_are_neutral_ordered_and_include_relational_silence(self):
+        self.write_config()
+        config = load_ai_config(self.config)
+        self.assertIsNone(config.storyboard_style_examples_path)
+        examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
+        self.assertEqual(len(examples), 3)
+        for example in examples:
+            self.assertGreaterEqual(len(example["frames"]), 2)
+            self.assertLessEqual(len(example["frames"]), 3)
+            for frame in example["frames"]:
+                self.assertLess(list(frame).index("silent"), list(frame).index("caption"))
+        relational = examples[1]["frames"]
+        self.assertEqual(relational[1]["silent"], True)
+        self.assertEqual(relational[1]["caption"], "")
+        self.assertTrue(relational[0]["caption"] and relational[2]["caption"])
+        self.assertIn("user_note", examples[0])
+        self.assertNotIn("user_note", examples[1])
+        source = (Path(__file__).parents[1] / "photo_inventory" / "ai" / "style_examples.yaml").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"(?i)\b(?:oman|muscat|masqat|nizwa|salalah)\b")
+
+    def test_style_example_override_resolves_relative_to_config_and_loads(self):
+        custom = self.root / "custom-style.yaml"
+        custom.write_text(
+            "version: 1\nexamples:\n"
+            "  - label: Ręczne\n    user_note: Spokojny spacer.\n    frames:\n"
+            "      - visual_context: Jasna fasada przy ulicy.\n        silent: false\n        caption: Fasada odbija poranne światło.\n"
+            "      - visual_context: Cień na chodniku.\n        silent: true\n        caption: ''\n",
+            encoding="utf-8",
+        )
+        self.write_config("storyboard_style_examples_path: custom-style.yaml\n")
+        config = load_ai_config(self.config)
+        self.assertEqual(config.storyboard_style_examples_path, str(custom.resolve()))
+        examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
+        self.assertEqual([item["label"] for item in examples], ["Ręczne"])
+        self.assertEqual(examples[0]["frames"][1]["caption"], "")
+
+    def test_missing_style_example_override_warns_and_falls_back_to_package_default(self):
+        default = load_storyboard_style_examples()
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            fallback = load_storyboard_style_examples(self.root / "missing-style.yaml")
+        self.assertEqual(fallback, default)
+        self.assertTrue(any("używam wbudowanych przykładów" in str(item.message) for item in seen))
 
 
 class VisualReviewPackageTests(unittest.TestCase):

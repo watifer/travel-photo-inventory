@@ -1,0 +1,31 @@
+version: 1
+examples:
+  - label: "Ulica i światło"
+    user_note: "To kadry z jednego spaceru; nazwa miejsca nie jest potwierdzona."
+    frames:
+      - visual_context: "Wąska ulica z jasną fasadą i szeregiem okien."
+        silent: false
+        caption: "Okna zbierają światło z całej ulicy."
+      - visual_context: "Cień drzewa przecina chodnik przy tej samej fasadzie."
+        silent: false
+        caption: "Na jasnym murze zatrzymuje się cień."
+  - label: "Mostek i ścieżka"
+    frames:
+      - visual_context: "Parkowa ścieżka dochodzi do małego drewnianego mostku."
+        silent: false
+        caption: "Ścieżka kończy się przy drewnianym mostku."
+      - visual_context: "Z mostku widać spokojną wodę i rośliny przy brzegu."
+        silent: true
+        caption: ""
+      - visual_context: "Dalsza część tej samej ścieżki biegnie między drzewami."
+        silent: false
+        caption: "Za mostkiem droga znów znika między drzewami."
+  - label: "Brzeg po deszczu"
+    user_note: "Nie dopowiadaj nazwy ani pory dnia; zostań przy widocznych szczegółach."
+    frames:
+      - visual_context: "Na wilgotnym piasku widać kilka śladów prowadzących ku wodzie."
+        silent: false
+        caption: "Ślady urywają się tam, gdzie zaczyna się woda."
+      - visual_context: "Drobne fale dochodzą do ciemniejszej linii mokrego piasku."
+        silent: false
+        caption: "Fale zostawiają na brzegu cienką, ciemną linię."

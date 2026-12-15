@@ -4,8 +4,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from .client import AiError
 from ..project_scan import _contains_private_location_data
 
@@ -55,6 +57,7 @@ class AiConfig:
     storyboard_visual_max_candidates: int = DEFAULT_STORYBOARD_VISUAL_MAX_CANDIDATES
     storyboard_visual_thumbnail_px: int = DEFAULT_STORYBOARD_VISUAL_THUMBNAIL_PX
     storyboard_oversample_extra: int = DEFAULT_STORYBOARD_OVERSAMPLE_EXTRA
+    storyboard_style_examples_path: str | None = None
 
 
 def repository_root() -> Path:
@@ -133,6 +136,29 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
     if not isinstance(storyboard_visual_review, bool):
         raise AiError(f"Pole `storyboard_visual_review` w {config_path.name} musi mieć wartość true albo false.")
 
+    style_examples_value = raw.get("storyboard_style_examples_path")
+    style_examples_path: str | None = None
+    if isinstance(style_examples_value, str) and style_examples_value.strip():
+        configured_path = Path(style_examples_value.strip()).expanduser()
+        if not configured_path.is_absolute():
+            configured_path = config_path.parent / configured_path
+        try:
+            style_examples_path = str(configured_path.resolve(strict=False))
+        except (OSError, RuntimeError, ValueError):
+            warnings.warn(
+                f"Nie można rozwiązać storyboard_style_examples_path z {config_path.name}; "
+                "zostaną użyte wbudowane przykłady stylu.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+    elif style_examples_value is not None and not isinstance(style_examples_value, str):
+        warnings.warn(
+            f"storyboard_style_examples_path w {config_path.name} musi być ścieżką tekstową; "
+            "zostaną użyte wbudowane przykłady stylu.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     return AiConfig(
         model=model.strip(),
         vision_model=vision_model,
@@ -151,7 +177,113 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         storyboard_visual_max_candidates=integer("storyboard_visual_max_candidates", DEFAULT_STORYBOARD_VISUAL_MAX_CANDIDATES, 1, 1000),
         storyboard_visual_thumbnail_px=integer("storyboard_visual_thumbnail_px", DEFAULT_STORYBOARD_VISUAL_THUMBNAIL_PX, 1, 512),
         storyboard_oversample_extra=integer("storyboard_oversample_extra", DEFAULT_STORYBOARD_OVERSAMPLE_EXTRA, 1, 1000),
+        storyboard_style_examples_path=style_examples_path,
     )
+
+
+def _validate_storyboard_style_examples(value: Any) -> list[dict[str, Any]]:
+    if (
+        not isinstance(value, dict)
+        or isinstance(value.get("version"), bool)
+        or not isinstance(value.get("version"), int)
+        or value.get("version") != 1
+        or set(value) != {"version", "examples"}
+    ):
+        raise ValueError("oczekiwano obiektu version: 1 i examples")
+    examples = value.get("examples")
+    if not isinstance(examples, list) or not 1 <= len(examples) <= 8:
+        raise ValueError("examples musi zawierać od 1 do 8 sekwencji")
+    cleaned_examples: list[dict[str, Any]] = []
+    for example in examples:
+        if not isinstance(example, dict) or set(example) - {"label", "user_note", "frames"}:
+            raise ValueError("nieprawidłowe pola sekwencji przykładowej")
+        label = example.get("label")
+        frames = example.get("frames")
+        if not isinstance(label, str) or not label.strip() or len(label.strip()) > 100:
+            raise ValueError("label przykładu musi być krótkim tekstem")
+        if not isinstance(frames, list) or not 2 <= len(frames) <= 3:
+            raise ValueError("każda sekwencja przykładowa musi zawierać 2–3 frames")
+        clean_example: dict[str, Any] = {"label": label.strip()}
+        if "user_note" in example:
+            note = example["user_note"]
+            if not isinstance(note, str) or len(note.strip()) > 400:
+                raise ValueError("user_note musi być tekstem do 400 znaków")
+            if note.strip():
+                clean_example["user_note"] = note.strip()
+        clean_frames: list[dict[str, Any]] = []
+        for frame in frames:
+            if not isinstance(frame, dict) or set(frame) != {"visual_context", "silent", "caption"}:
+                raise ValueError("każdy frame wymaga wyłącznie visual_context, silent i caption")
+            visual_context, silent, caption = frame.get("visual_context"), frame.get("silent"), frame.get("caption")
+            if not isinstance(visual_context, str) or not visual_context.strip() or len(visual_context.strip()) > 600:
+                raise ValueError("visual_context musi być tekstem do 600 znaków")
+            if not isinstance(silent, bool):
+                raise ValueError("silent przykładu musi być wartością logiczną")
+            if not isinstance(caption, str) or len(caption) > 500:
+                raise ValueError("caption przykładu musi być tekstem do 500 znaków")
+            # Keep the field order used for the Step 2 structured-output contract.
+            clean_frames.append({
+                "visual_context": visual_context.strip(),
+                "silent": silent,
+                "caption": caption.strip(),
+            })
+        clean_example["frames"] = clean_frames
+        cleaned_examples.append(clean_example)
+    return cleaned_examples
+
+
+def load_storyboard_style_examples(path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Load bounded style examples, warning and falling back to the package copy."""
+    default_path = Path(__file__).with_name("style_examples.yaml")
+    try:
+        requested_path = Path(path).expanduser() if path is not None else default_path
+    except (TypeError, ValueError):
+        warnings.warn(
+            "Nieprawidłowa storyboard_style_examples_path; używam wbudowanych przykładów stylu.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        requested_path = default_path
+
+    def read_examples(source: Path) -> list[dict[str, Any]]:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise RuntimeError("PyYAML is not installed") from exc
+        try:
+            raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, yaml.YAMLError) as exc:
+            raise ValueError(f"{type(exc).__name__}") from exc
+        return _validate_storyboard_style_examples(raw)
+
+    try:
+        return read_examples(requested_path)
+    except (OSError, UnicodeError, RuntimeError, ValueError, TypeError) as exc:
+        try:
+            same_as_default = requested_path.resolve(strict=False) == default_path.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            same_as_default = False
+        if same_as_default:
+            warnings.warn(
+                f"Nie można wczytać wbudowanych przykładów stylu ({type(exc).__name__}); pomijam przykłady.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return []
+        warnings.warn(
+            f"Nie można wczytać storyboard_style_examples_path ({type(exc).__name__}); używam wbudowanych przykładów stylu.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        try:
+            return read_examples(default_path)
+        except (OSError, UnicodeError, RuntimeError, ValueError, TypeError) as fallback_exc:
+            warnings.warn(
+                f"Nie można wczytać wbudowanych przykładów stylu ({type(fallback_exc).__name__}); pomijam przykłady.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return []
 
 
 def load_api_key(env_path: str | os.PathLike[str] | None = None) -> str:

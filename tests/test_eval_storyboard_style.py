@@ -1,0 +1,99 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "tools" / "eval_storyboard_style.py"
+
+
+def _write_storyboard(project: Path, scenes, *, saved_metrics=None) -> Path:
+    project.mkdir(parents=True, exist_ok=True)
+    path = project / "storyboard.json"
+    document = {"title": "Lokalny test", "scenes": scenes}
+    if saved_metrics is not None:
+        document["style_metrics"] = saved_metrics
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class EvaluateStoryboardStyleCliTests(unittest.TestCase):
+    def test_repeated_labels_average_groups_recompute_from_scenes_and_do_not_modify_projects(self):
+        with tempfile.TemporaryDirectory(prefix="style-eval-") as temporary:
+            root = Path(temporary)
+            project_a = root / "A"
+            project_c1 = root / "C-one"
+            project_c2 = root / "C-two"
+            path_a = _write_storyboard(project_a, [
+                {"scene_type": "photo", "photo_id": "p1", "caption": "Zażółć gęślą jaźń."},
+                {"scene_type": "title_card", "photo_id": None, "caption": "Nie licz mnie."},
+            ], saved_metrics={"empty_caption_count": 99})
+            path_c1 = _write_storyboard(project_c1, [
+                {"scene_type": "video", "photo_id": "v1", "caption": "Krótki kadr."},
+            ])
+            path_c2 = _write_storyboard(project_c2, [
+                {"scene_type": "photo", "photo_id": "p2", "caption": " \t "},
+            ])
+            extra = project_a / "keep-me.txt"
+            extra.write_text("unchanged", encoding="utf-8")
+            before = {path: _sha256(path) for path in (path_a, path_c1, path_c2, extra)}
+            completed = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--label", f"A={project_a}",
+                    "--label", f"C={project_c1}",
+                    "--label", f"C={project_c2}",
+                ],
+                cwd=ROOT,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(completed.stdout)
+            self.assertEqual([item["label"] for item in report["projects"]], ["A", "C", "C"])
+            self.assertEqual(report["projects"][0]["metrics"]["media_scene_count"], 1)
+            self.assertEqual(report["projects"][0]["metrics"]["caption_word_count_total"], 3)
+            self.assertEqual(report["projects"][0]["metrics"]["empty_caption_count"], 0)
+            self.assertEqual(report["projects"][2]["metrics"]["empty_caption_count"], 1)
+            self.assertEqual(report["group_averages"]["C"]["project_count"], 2)
+            self.assertEqual(report["group_averages"]["C"]["metrics"]["empty_caption_count"], 0.5)
+            self.assertEqual(report["group_averages"]["C"]["metrics"]["empty_caption_ratio"], 0.5)
+            self.assertEqual({path: _sha256(path) for path in before}, before)
+
+    def test_cli_reconfigures_cp1252_streams_to_utf8(self):
+        with tempfile.TemporaryDirectory(prefix="wyjazd-Łódź-") as temporary:
+            project = Path(temporary) / "projekt-Łódź"
+            _write_storyboard(project, [
+                {"scene_type": "photo", "photo_id": "p1", "caption": "Zażółć gęślą jaźń."},
+            ])
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), "--label", f"Łódź={project}"],
+                cwd=ROOT,
+                env={**os.environ, "PYTHONPATH": str(ROOT), "PYTHONIOENCODING": "cp1252"},
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(completed.stdout)
+            self.assertEqual(report["projects"][0]["label"], "Łódź")
+            self.assertIn("Łódź", report["projects"][0]["storyboard"])
+
+
+if __name__ == "__main__":
+    unittest.main()
