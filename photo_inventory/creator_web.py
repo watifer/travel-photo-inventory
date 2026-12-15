@@ -33,8 +33,106 @@ from .render import crop_eligibility_and_bands
 
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+STORYBOARD_SIMILARITY_WARNING_THRESHOLD = 0.92
 
 
+def _storyboard_warning_items(
+    folder: Path,
+    storyboard: dict[str, Any] | None,
+    photos: list[dict[str, Any]],
+    moments: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build non-blocking, local storyboard advisories from current project data."""
+    if not isinstance(storyboard, dict) or not isinstance(storyboard.get("scenes"), list):
+        return []
+    scenes = storyboard["scenes"]
+    by_id = {item.get("photo_id"): item for item in photos if isinstance(item, dict) and isinstance(item.get("photo_id"), str)}
+    warnings: list[dict[str, Any]] = []
+
+    def add(message: str, scene_index: int | None = None) -> None:
+        item: dict[str, Any] = {"message": message}
+        if scene_index is not None:
+            item["scene_index"] = scene_index
+        warnings.append(item)
+
+    if storyboard.get("ordering_mode") == "chronological":
+        previous = None
+        already_reported = False
+        for index, scene in enumerate(scenes):
+            if not isinstance(scene, dict) or scene.get("scene_type", "photo") not in {"photo", "video"}:
+                continue
+            media = by_id.get(scene.get("photo_id"), {})
+            raw = media.get("taken_at")
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            try:
+                value = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
+                value = value.astimezone(timezone.utc)
+            except (ValueError, OverflowError):
+                continue
+            if previous is not None and value < previous and not already_reported:
+                add("Kolejność scen cofa się względem dat wykonania zdjęć lub klipów.", index)
+                already_reported = True
+            previous = value
+
+    # Warn once per burst, no matter how many scenes separate its photos.
+    burst_members: dict[str, set[str]] = {}
+    for episode in moments.get("episodes", []) if isinstance(moments, dict) and isinstance(moments.get("episodes", []), list) else []:
+        if not isinstance(episode, dict) or not isinstance(episode.get("bursts", []), list):
+            continue
+        for burst in episode.get("bursts", []):
+            if not isinstance(burst, dict) or not isinstance(burst.get("burst_id"), str) or not isinstance(burst.get("photo_ids"), list):
+                continue
+            burst_members.setdefault(burst["burst_id"], set()).update(pid for pid in burst["photo_ids"] if isinstance(pid, str))
+    for burst_id, members in burst_members.items():
+        positions = [i for i, scene in enumerate(scenes) if isinstance(scene, dict) and scene.get("scene_type", "photo") == "photo" and scene.get("photo_id") in members]
+        if len(positions) > 1:
+            add(f"Seria zdjęć {burst_id} pojawia się w {len(positions)} scenach; sprawdź, czy ujęcia nie powtarzają tej samej chwili.", positions[0])
+
+    plan = storyboard.get("story_plan")
+    if isinstance(plan, list):
+        assigned = {scene.get("beat_index") for scene in scenes if isinstance(scene, dict) and isinstance(scene.get("beat_index"), int) and not isinstance(scene.get("beat_index"), bool)}
+        missing: set[int] = set()
+        for beat in plan:
+            if isinstance(beat, dict):
+                value = beat.get("beat_index")
+                if isinstance(value, int) and not isinstance(value, bool) and value not in assigned:
+                    missing.add(value)
+        for beat_index in sorted(missing):
+            add(f"Etap {beat_index} planu nie ma przypisanej sceny.")
+
+    # Index is optional and may be stale, unreadable, or from a different model;
+    # all such cases simply disable this advisory check.
+    try:
+        import numpy as np
+        from .vision_index import load_cached_embedding_index
+        index = load_cached_embedding_index(folder.name, folder / "embeddings.npz")
+        if isinstance(index, dict):
+            vectors = np.asarray(index.get("vectors"), dtype=np.float32)
+            ids = [str(value) for value in index.get("photo_ids", [])]
+            if vectors.ndim == 2 and len(ids) == len(vectors) and vectors.shape[1] > 0:
+                vector_by_id = {photo_id: vector for photo_id, vector in zip(ids, vectors)}
+                for i in range(len(scenes) - 1):
+                    first, second = scenes[i], scenes[i + 1]
+                    if not isinstance(first, dict) or not isinstance(second, dict):
+                        continue
+                    if first.get("scene_type", "photo") != "photo" or second.get("scene_type", "photo") != "photo":
+                        continue
+                    a = vector_by_id.get(first.get("photo_id"))
+                    b = vector_by_id.get(second.get("photo_id"))
+                    if a is None or b is None or a.shape != b.shape or not np.isfinite(a).all() or not np.isfinite(b).all():
+                        continue
+                    norm_a, norm_b = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+                    if norm_a <= 0 or norm_b <= 0:
+                        continue
+                    similarity = float(np.dot(a, b) / (norm_a * norm_b))
+                    if similarity >= STORYBOARD_SIMILARITY_WARNING_THRESHOLD:
+                        add(f"Zdjęcia są bardzo podobne wizualnie (podobieństwo {similarity:.2f}); rozważ zmianę jednego z sąsiednich ujęć.", i)
+    except Exception:
+        pass
+    return warnings
 
 
 
@@ -694,6 +792,7 @@ class CreatorApp:
             "last_rendered_output": self._project_output(project_id),
             "state": state,
             "storyboard": storyboard,
+            "storyboard_warnings": _storyboard_warning_items(folder, storyboard, photos, moments),
             "concepts": concepts,
             "cover_url": f"/api/projects/{project_id}/preview/{cover_id}" if cover_id else None,
         }
@@ -1469,8 +1568,13 @@ class CreatorApp:
             project_id, {**storyboard, "scenes": scenes},
             allow_duplicates=operation.get("allow_duplicate") is True,
         )
-        decorated = self._summary(project_id, folder).get("storyboard") or saved
-        return {"storyboard": decorated, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
+        summary = self._summary(project_id, folder)
+        decorated = summary.get("storyboard") or saved
+        return {
+            "storyboard": decorated,
+            "storyboard_warnings": summary.get("storyboard_warnings", []),
+            "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"]),
+        }
 
     def _mask_key(self) -> dict[str, Any]:
         try:

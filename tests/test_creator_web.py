@@ -23,7 +23,7 @@ from PIL import Image
 
 from photo_inventory.ai.config import load_ai_config
 from photo_inventory.cli import main as cli_main
-from photo_inventory.creator_web import CreatorApp, _clean_state, _restore_preserve_full_frame_flags, _send_download_response, create_server
+from photo_inventory.creator_web import CreatorApp, _clean_state, _restore_preserve_full_frame_flags, _send_download_response, _storyboard_warning_items, create_server
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
 from photo_inventory.project_scan import project_dir_for
 
@@ -38,6 +38,56 @@ def compact_style(page: str) -> str:
 
 def compact_script(page: str) -> str:
     return page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+
+class StoryboardWarningAnalysisTests(unittest.TestCase):
+    def test_dynamic_warnings_cover_chronology_unique_missing_beats_and_distant_bursts(self):
+        storyboard = {
+            "ordering_mode": "chronological",
+            "story_plan": [
+                {"beat_index": 1, "title": "Początek"},
+                {"beat_index": 1, "title": "Duplikat indeksu"},
+                {"beat_index": 2, "title": "Brak sceny"},
+            ],
+            "scenes": [
+                {"scene_type": "photo", "photo_id": "000000000001", "beat_index": 1},
+                {"scene_type": "photo", "photo_id": "000000000003", "beat_index": 1},
+                {"scene_type": "photo", "photo_id": "000000000002", "beat_index": 1},
+            ],
+        }
+        photos = [
+            {"photo_id": "000000000001", "taken_at": "2024-02-02T10:00:00Z"},
+            {"photo_id": "000000000002", "taken_at": "2024-02-01T10:00:00Z"},
+            {"photo_id": "000000000003", "taken_at": "2024-02-03T10:00:00Z"},
+        ]
+        moments = {"episodes": [{"bursts": [{"burst_id": "burst-a", "photo_ids": ["000000000001", "000000000002"]}]}]}
+        with patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=None):
+            items = _storyboard_warning_items(Path("/tmp/not-a-real-project"), storyboard, photos, moments)
+        messages = [item["message"] for item in items]
+        self.assertEqual(sum("Etap 2 planu nie ma" in message for message in messages), 1)
+        self.assertEqual(sum("Seria zdjęć burst-a" in message for message in messages), 1)
+        self.assertEqual(sum("cofa się względem dat" in message for message in messages), 1)
+        self.assertEqual(next(item["scene_index"] for item in items if "Seria zdjęć" in item["message"]), 0)
+
+    def test_adjacent_similarity_uses_local_index_and_gracefully_skips_mismatch(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy is optional")
+        storyboard = {"scenes": [
+            {"scene_type": "photo", "photo_id": "000000000001"},
+            {"scene_type": "photo", "photo_id": "000000000002"},
+        ]}
+        photos = [{"photo_id": "000000000001"}, {"photo_id": "000000000002"}]
+        index = {"photo_ids": np.asarray(["000000000001", "000000000002"]), "vectors": np.asarray([[1.0, 0.0], [0.99, 0.1]])}
+        with patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=index):
+            warnings = _storyboard_warning_items(Path("/tmp/project"), storyboard, photos, {})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("bardzo podobne", warnings[0]["message"])
+        self.assertEqual(warnings[0]["scene_index"], 0)
+        broken = {"photo_ids": ["000000000001"], "vectors": np.asarray([[1.0, 0.0], [1.0, 0.0]])}
+        with patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=broken):
+            self.assertEqual(_storyboard_warning_items(Path("/tmp/project"), storyboard, photos, {}), [])
 
 
 class PreserveFullFrameTransferTests(unittest.TestCase):
@@ -1317,6 +1367,10 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('Wpisz,cochceszpoprawić.', script)
         self.assertIn('do 100 scen (wskazówka)', page)
         self.assertIn('Maksimum scen (do 100, wskazówka)', page)
+        self.assertIn('id="storyboardWarnings"', page)
+        self.assertIn("renderStoryboardWarnings()", script)
+        self.assertIn("scrollIntoView", script)
+        self.assertIn("storyboard_warnings", script)
 
     def test_storyboard_has_one_scene_and_duration_counter_in_all_editor_states(self):
         page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
@@ -1465,7 +1519,7 @@ class CreatorWebTests(unittest.TestCase):
         ):
             self.assertIn(marker, html)
         self.assertIn("Otwórz w systemowej przeglądarce zdjęć", html)
-        self.assertIn(compact('if (updateInPlace) updateVideoSceneCard(operation.index); else renderEditor(project.storyboard);'), compact(script))
+        self.assertIn(compact('if (updateInPlace) { updateVideoSceneCard(operation.index); renderStoryboardWarnings(); } else renderEditor(project.storyboard);'), compact(script))
         self.assertNotIn('visual.addEventListener("timeupdate"', script)
         self.assertNotIn('visual.addEventListener("play"', script)
         self.assertIn('visual.addEventListener("loadedmetadata"', script)

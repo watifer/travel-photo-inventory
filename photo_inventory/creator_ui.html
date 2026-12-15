@@ -331,6 +331,20 @@
       .notice-message {
         min-width: 0;
       }
+      .storyboard-warning-summary {
+        margin: 12px 0;
+        padding: 10px 12px;
+        border: 1px solid #d8bc75;
+        border-radius: 10px;
+        background: #fff9e9;
+        color: #594719;
+      }
+      .storyboard-warning-summary summary { cursor: pointer; font-weight: 700; }
+      .storyboard-warning-list { display: grid; gap: 6px; margin-top: 9px; }
+      .storyboard-warning-link {
+        border: 0; padding: 5px 0; background: transparent; color: inherit;
+        text-align: left; text-decoration: underline; cursor: pointer; font: inherit;
+      }
       .storyboard-warning {
         margin: 0 0 10px;
         padding: 8px 10px;
@@ -725,6 +739,10 @@
       }
       .alt-search-hint {
         grid-column: 1/-1;
+      }
+      .scene-card.warning-target {
+        outline: 3px solid #d2a536;
+        outline-offset: 3px;
       }
       .scene-card.just-added {
         animation: scene-highlight 2.7s ease-out;
@@ -1201,6 +1219,10 @@
                 Zmień koncepcję / wróć do pomysłów
               </button>
             </div>
+            <details id="storyboardWarnings" class="storyboard-warning-summary hidden">
+              <summary></summary>
+              <div class="storyboard-warning-list"></div>
+            </details>
             <div id="scenes"></div>
             <div class="row">
               <button class="btn secondary" id="addPhoto">
@@ -3082,6 +3104,34 @@
         if (values[1] >= 60 || values[2] >= 60) return NaN;
         return values[0] * 3600 + values[1] * 60 + values[2];
       }
+      function renderStoryboardWarnings() {
+        const details = $("storyboardWarnings");
+        const items = Array.isArray(project?.storyboard_warnings) ? project.storyboard_warnings : [];
+        details.classList.toggle("hidden", items.length === 0);
+        details.open = false;
+        details.querySelector("summary").textContent = `Uwagi do scenariusza · ${items.length}`;
+        const list = details.querySelector(".storyboard-warning-list");
+        list.replaceChildren();
+        items.forEach((item) => {
+          if (!item || typeof item.message !== "string") return;
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "storyboard-warning-link";
+          button.textContent = item.message;
+          button.onclick = () => {
+            const rawIndex = Number.isInteger(item.scene_index) ? item.scene_index : 0;
+            const index = Math.max(0, Math.min(rawIndex, (project?.storyboard?.scenes?.length || 1) - 1));
+            const card = $("scenes").querySelector(`[data-scene-index="${index}"]`);
+            if (card) {
+              details.open = true;
+              card.scrollIntoView({ behavior: "smooth", block: "center" });
+              card.classList.add("warning-target");
+              window.setTimeout(() => card.classList.remove("warning-target"), 1600);
+            }
+          };
+          list.append(button);
+        });
+      }
       function renderEditor(storyboard) {
         if (!storyboard?.scenes) return;
         if (step2Mode === "editor") $("editor").classList.remove("hidden");
@@ -3313,6 +3363,7 @@
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
         });
+        renderStoryboardWarnings();
         refreshFilmSummary();
       }
       function makeSceneAction(text, action, index, scene = null) {
@@ -3361,8 +3412,11 @@
             operation,
           );
           project.storyboard = r.storyboard;
-          if (updateInPlace) updateVideoSceneCard(operation.index);
-          else renderEditor(project.storyboard);
+          project.storyboard_warnings = r.storyboard_warnings || [];
+          if (updateInPlace) {
+            updateVideoSceneCard(operation.index);
+            renderStoryboardWarnings();
+          } else renderEditor(project.storyboard);
           return r;
         } catch (e) {
           humanError(e);
