@@ -31,6 +31,7 @@ from photo_inventory.ai.pipeline import (
     _story_prompt,
     _sort_chronological_scenes,
     _build_plan_checks,
+    _concept_history,
     _generate_config,
     _validate_concepts,
     _validate_storyboard,
@@ -634,6 +635,93 @@ class AiPipelineTests(unittest.TestCase):
             for index in (1, 2, 3)
         ]})
         self.assertNotIn("beats", legacy["concepts"][0])
+
+    def test_previous_concept_history_deduplicates_and_keeps_last_nine(self):
+        history = [
+            {"working_title": f"Pomysł {index}", "summary": f"Opis {index}. Druga myśl."}
+            for index in range(1, 11)
+        ]
+        document = {
+            "previous_concepts": [history[0], history[1], *history],
+            "concepts": [
+                {"working_title": "Pomysł 10", "narrative_approach": "Opis 10. Dalszy opis."},
+                {"working_title": "Nowy tytuł", "narrative_approach": "Nowy opis. Dalszy opis."},
+            ],
+        }
+        saved = _concept_history(document)
+        self.assertEqual(len(saved), 9)
+        self.assertEqual([item["working_title"] for item in saved][-2:], ["Pomysł 10", "Nowy tytuł"])
+        self.assertEqual(len({(item["working_title"], item["summary"]) for item in saved}), 9)
+
+    def test_regenerating_concepts_sends_history_and_answers_and_saves_cumulative_history(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        old_doc = {
+            "schema_version": "story-concepts-v1",
+            "questions": [],
+            "concepts": [
+                {"id": index, "working_title": f"Stary pomysł {index}",
+                 "narrative_approach": f"Streszczenie {index}. Rozwinięcie. Zakończenie."}
+                for index in (1, 2, 3)
+            ],
+            "previous_concepts": [{"working_title": "Jeszcze starszy", "summary": "Dawny pomysł."}],
+        }
+        path = self.project / "story_concepts.json"
+        path.write_text(json.dumps(old_doc), encoding="utf-8")
+        observed = {}
+
+        def response(kwargs, _call):
+            observed["payload"] = json.loads(kwargs["contents"].split("danych JSON:\n", 1)[1])
+            return SimpleNamespace(text=json.dumps({
+                "questions": [],
+                "concepts": [
+                    {"id": index, "working_title": f"Nowy pomysł {index}",
+                     "narrative_approach": "Konkretna nazwa Omanu prowadzi opowieść. Druga myśl. Trzecia myśl."}
+                    for index in (1, 2, 3)
+                ],
+            }))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_concepts(
+                "test-project", facts_path=self.facts, config_path=self.config, project_dir=self.project,
+                answers="Gdzie rozpoczął się spacer?: W Muttrah.", execute=True, force=True,
+                client=FakeClient(response), stream=io.StringIO(),
+            )
+        self.assertEqual(observed["payload"]["answers_to_questions"], "Gdzie rozpoczął się spacer?: W Muttrah.")
+        history = observed["payload"]["previous_concepts_to_avoid"]
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history[0]["working_title"], "Jeszcze starszy")
+        self.assertEqual(history[-1]["working_title"], "Stary pomysł 3")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["previous_concepts"], history)
+        self.assertEqual(len(ids), 2)
+
+    def test_failed_concept_regeneration_preserves_old_file_and_history(self):
+        self.write_project(1, with_vision_notes=True)
+        path = self.project / "story_concepts.json"
+        original = {
+            "schema_version": "story-concepts-v1", "questions": [],
+            "concepts": [{"id": index, "working_title": f"Old {index}", "narrative_approach": "A. B. C."} for index in (1, 2, 3)],
+            "previous_concepts": [{"working_title": "Archive", "summary": "Stored summary."}],
+        }
+        original_bytes = json.dumps(original).encode()
+        path.write_bytes(original_bytes)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_concepts(
+                    "test-project", config_path=self.config, project_dir=self.project,
+                    execute=True, force=True,
+                    client=FakeClient(lambda _kwargs, _call: (_ for _ in ()).throw(RuntimeError("model failed"))),
+                    sleep=lambda _delay: None, stream=io.StringIO(),
+                )
+        self.assertEqual(path.read_bytes(), original_bytes)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["previous_concepts"], original["previous_concepts"])
+
+    def test_user_facts_priority_is_in_concept_and_storyboard_prompts(self):
+        self.assertIn("PRIORYTET KONTEKSTU UŻYTKOWNIKA", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("odpowiedzi na pytania pomocnicze", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("facts_md/user_notes", CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("PRIORYTET KONTEKSTU UŻYTKOWNIKA", STORYBOARD_SYSTEM_INSTRUCTION)
+        self.assertIn("konkretnych nazw własnych", STORYBOARD_SYSTEM_INSTRUCTION)
 
     def test_generate_config_preserves_camelcase_property_ordering(self):
         story_plan_schema = STORYBOARD_RESPONSE_SCHEMA["properties"]["story_plan"]

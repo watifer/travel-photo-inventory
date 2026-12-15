@@ -2063,6 +2063,12 @@
           .filter(Boolean)
           .join("\n");
       }
+      function savedQuestionAnswerText() {
+        return Object.entries(currentQuestionAnswerMap())
+          .map(([question, answer]) => `${question}: ${answer}`)
+          .filter((line) => line.trim())
+          .join("\n");
+      }
       function formState() {
         return {
           project_name: $("projectName").value.trim(),
@@ -2835,6 +2841,7 @@
               focus_person: $("focusPerson").value,
               narrator_mode: $("narratorMode").value,
               participants: $("creditPeople").value.trim(),
+              answers: savedQuestionAnswerText(),
             },
           );
         } catch (e) {

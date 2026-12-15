@@ -71,7 +71,11 @@ Dopuszczaj wyłącznie naturalne, oparte na realnych danych mikro-sekwencje 2–
 
 EDIT_STYLE_OVERRIDE_RULE = """Wyraźna prośba użytkownika o styl, ton, konwencję lub długość ma pierwszeństwo przed domyślnymi wytycznymi stylistycznymi. Nigdy nie znosi to prawdziwości faktów (notatki/place_label), nieautorytatywności vision_notes, reguł video/title_card ani formatu odpowiedzi."""
 
+USER_FACTS_PRIORITY_RULE = """PRIORYTET KONTEKSTU UŻYTKOWNIKA: notatki użytkownika (facts_md/user_notes) i odpowiedzi na pytania pomocnicze są najważniejszym źródłem konkretnych nazw własnych i faktów o miejscach, wycieczkach i osobach. Używaj podanych nazw zamiast zastępować je ogólnymi frazesami podróżniczymi. Nie dopowiadaj niczego, czego użytkownik nie potwierdził; widoczne cechy kadru opieraj na vision_notes, a place_label traktuj jako podany kontekst miejsca."""
+
 STORYBOARD_SYSTEM_INSTRUCTION = """Ułóż spójny, kreatywny storyboard podróżniczy po polsku na podstawie vision_notes, automatycznych momentów i notatek użytkownika.
+
+""" + USER_FACTS_PRIORITY_RULE + """
 
 ŹRÓDŁA I LOKALIZACJE: Fakty oraz nazwy miejsc jawnie podane w facts_md, answers_to_questions lub user_feedback są wiarygodnym kontekstem użytkownika. place_label jest metadanymi projektu. Nie podważaj kraju ani miejsca wyłącznie dlatego, że skały, plaża lub pustynia nie wyglądają stereotypowo. Piksele nie potwierdzają ani nie obalają Omanu lub innej lokalizacji. Jeśli użytkownik podał Oman, użyj tej informacji, chyba że inne jawne dane użytkownika jej przeczą. vision_notes służą do opisu widocznych obiektów i pory dnia.
 
@@ -81,7 +85,7 @@ Każdy podpis photo ma pasować do widocznych cech kadru; nie dodawaj obiektów,
 
 Unikaj inwentaryzowania kadrów, katalogowego tonu i frazesów. Każdy niepusty caption photo musi być gramatycznie domknięty; wspólny wątek i ograniczone mikro-sekwencje opisuje dalsza reguła narracji. Zwróć wyłącznie strukturę zgodną ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
-CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego oraz opcjonalnie 3–5 beats w kolejności beat_index od 1 do N. Każdy beat ma krótki title, jedno zwięzłe zdanie summary i moment_ids wybrane wyłącznie spośród moment_id przekazanych w moments. Etapy zakotwicz wyłącznie w rzeczywistych momentach, taken_at, vision_notes i notatkach użytkownika; nie wymyślaj faktów, scen ani łuku sprzecznego z materiałem. Beaty opisują możliwą organizację materiału, nie obiecują zdarzeń, których dane nie potwierdzają. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Pola working_title, narrative_approach, summary, description oraz tytuły/opisy beats są wyłącznie dla widza lub twórcy filmu: mają opisywać konkretny pomysł i przebieg historii widoczny w materiale. Nie mogą zawierać meta-odniesień do zasad tworzenia ani danych wejściowych; nie pisz w nich o regułach promptu, trzymaniu się wyłącznie faktów, niezmyślaniu historii, unikaniu uogólnień lub upiększeń, lektorze/narratorze w pierwszej osobie liczby mnogiej ani o vision_notes, moments lub notatkach. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
+CONCEPTS_SYSTEM_INSTRUCTION = """Zaproponuj po polsku trzy wyraźnie różne, wykonalne koncepcje filmu na podstawie widocznej zawartości zdjęć, automatycznych momentów i opcjonalnych notatek użytkownika. """ + USER_FACTS_PRIORITY_RULE + """ Każda koncepcja ma mieć roboczy tytuł i 3–4 krótkie zdania podejścia narracyjnego oraz opcjonalnie 3–5 beats w kolejności beat_index od 1 do N. Każdy beat ma krótki title, jedno zwięzłe zdanie summary i moment_ids wybrane wyłącznie spośród moment_id przekazanych w moments. Etapy zakotwicz wyłącznie w rzeczywistych momentach, taken_at, vision_notes i notatkach użytkownika; nie wymyślaj faktów, scen ani łuku sprzecznego z materiałem. Beaty opisują możliwą organizację materiału, nie obiecują zdarzeń, których dane nie potwierdzają. Jako opcjonalny zabieg możesz rozważyć 0–4 czarne plansze rozdziałowe tylko przy wyraźnej zmianie etapu podróży, z krótkim napisem 2–6 słów lub pustą pauzą muzyczną; plansza nie ma być Sceną 1 ani dublować INTRO i nigdy nie jest czytana przez lektora. Zadaj 0–3 krótkie, konkretne pytania naprowadzające tylko o brakujący kontekst, który można odpowiedzieć (np. nazwa widocznego miejsca lub kontekst zabawnej sytuacji). Bez notatek absolutnie nie wymyślaj nazw, osób ani faktów. Pola working_title, narrative_approach, summary, description oraz tytuły/opisy beats są wyłącznie dla widza lub twórcy filmu: mają opisywać konkretny pomysł i przebieg historii widoczny w materiale. Nie mogą zawierać meta-odniesień do zasad tworzenia ani danych wejściowych; nie pisz w nich o regułach promptu, trzymaniu się wyłącznie faktów, niezmyślaniu historii, unikaniu uogólnień lub upiększeń, lektorze/narratorze w pierwszej osobie liczby mnogiej ani o vision_notes, moments lub notatkach. Nie powtarzaj pomysłów z previous_concepts_to_avoid: unikaj ich tytułów, osi narracyjnych i streszczeń, a nowe trzy koncepcje odróżnij od wcześniejszych. Zwróć dokładnie concepts o id 1, 2, 3 oraz questions zgodnie ze schematem.""" + "\n\n" + NARRATION_STYLE_RULES
 
 
 def _project_dir(project_id: str, project_dir: str | Path | None) -> Path:
@@ -1210,6 +1214,54 @@ def _validate_concepts(
     return {"schema_version": STORY_CONCEPTS_SCHEMA, "questions": [q.strip() for q in questions], "concepts": cleaned}
 
 
+def _concept_summary(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.strip().split())
+    if not text:
+        return ""
+    sentence = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0].strip()
+    return (sentence or text)[:240]
+
+
+def _history_key(item: dict[str, str]) -> tuple[str, str]:
+    normalize = lambda value: " ".join(re.findall(r"\w+", value.casefold()))
+    return normalize(item["working_title"]), normalize(item["summary"])
+
+
+def _concept_history(document: Any) -> list[dict[str, str]]:
+    """Return the last nine distinct prior concepts, including this saved batch."""
+    if not isinstance(document, dict):
+        return []
+    gathered: list[dict[str, str]] = []
+    previous = document.get("previous_concepts", [])
+    if isinstance(previous, list):
+        for item in previous:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("working_title", item.get("title"))
+            summary = item.get("summary", item.get("narrative_approach"))
+            if isinstance(title, str) and title.strip() and isinstance(summary, str) and summary.strip():
+                gathered.append({"working_title": title.strip()[:120], "summary": _concept_summary(summary)})
+    concepts = document.get("concepts", [])
+    if isinstance(concepts, list):
+        for item in concepts:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("working_title", item.get("title"))
+            summary = item.get("summary") or item.get("narrative_approach") or item.get("description")
+            if isinstance(title, str) and title.strip() and isinstance(summary, str) and summary.strip():
+                gathered.append({"working_title": title.strip()[:120], "summary": _concept_summary(summary)})
+    unique: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in gathered:
+        key = _history_key(item)
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique[-9:]
+
+
 def run_concepts(
     project_id: str,
     *,
@@ -1220,6 +1272,7 @@ def run_concepts(
     focus_person: str | None = None,
     narrator_mode: str = "auto",
     participants: str | None = None,
+    answers: str = "",
     execute: bool = False,
     force: bool = False,
     client: Any | None = None,
@@ -1241,6 +1294,16 @@ def run_concepts(
     facts = load_film_facts(facts_path)
     config = load_ai_config(config_path)
     target = folder / "story_concepts.json"
+    existing_concepts: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            loaded_concepts = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise AiError(f"Nie można odczytać istniejących pomysłów ({type(exc).__name__}); poprzedni plik pozostawiono bez zmian.") from exc
+        if isinstance(loaded_concepts, dict):
+            existing_concepts = loaded_concepts
+    previous_concepts = _concept_history(existing_concepts)
+    answers = _read_answers(answers)
     print(("TRYB EXECUTE" if execute else "TRYB DRY-RUN — nie wywołano API") + f" · Etap B1 · {len(vision_notes)} zdjęć · 3 koncepcje.", file=output)
     if target.exists() and not force:
         print("story_concepts.json już istnieje; użyj --force, aby je zastąpić.", file=output)
@@ -1250,6 +1313,8 @@ def run_concepts(
         raise AiError("story_concepts.json już istnieje. Dodaj --force, aby je zastąpić.")
     request_payload = {
         "user_notes": facts.text,
+        "answers_to_questions": answers,
+        "previous_concepts_to_avoid": previous_concepts,
         "vision_notes": vision_notes,
         "ordering_mode": ordering_mode,
         "focus_person": focus_person,
@@ -1283,6 +1348,7 @@ def run_concepts(
         model=config.model,
     )
     result = _validate_concepts(_response_json(response), allowed_moment_ids=_moment_ids(moments_document))
+    result["previous_concepts"] = previous_concepts
     if target.exists() and not force:
         raise AiError("story_concepts.json pojawił się w trakcie generowania; nie został nadpisany. Użyj --force po sprawdzeniu.")
     _atomic_write_json(target, result)

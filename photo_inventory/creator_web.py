@@ -1805,6 +1805,7 @@ class CreatorApp:
                     focus_person=payload.get("focus_person", state.get("focus_person")),
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
+                    answers=payload.get("answers", state.get("answers", "")),
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
