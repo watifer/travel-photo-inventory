@@ -907,17 +907,17 @@
             <div class="field">
               <label>Długość filmu</label>
               <div class="row">
-                <button class="choice" data-length="short">
+                  <button class="choice" data-length="short">
                   Krótki<br /><span class="muted"
-                    >~18–25 zdjęć / ~2 min</span
+                    >~8–25 zdjęć / ~1–2 min</span
                   ></button
                 ><button class="choice selected" data-length="standard">
                   Standardowy<br /><span class="muted"
-                    >~25–35 zdjęć / ~3 min</span
+                    >~15–35 zdjęć / ~2–3 min</span
                   ></button
                 ><button class="choice" data-length="long">
                   Długi<br /><span class="muted"
-                    >~45–55 zdjęć / ~5 min</span
+                    >~25–55 zdjęć / ~3–5 min</span
                   ></button
                 ><button class="choice" data-length="custom">
                   Własny<br /><span class="muted">do 100 scen (wskazówka)</span>
@@ -931,7 +931,7 @@
                     type="number"
                     min="1"
                     max="1000"
-                    value="25"
+                    value="15"
                   />
                 </div>
                 <div class="field">
@@ -2135,7 +2135,7 @@
         $("creditPeople").value = s.credit_people || "";
         $("creditPlaces").value = s.credit_places || "";
         $("creditOther").value = s.credit_other || "";
-        $("minScenes").value = s.min_scenes || 25;
+        $("minScenes").value = s.min_scenes || 15;
         $("maxScenes").value = s.max_scenes || 35;
         $("transitions").value = s.transitions || "mixed";
         $("motion").value = s.motion || "standard";
@@ -2402,7 +2402,7 @@
         $("voiceSpeed").value = "normal";
         $("voiceoverOptions").classList.add("hidden");
         document.querySelectorAll("#newForm details").forEach((details) => { details.open = false; });
-        $("minScenes").value = 25;
+        $("minScenes").value = 15;
         $("maxScenes").value = 35;
         document
           .querySelectorAll("[data-length]")
@@ -2448,7 +2448,7 @@
               .querySelectorAll("[data-length]")
               .forEach((x) => x.classList.remove("selected"));
             b.classList.add("selected");
-            const p = { short: [18, 25], standard: [25, 35], long: [45, 55] }[
+            const p = { short: [8, 25], standard: [15, 35], long: [25, 55] }[
               b.dataset.length
             ];
             if (p) {

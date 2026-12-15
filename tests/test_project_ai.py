@@ -443,6 +443,10 @@ class AiPipelineTests(unittest.TestCase):
     def test_scene_count_settings_are_loaded_and_order_checked(self):
         config = load_ai_config(self.config)
         self.assertEqual((config.min_scenes, config.max_scenes), (3, 8))
+        defaults_path = self.root / "default-scene-counts.yaml"
+        defaults_path.write_text("model: models/mock-model\n", encoding="utf-8")
+        defaults = load_ai_config(defaults_path)
+        self.assertEqual((defaults.min_scenes, defaults.max_scenes), (15, 35))
         self.assertEqual((config.max_vision_photos, config.pace), (150, "naturalne"))
         self.assertFalse(config.use_folder_tags)
         self.assertIsNone(config.vision_model, "legacy config without vision_model falls back to model")
@@ -615,6 +619,31 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn(marker, EDIT_STYLE_OVERRIDE_RULE)
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, CONCEPTS_SYSTEM_INSTRUCTION)
         self.assertNotIn(EDIT_STYLE_OVERRIDE_RULE, STORYBOARD_SYSTEM_INSTRUCTION)
+
+    def test_short_storyboard_above_new_default_minimum_passes_validation(self):
+        photo_ids = [f"{index:012x}" for index in range(1, 17)]
+        result = _validate_storyboard(
+            {"title": "Zwięzła historia", "scenes": [
+                {"scene_order": index, "photo_id": photo_id, "caption": f"Kadr {index}.",
+                 "duration_s": 4.5, "uncertain": False, "facts_used": []}
+                for index, photo_id in enumerate(photo_ids, start=1)
+            ]},
+            allowed_photo_ids=set(photo_ids), allowed_fact_ids=frozenset(),
+            min_scenes=15, max_scenes=35,
+        )
+        self.assertEqual(len(result["scenes"]), 16)
+        self.assertEqual([scene["duration_s"] for scene in result["scenes"]], [4.5] * 16)
+
+    def test_story_prompt_prefers_quality_over_fillers_within_requested_range(self):
+        prompt = _story_prompt(
+            "podróż", "naturalny", FilmFacts("", frozenset(), None, None), [],
+            min_scenes=15, max_scenes=35, pace="dynamiczne",
+        )
+        self.assertIn("jakość, konkretność i spójność z koncepcją są ważniejsze", prompt)
+        self.assertIn("nigdy nie dodawaj scen-wypełniaczy", prompt)
+        self.assertIn("jawnie ustawiony zakres 15–35 scen", prompt)
+        self.assertIn("Tempo dynamiczne", prompt)
+        self.assertIn("podpisane 3.5–4.2 s", prompt)
 
     def test_concepts_beats_schema_validation_and_moment_id_filtering(self):
         concept_schema = STORY_CONCEPTS_RESPONSE_SCHEMA["properties"]["concepts"]["items"]
@@ -1127,7 +1156,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIsInstance(prompt, str)
             self.assertIn("rodzinna podróż", prompt)
             self.assertIn("Podróż rozpoczęła się w kwietniu 2026 roku.", prompt)
-            self.assertIn("Zwróć od 1 do 1 scen", prompt)
+            self.assertIn("jawnie ustawiony zakres 1–1 scen", prompt)
             self.assertIn("Ton naturalny: ciekawostka na luzie", prompt)
             self.assertIn("Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md", prompt)
             self.assertIn("Nie przenoś detali między zdjęciami", prompt)
