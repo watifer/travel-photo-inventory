@@ -1720,6 +1720,60 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
         self.assertEqual([part.inline_data.data for part in image_parts], [b"jpeg-bytes", b"video-frame-jpeg"])
 
+    def test_visual_review_prompt_uses_concept_beats_and_narrator_only_as_narrative_context(self):
+        photo_id = "000000000021"
+        candidate = VisualCandidate(
+            alias="C01", photo_id=photo_id, media_type="photo",
+            scene={"scene_order": 1, "scene_type": "photo", "photo_id": photo_id, "beat_index": 1},
+            media={"photo_id": photo_id, "media_type": "photo", "place_label": "Muttrah"},
+            moment_id="moment-001", vision_notes="", image_bytes=b"jpeg-bytes",
+        )
+        package = VisualReviewPackage(
+            candidates=(candidate,),
+            alias_to_photo_id={"C01": photo_id},
+            photo_id_to_alias={photo_id: "C01"},
+            thumbnail_count=1, thumbnails_bytes=len(candidate.image_bytes), candidates_without_preview=0,
+        )
+        narrative_approach = "Małe ślady prowadzą nas przez spokojne miasto."
+        concept = {
+            "id": 2,
+            "working_title": "Między ulicami",
+            "narrative_approach": narrative_approach,
+            "beats": [{
+                "beat_index": 1, "title": "Pierwszy krok", "summary": "Początek miejskiego spaceru.",
+                "moment_ids": ["moment-001"], "anchor_photo_ids": [photo_id],
+            }],
+        }
+        parts = _storyboard_visual_review_contents(
+            package,
+            facts=FilmFacts("[F1] Spacer rozpoczął się w Muttrah.", frozenset({"F1"}), None, None),
+            topic="spacer po mieście", tone="lekki i uważny", concept=concept,
+            stage_one={"title": "Między ulicami", "story_plan": [{
+                "beat_index": 1, "title": "Pierwsze ulice", "moment_ids": ["moment-001"],
+                "note": "Wprowadzamy wspólny spacer.",
+            }], "scenes": [candidate.scene]},
+            answers="Gdzie byliśmy?: W Muttrah.", ordering_mode="auto", focus_person="Ania",
+            narrator_mode="we", narrator_voice="we", participants="Ania i Bartek", pace="naturalne",
+            narration_mode="voiceover", min_scenes=1, max_scenes=1, style_examples=[],
+        )
+        prompt_text = next(part.text for part in parts if isinstance(getattr(part, "text", None), str))
+        context_payload = json.loads(prompt_text.rsplit("\n", 1)[-1])
+        self.assertEqual(context_payload["tone"], "lekki i uważny")
+        self.assertEqual(context_payload["selected_concept"]["narrative_approach"], narrative_approach)
+        self.assertEqual(context_payload["selected_concept"]["beats"][0]["anchor_aliases"], ["C01"])
+        self.assertEqual(context_payload["story_plan"][0]["title"], "Pierwsze ulice")
+        self.assertEqual(context_payload["focus_person"], "Ania")
+        self.assertIn("pierwszej osobie liczby mnogiej", context_payload["narrator_guidance"])
+        for marker in (
+            "selected_concept.narrative_approach", "tone", "selected_concept.beats", "story_plan",
+            "narrator_guidance", "focus_person", "anchor_aliases", "facts_md", "answers_to_questions",
+            "bezpiecznego place_label", "czytelnego napisu na miniaturze", "nigdy z krajobrazu",
+            "nie są źródłem faktów/nazw", "ani dowodem motywu w kadrze",
+        ):
+            with self.subTest(marker=marker):
+                self.assertIn(marker, prompt_text)
+        self.assertIn("Nie identyfikuj ludzi po wyglądzie.", prompt_text)
+
     def test_no_visual_review_cli_flag_keeps_storyboard_text_only_and_explains_dry_run(self):
         self.write_project(2, with_vision_notes=True)
         config = self._write_visual_review_config(extra=2)
