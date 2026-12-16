@@ -1,31 +1,35 @@
 version: 1
 examples:
-  - label: "Ulica i światło"
-    user_note: "To kadry z jednego spaceru; nazwa miejsca nie jest potwierdzona."
+  - label: "Dachy i nabrzeże"
     frames:
-      - visual_context: "Wąska ulica z jasną fasadą i szeregiem okien."
+      - visual_context: "Rząd jasnych dachów schodzi ku spokojnemu nabrzeżu."
         silent: false
-        caption: "Okna zbierają światło z całej ulicy."
-      - visual_context: "Cień drzewa przecina chodnik przy tej samej fasadzie."
-        silent: false
-        caption: "Na jasnym murze zatrzymuje się cień."
-  - label: "Mostek i ścieżka"
-    frames:
-      - visual_context: "Parkowa ścieżka dochodzi do małego drewnianego mostku."
-        silent: false
-        caption: "Ścieżka kończy się przy drewnianym mostku."
-      - visual_context: "Z mostku widać spokojną wodę i rośliny przy brzegu."
+        caption: "Dachy opadają ku spokojnej wodzie."
+      - visual_context: "Przy kamiennym brzegu stoi niewielka łódź."
         silent: true
         caption: ""
-      - visual_context: "Dalsza część tej samej ścieżki biegnie między drzewami."
+      - visual_context: "Pojedyncza lina leży obok dziobu łodzi."
         silent: false
-        caption: "Za mostkiem droga znów znika między drzewami."
-  - label: "Brzeg po deszczu"
-    user_note: "Nie dopowiadaj nazwy ani pory dnia; zostań przy widocznych szczegółach."
+        caption: "Lina spoczywa tuż przy dziobie."
+  - label: "Szczelina i zielone źdźbła"
     frames:
-      - visual_context: "Na wilgotnym piasku widać kilka śladów prowadzących ku wodzie."
+      - visual_context: "Na chodniku biegnie cienka szczelina."
         silent: false
-        caption: "Ślady urywają się tam, gdzie zaczyna się woda."
-      - visual_context: "Drobne fale dochodzą do ciemniejszej linii mokrego piasku."
+        caption: "Szczelina przecina jasny chodnik."
+      - visual_context: "Drobne chwasty rosną w tej szczelinie."
         silent: false
-        caption: "Fale zostawiają na brzegu cienką, ciemną linię."
+        caption: "Przy krawędzi wyrasta kilka źdźbeł."
+      - visual_context: "Cień słupa kończy się przy zielonych źdźbłach."
+        silent: true
+        caption: ""
+  - label: "Spoiny na kamiennym murku"
+    frames:
+      - visual_context: "Niski kamienny murek ma nieregularne spoiny."
+        silent: false
+        caption: "Spoiny dzielą kamienny murek."
+      - visual_context: "Zbliżenie pokazuje mały, jasny kamień w spoinie."
+        silent: true
+        caption: ""
+      - visual_context: "Przy ścieżce murek ma jeden jasny kamień w spoinie."
+        silent: false
+        caption: "Jasny kamień odstaje od spoiny."

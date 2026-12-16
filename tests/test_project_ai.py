@@ -39,7 +39,6 @@ from photo_inventory.ai.pipeline import (
     _merge_visual_review_items,
     _storyboard_visual_review_contents,
     _validate_concepts,
-    _visual_review_response_schema,
     _validate_storyboard,
     api_metadata,
     run_concepts,
@@ -1370,7 +1369,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(kwargs["model"], "main-flash", "both storyboard steps use the configured main model")
             if isinstance(contents, str):
                 self.assertIn("jawnie ustawiony zakres 4–5 scen", contents)
-                self.assertNotIn("Ulica i światło", contents, "packaged style examples are injected only in Step 2")
+                self.assertNotIn("Dachy i nabrzeże", contents, "packaged style examples are injected only in Step 2")
                 return SimpleNamespace(text=json.dumps(stage_one))
             self.assertIsInstance(contents, list)
             review_text = "\n".join(
@@ -1378,17 +1377,25 @@ class AiPipelineTests(unittest.TestCase):
             )
             self.assertIn("[C01]", review_text)
             self.assertIn("[C05]", review_text)
-            self.assertIn("Ulica i światło", review_text)
+            self.assertIn("Dachy i nabrzeże", review_text)
             self.assertIn("visual_context", review_text)
+            self.assertIn("4–8 słów", review_text)
+            self.assertIn("Nie układaj nazw w spis", review_text)
+            self.assertIn("Zmieniaj początki i składnię sąsiednich podpisów", review_text)
+            self.assertIn("nie przypisuj fotografującemu ani osobie", review_text)
+            self.assertIn("Zakończ caption konkretnym, potwierdzonym obiektem", review_text)
+            self.assertIn("Theme ma nazywać wspólny, widoczny detal", review_text)
             self.assertIn("około 25–35%", review_text)
             self.assertIn("niezależnie od liczby scen video", review_text)
             self.assertIn("silent_aliases jest jedyną podstawową decyzją", review_text)
+            self.assertIn("Pole silent we frames przykładów", review_text)
             self.assertIn("EKSPERYMENT DO RĘCZNEJ WERYFIKACJI", review_text)
             self.assertNotIn("ROBOCZY PODPIS", review_text)
             self.assertNotIn("Widać zabudowę miejską", review_text, "JPEG candidates do not receive vision_notes")
             self.assertNotIn("C:/private/photos", review_text)
             self.assertNotIn("latitude_decimal_degrees", review_text)
             config_object = kwargs["config"]
+            self.assertEqual(config_object.system_instruction, VISUAL_REVIEW_SYSTEM_INSTRUCTION)
             complete_prompt = config_object.system_instruction + "\n" + review_text
             for phrase in CATALOG_PHRASES:
                 self.assertNotIn(phrase.casefold(), complete_prompt.casefold())

@@ -9,6 +9,7 @@ from PIL import Image
 
 from photo_inventory.ai.client import AiError
 from photo_inventory.ai.config import load_ai_config, load_storyboard_style_examples
+from photo_inventory.ai.style_metrics import CATALOG_PHRASES
 from photo_inventory.ai.visual_review import (
     _encode_thumbnail_jpeg,
     build_visual_review_package,
@@ -87,25 +88,37 @@ class StoryboardVisualConfigurationTests(unittest.TestCase):
         self.assertEqual(config.storyboard_visual_thumbnail_px, 320)
         self.assertEqual(config.storyboard_oversample_extra, 7)
 
-    def test_packaged_style_examples_are_neutral_ordered_and_include_relational_silence(self):
+    def test_packaged_style_examples_are_neutral_grounded_varied_and_silence_balanced(self):
         self.write_config()
         config = load_ai_config(self.config)
         self.assertIsNone(config.storyboard_style_examples_path)
         examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
         self.assertEqual(len(examples), 3)
+        frame_count = sum(len(example["frames"]) for example in examples)
+        silent_frames = [
+            frame for example in examples for frame in example["frames"] if frame["silent"]
+        ]
+        captions = [
+            frame["caption"] for example in examples for frame in example["frames"]
+            if frame["caption"]
+        ]
+        self.assertGreaterEqual(frame_count, 9)
+        self.assertLessEqual(frame_count, 11)
+        self.assertAlmostEqual(len(silent_frames) / frame_count, 1 / 3, delta=0.04)
+        self.assertEqual(len(silent_frames), 3)
         for example in examples:
-            self.assertGreaterEqual(len(example["frames"]), 2)
-            self.assertLessEqual(len(example["frames"]), 3)
+            self.assertEqual(len(example["frames"]), 3)
             for frame in example["frames"]:
                 self.assertLess(list(frame).index("silent"), list(frame).index("caption"))
-        relational = examples[1]["frames"]
-        self.assertEqual(relational[1]["silent"], True)
-        self.assertEqual(relational[1]["caption"], "")
-        self.assertTrue(relational[0]["caption"] and relational[2]["caption"])
-        self.assertIn("user_note", examples[0])
-        self.assertNotIn("user_note", examples[1])
+                self.assertEqual(frame["caption"] == "", frame["silent"])
+        self.assertTrue(all(4 <= len(caption.split()) <= 8 for caption in captions))
+        self.assertEqual(len({caption.casefold() for caption in captions}), len(captions))
+        self.assertEqual(len({caption.split()[0].casefold() for caption in captions}), len(captions))
+        self.assertTrue(all("user_note" not in example for example in examples))
         source = (Path(__file__).parents[1] / "photo_inventory" / "ai" / "style_examples.yaml").read_text(encoding="utf-8")
         self.assertNotRegex(source, r"(?i)\b(?:oman|muscat|masqat|nizwa|salalah)\b")
+        for phrase in CATALOG_PHRASES:
+            self.assertNotIn(phrase.casefold(), source.casefold())
 
     def test_style_example_override_resolves_relative_to_config_and_loads(self):
         custom = self.root / "custom-style.yaml"
