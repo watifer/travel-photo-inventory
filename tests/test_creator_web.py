@@ -1456,6 +1456,11 @@ class CreatorWebTests(unittest.TestCase):
                 "media_scene_count": 999,
                 "empty_caption_count": 7,
                 "empty_caption_ratio": 1.5,
+                "photo_only_scene_count": 4,
+                "empty_photo_caption_count": 2,
+                "empty_photo_caption_ratio": 0.5,
+                "catalog_phrase_count": 3,
+                "time_marker_opener_count": 2,
                 "captions_over_14_words": 2.5,
                 "unknown": 12,
                 "participle_tail_count": True,
@@ -1465,6 +1470,11 @@ class CreatorWebTests(unittest.TestCase):
             "media_scene_count": 999,
             "empty_caption_count": 7,
             "empty_caption_ratio": 0.25,
+            "photo_only_scene_count": 8,
+            "empty_photo_caption_count": 1,
+            "empty_photo_caption_ratio": 0.125,
+            "catalog_phrase_count": 6,
+            "time_marker_opener_count": 4,
             "caption_word_count_total": 22,
             "unknown": 12,
             "fragile_opener_count": float("nan"),
@@ -1484,6 +1494,11 @@ class CreatorWebTests(unittest.TestCase):
             "media_scene_count": 999,
             "empty_caption_count": 7,
             "empty_caption_ratio": 0.25,
+            "photo_only_scene_count": 8,
+            "empty_photo_caption_count": 1,
+            "empty_photo_caption_ratio": 0.125,
+            "catalog_phrase_count": 6,
+            "time_marker_opener_count": 4,
             "caption_word_count_total": 22,
         }
         self.assertEqual(saved["story_threads"], expected_threads)
@@ -1492,6 +1507,11 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(saved["visual_review"]["style_metrics"], {
             "media_scene_count": 999,
             "empty_caption_count": 7,
+            "photo_only_scene_count": 4,
+            "empty_photo_caption_count": 2,
+            "empty_photo_caption_ratio": 0.5,
+            "catalog_phrase_count": 3,
+            "time_marker_opener_count": 2,
         })
         self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["style_metrics"], expected_metrics)
 

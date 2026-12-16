@@ -72,6 +72,50 @@ class EvaluateStoryboardStyleCliTests(unittest.TestCase):
             self.assertEqual(report["group_averages"]["C"]["project_count"], 2)
             self.assertEqual(report["group_averages"]["C"]["metrics"]["empty_caption_count"], 0.5)
             self.assertEqual(report["group_averages"]["C"]["metrics"]["empty_caption_ratio"], 0.5)
+            self.assertIsNone(report["group_averages"]["C"]["metrics"]["vision_notes_stem_overlap_average"])
+            self.assertEqual({path: _sha256(path) for path in before}, before)
+
+    def test_vision_notes_overlap_is_optional_recomputed_and_read_only(self):
+        with tempfile.TemporaryDirectory(prefix="notes-overlap-") as temporary:
+            root = Path(temporary)
+            with_notes = root / "with-notes"
+            without_notes = root / "without-notes"
+            storyboard_with_notes = _write_storyboard(with_notes, [
+                {"scene_type": "photo", "photo_id": "p1", "caption": "Czerwona walizka czeka."},
+                {"scene_type": "title_card", "photo_id": None, "caption": "Walizka czerwona."},
+            ], saved_metrics={"vision_notes_stem_overlap_average": 0.0, "caption_word_count_total": 999})
+            notes_path = with_notes / "vision_notes.json"
+            notes_path.write_text(json.dumps({"photos": [
+                {"photo_id": "p1", "vision_notes": "Walizka czerwona stoi obok peronu."},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            storyboard_without_notes = _write_storyboard(without_notes, [
+                {"scene_type": "photo", "photo_id": "p2", "caption": "Zielone drzwi skrzypią."},
+            ])
+            before = {
+                path: _sha256(path)
+                for path in (storyboard_with_notes, notes_path, storyboard_without_notes)
+            }
+            completed = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--label", f"z-notes={storyboard_with_notes}",
+                    "--label", f"bez-notes={storyboard_without_notes}",
+                ],
+                cwd=ROOT,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(completed.stdout)
+            with_metrics = report["projects"][0]["metrics"]
+            without_metrics = report["projects"][1]["metrics"]
+            self.assertAlmostEqual(with_metrics["vision_notes_stem_overlap_average"], 2 / 3)
+            self.assertEqual(with_metrics["caption_word_count_total"], 3, "saved stale metrics must not be trusted")
+            self.assertIsNone(without_metrics["vision_notes_stem_overlap_average"])
+            self.assertIsNone(report["group_averages"]["bez-notes"]["metrics"]["vision_notes_stem_overlap_average"])
             self.assertEqual({path: _sha256(path) for path in before}, before)
 
     def test_cli_reconfigures_cp1252_streams_to_utf8(self):

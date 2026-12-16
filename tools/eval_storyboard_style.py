@@ -13,7 +13,13 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
-from photo_inventory.ai.style_metrics import METRIC_NAMES, compute_style_metrics
+from photo_inventory.ai.style_metrics import (
+    METRIC_NAMES,
+    compute_style_metrics,
+    vision_notes_stem_overlap_average,
+)
+
+EVALUATOR_METRIC_NAMES = (*METRIC_NAMES, "vision_notes_stem_overlap_average")
 
 
 def _configure_utf8_streams() -> None:
@@ -56,14 +62,38 @@ def _read_storyboard(project_path: Path) -> tuple[dict[str, Any], Path]:
     return document, path
 
 
+def _read_vision_notes_by_photo_id(storyboard_path: Path) -> dict[str, str]:
+    """Read sibling vision_notes.json when usable; optional notes never block evaluation."""
+    notes_path = storyboard_path.parent / "vision_notes.json"
+    try:
+        document = json.loads(notes_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    records = document.get("photos") if isinstance(document, dict) else None
+    if not isinstance(records, list):
+        return {}
+    by_photo_id: dict[str, str] = {}
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        photo_id, notes = item.get("photo_id"), item.get("vision_notes")
+        if isinstance(photo_id, str) and photo_id and isinstance(notes, str):
+            by_photo_id.setdefault(photo_id, notes)
+    return by_photo_id
+
+
 def evaluate_labels(label_specs: list[str]) -> dict[str, Any]:
     """Compute each project's metrics afresh, then average repeated labels."""
     projects: list[dict[str, Any]] = []
-    grouped: dict[str, list[dict[str, int | float]]] = defaultdict(list)
+    grouped: dict[str, list[dict[str, int | float | None]]] = defaultdict(list)
     for raw_spec in label_specs:
         label, project_path = _parse_label(raw_spec)
         storyboard, source_path = _read_storyboard(project_path)
-        metrics = compute_style_metrics(storyboard)
+        metrics: dict[str, int | float | None] = compute_style_metrics(storyboard)
+        metrics["vision_notes_stem_overlap_average"] = vision_notes_stem_overlap_average(
+            storyboard,
+            _read_vision_notes_by_photo_id(source_path),
+        )
         projects.append({
             "label": label,
             "storyboard": str(source_path),
@@ -73,13 +103,11 @@ def evaluate_labels(label_specs: list[str]) -> dict[str, Any]:
 
     averages: dict[str, Any] = {}
     for label, samples in grouped.items():
-        averages[label] = {
-            "project_count": len(samples),
-            "metrics": {
-                key: sum(sample[key] for sample in samples) / len(samples)
-                for key in METRIC_NAMES
-            },
-        }
+        metric_averages: dict[str, int | float | None] = {}
+        for key in EVALUATOR_METRIC_NAMES:
+            values = [sample[key] for sample in samples if sample[key] is not None]
+            metric_averages[key] = sum(values) / len(values) if values else None
+        averages[label] = {"project_count": len(samples), "metrics": metric_averages}
     return {"projects": projects, "group_averages": averages}
 
 

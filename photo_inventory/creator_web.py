@@ -35,7 +35,10 @@ from .render import crop_eligibility_and_bands
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 STYLE_THREAD_ALIAS_RE = re.compile(r"^C[0-9]{2,4}$", flags=re.ASCII)
-_STYLE_FLOAT_METRICS = frozenset({"empty_caption_ratio", "caption_word_count_average"})
+_STYLE_FLOAT_METRICS = frozenset({
+    "empty_caption_ratio", "caption_word_count_average", "empty_photo_caption_ratio",
+})
+_STYLE_RATIO_METRICS = frozenset({"empty_caption_ratio", "empty_photo_caption_ratio"})
 
 
 def _clean_story_threads(value: Any) -> list[dict[str, Any]] | None:
@@ -76,7 +79,7 @@ def _clean_style_metrics(value: Any) -> dict[str, int | float] | None:
             continue
         if key not in _STYLE_FLOAT_METRICS and not isinstance(metric, int):
             continue
-        if key == "empty_caption_ratio" and metric > 1:
+        if key in _STYLE_RATIO_METRICS and metric > 1:
             continue
         cleaned[key] = metric
     return cleaned or None
