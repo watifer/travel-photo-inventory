@@ -1651,7 +1651,12 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("SHORT_NO_PREVIEW_NOTE_ONLY", full_text)
         self.assertIn("[C03]", full_text)
         self.assertIn("medium=video audio=muted", full_text)
-        self.assertIn("facts_md wprost podaje fakt", full_text)
+        self.assertIn(
+            "Jeśli video jest oznaczone jako ciche/wyciszone (audio=muted), a facts_md wprost podaje fakt "
+            "dotyczący zdarzenia w klipie, przenieś wyłącznie ten jawny fakt jako pełne, domknięte zdanie "
+            "do jednego bezpośrednio sąsiadującego wybranego photo.",
+            full_text,
+        )
         self.assertIn("nie używaj vision_notes jako źródła tego faktu", full_text)
         image_parts = [part for part in parts if getattr(part, "inline_data", None) is not None]
         self.assertEqual(len(image_parts), 2)

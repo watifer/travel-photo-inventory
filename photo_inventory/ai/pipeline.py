@@ -2275,7 +2275,7 @@ def _storyboard_visual_review_contents(
         "oraz samodzielny kadr widokowy. Nie wyciszaj photo niosącego kluczowy fakt z notatek lub odpowiedzi użytkownika, w tym photo "
         "otrzymującego jawny fakt o video. Rozłóż pauzy naturalnie: nie wyciszaj pierwszego ani ostatniego photo i nie wybieraj dwóch "
         "sąsiadujących zdjęć. Nie wpisuj video do silent_aliases; caption każdego video ma być pustym ciągiem. "
-        "Jeśli video jest oznaczone jako ciche/wyciszone (audio=muted), a facts_md wprost podaje fakt dotyczący zdarzenia "
+        "Jeśli video jest oznaczone jako ciche/wyciszone (audio=muted), a facts_md wprost podaje fakt dotyczący zdarzenia w klipie, przenieś "
         "wyłącznie ten jawny fakt jako pełne, domknięte zdanie do jednego bezpośrednio sąsiadującego wybranego photo. Nie przenoś "
         "żadnych obiektów ani szczegółów wizualnych z klipu lub innych kadrów i nie używaj vision_notes jako źródła tego faktu. "
         "Photo, do którego przenosisz fakt, nie może znaleźć się w silent_aliases. Jeśli fakt nie jest jawny albo brakuje sąsiedniego "
