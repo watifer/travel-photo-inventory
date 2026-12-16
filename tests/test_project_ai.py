@@ -29,7 +29,10 @@ from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISUAL_REVIEW_SYSTEM_INSTRUCTION,
     VISION_NOTES_SCHEMA,
+    AiInvalidJsonError,
     FilmFacts,
+    _response_finish_reason,
+    _response_json,
     filter_creator_models,
     _story_prompt,
     _sort_chronological_scenes,
@@ -1196,6 +1199,177 @@ class AiPipelineTests(unittest.TestCase):
             "story_plan": [{"beat_index": 1, "title": "Wyruszamy", "moment_ids": [], "note": "Pierwszy etap."}],
             "scenes": scenes,
         }
+
+    def _write_stage_one_retry_config(self, output_tokens: int) -> None:
+        self.config.write_text(
+            "model: models/main-flash\n"
+            f"storyboard_max_output_tokens: {output_tokens}\n"
+            "storyboard_visual_review: false\n"
+            "max_retries: 0\n",
+            encoding="utf-8",
+        )
+
+    def test_response_json_keeps_exact_legacy_messages_and_identifies_max_tokens(self):
+        from google.genai import types
+
+        self.assertTrue(issubclass(AiInvalidJsonError, AiError))
+        for reason in (
+            types.FinishReason.MAX_TOKENS,
+            "MAX_TOKENS",
+            "FinishReason.MAX_TOKENS",
+            "models.FinishReason.MAX_TOKENS",
+        ):
+            with self.subTest(finish_reason=reason):
+                self.assertEqual(
+                    _response_finish_reason(SimpleNamespace(candidates=[SimpleNamespace(finish_reason=reason)])),
+                    "MAX_TOKENS",
+                )
+        for response in (
+            SimpleNamespace(),
+            SimpleNamespace(candidates=[]),
+            SimpleNamespace(candidates=[SimpleNamespace()]),
+            SimpleNamespace(candidates=None),
+        ):
+            with self.subTest(response=response):
+                self.assertIsNone(_response_finish_reason(response))
+
+        max_reason = SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)
+        for response in (
+            SimpleNamespace(text="", candidates=[max_reason]),
+            SimpleNamespace(text="{", candidates=[max_reason]),
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(AiInvalidJsonError) as raised:
+                    _response_json(response)
+                self.assertEqual(raised.exception.reason_code, "max_tokens")
+                self.assertTrue(raised.exception.truncated)
+                self.assertIn("limit tokenów wyjściowych", str(raised.exception))
+
+        legacy_cases = (
+            (SimpleNamespace(text="  ", candidates=[]), "empty_response", "Gemini nie zwrócił treści JSON; wynik nie został zapisany."),
+            (SimpleNamespace(text="{", candidates=[]), "invalid_json", "Gemini zwrócił nieprawidłowy JSON; wynik nie został zapisany."),
+            (SimpleNamespace(text="[]"), "invalid_json", "Odpowiedź Gemini musi być obiektem JSON."),
+        )
+        for response, reason_code, message in legacy_cases:
+            with self.subTest(reason_code=reason_code):
+                with self.assertRaises(AiInvalidJsonError) as raised:
+                    _response_json(response)
+                self.assertIsInstance(raised.exception, AiError)
+                self.assertEqual(raised.exception.reason_code, reason_code)
+                self.assertFalse(raised.exception.truncated)
+                self.assertEqual(str(raised.exception), message)
+
+    def _run_stage_one_retry_case(self, responses, *, output_tokens: int = 16384):
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(output_tokens)
+        payloads = [json.dumps(item) if isinstance(item, dict) else item for item in responses]
+
+        def generate(_kwargs, call_number):
+            response = payloads[call_number - 1]
+            if isinstance(response, BaseException):
+                raise response
+            if isinstance(response, str):
+                return SimpleNamespace(text=response)
+            return response
+
+        client = FakeClient(generate)
+        generated_configs = []
+
+        def make_config(_schema, _instruction, max_output_tokens, **_kwargs):
+            result = SimpleNamespace(max_output_tokens=max_output_tokens)
+            generated_configs.append(result)
+            return result
+
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline._generate_config", side_effect=make_config,
+        ):
+            result = run_storyboard(
+                "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=2, execute=True, client=client, stream=output,
+            )
+        return result, client, generated_configs, output.getvalue()
+
+    def test_storyboard_stage_one_retries_max_tokens_with_fresh_larger_config(self):
+        from google.genai import types
+
+        first = SimpleNamespace(text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)])
+        valid = self._stage_one_visual_story(self.write_project(2, with_vision_notes=True))
+        result, client, configs, output = self._run_stage_one_retry_case([first, valid])
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertEqual([item.max_output_tokens for item in configs], [16384, 32768])
+        self.assertIsNot(configs[0], configs[1])
+        self.assertEqual(client.models.calls[0]["config"].max_output_tokens, 16384)
+        self.assertIn("max_tokens", output)
+        self.assertIn("32768", output)
+        self.assertEqual(result["scene_count"], 2)
+
+    def test_storyboard_stage_one_at_token_ceiling_does_not_retry_or_save(self):
+        from google.genai import types
+
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(32768)
+        truncated = SimpleNamespace(text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)])
+        client = FakeClient(lambda _kwargs, _call: truncated)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiInvalidJsonError) as raised:
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(raised.exception.reason_code, "max_tokens")
+        self.assertIn("zwiększyłoby koszt", str(raised.exception))
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+    def test_storyboard_stage_one_retries_plain_invalid_json_with_same_limit(self):
+        valid = json.dumps(self._stage_one_visual_story(self.write_project(2, with_vision_notes=True)))
+        result, client, configs, output = self._run_stage_one_retry_case(["{", valid])
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertEqual([item.max_output_tokens for item in configs], [16384])
+        self.assertIs(client.models.calls[0]["config"], client.models.calls[1]["config"])
+        self.assertIn("invalid_json", output)
+        self.assertIn("16384", output)
+        self.assertEqual(result["scene_count"], 2)
+
+    def test_storyboard_stage_one_does_not_retry_validation_or_general_ai_errors(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        invalid_story = json.dumps({"title": "Bad", "scenes": []})
+        client = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=invalid_story))
+        self._write_stage_one_retry_config(16384)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+        client = FakeClient(lambda _kwargs, _call: (_ for _ in ()).throw(RuntimeError("synthetic failure")))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+    def test_storyboard_stage_one_two_invalid_responses_raise_without_saving(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(16384)
+        client = FakeClient(lambda _kwargs, call: SimpleNamespace(text="{" if call == 1 else ""))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError) as raised:
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertIsInstance(raised.exception, AiInvalidJsonError)
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertFalse((self.project / "storyboard.json").exists())
 
     def test_visual_review_silent_caption_matrix_and_step_two_item_validation(self):
         specifications = [

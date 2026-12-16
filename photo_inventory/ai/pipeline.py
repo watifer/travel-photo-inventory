@@ -485,16 +485,79 @@ def _generate_config(
         raise AiError(f"Nie można przygotować konfiguracji structured output ({type(exc).__name__}).") from exc
 
 
+_MAX_OUTPUT_TOKENS_RETRY_LIMIT = 32768
+_MIN_OUTPUT_TOKENS_RETRY_LIMIT = 24576
+
+
+def _next_output_token_limit(current: int) -> int:
+    return min(_MAX_OUTPUT_TOKENS_RETRY_LIMIT, max(current * 2, _MIN_OUTPUT_TOKENS_RETRY_LIMIT))
+
+
+class AiInvalidJsonError(AiError):
+    """A JSON response is missing, malformed, truncated, or the wrong shape."""
+
+    _REASON_CODES = {"max_tokens", "invalid_json", "empty_response"}
+
+    def __init__(self, message: str, *, reason_code: str, truncated: bool) -> None:
+        if reason_code not in self._REASON_CODES:
+            raise ValueError("Nieobsługiwany kod błędu odpowiedzi JSON.")
+        expected_truncated = reason_code == "max_tokens"
+        if not isinstance(truncated, bool) or truncated is not expected_truncated:
+            raise ValueError("Flaga truncated musi odpowiadać kodowi błędu odpowiedzi JSON.")
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.truncated = truncated
+
+
+def _response_finish_reason(response: Any) -> str | None:
+    """Return the first candidate's normalized finish reason, if present."""
+    try:
+        candidates = getattr(response, "candidates", None)
+        if not candidates:
+            return None
+        reason = getattr(candidates[0], "finish_reason", None)
+        if reason is None:
+            return None
+        return getattr(reason, "name", str(reason)).rsplit(".", 1)[-1].upper()
+    except Exception:
+        return None
+
+
+def _max_tokens_json_error() -> AiInvalidJsonError:
+    return AiInvalidJsonError(
+        "Gemini przekroczył limit tokenów wyjściowych; odpowiedź JSON została ucięta i wynik nie został zapisany.",
+        reason_code="max_tokens",
+        truncated=True,
+    )
+
+
 def _response_json(response: Any) -> dict[str, Any]:
+    finish_reason = _response_finish_reason(response)
     text = getattr(response, "text", None)
     if not isinstance(text, str) or not text.strip():
-        raise AiError("Gemini nie zwrócił treści JSON; wynik nie został zapisany.")
+        if finish_reason == "MAX_TOKENS":
+            raise _max_tokens_json_error()
+        raise AiInvalidJsonError(
+            "Gemini nie zwrócił treści JSON; wynik nie został zapisany.",
+            reason_code="empty_response",
+            truncated=False,
+        )
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise AiError("Gemini zwrócił nieprawidłowy JSON; wynik nie został zapisany.") from exc
+        if finish_reason == "MAX_TOKENS":
+            raise _max_tokens_json_error() from exc
+        raise AiInvalidJsonError(
+            "Gemini zwrócił nieprawidłowy JSON; wynik nie został zapisany.",
+            reason_code="invalid_json",
+            truncated=False,
+        ) from exc
     if not isinstance(parsed, dict):
-        raise AiError("Odpowiedź Gemini musi być obiektem JSON.")
+        raise AiInvalidJsonError(
+            "Odpowiedź Gemini musi być obiektem JSON.",
+            reason_code="invalid_json",
+            truncated=False,
+        )
     return parsed
 
 
@@ -2759,7 +2822,8 @@ def run_storyboard(
     storyboard_system_instruction = STORYBOARD_SYSTEM_INSTRUCTION
     if feedback_text:
         storyboard_system_instruction += "\n\n" + EDIT_STYLE_OVERRIDE_RULE
-    request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, storyboard_system_instruction, config.storyboard_max_output_tokens)
+    current_output_tokens = config.storyboard_max_output_tokens
+    request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, storyboard_system_instruction, current_output_tokens)
     moments = _moments_prompt_data(
         moments_document,
         {photo["photo_id"] for photo in photos},
@@ -2799,21 +2863,54 @@ def run_storyboard(
         storyboard_api_calls += 1
         return gemini.models.generate_content(model=config.model, contents=prompt, config=request_config)
 
-    response = call_with_retry(
-        generate_stage_one,
-        max_retries=config.max_retries,
-        initial_delay_s=config.retry_initial_delay_s,
-        max_delay_s=config.retry_max_delay_s,
-        sleep=sleep,
-        model=config.model,
-    )
+    stage_one_response: dict[str, Any] | None = None
+    for attempt in (1, 2):
+        try:
+            response = call_with_retry(
+                generate_stage_one,
+                max_retries=config.max_retries,
+                initial_delay_s=config.retry_initial_delay_s,
+                max_delay_s=config.retry_max_delay_s,
+                sleep=sleep,
+                model=config.model,
+            )
+            stage_one_response = _response_json(response)
+            break
+        except AiInvalidJsonError as exc:
+            print(
+                f"Krok 1 (storyboard): {exc.reason_code}; limit tokenów wyjściowych: "
+                f"{current_output_tokens}, próba {attempt}/2.",
+                file=output,
+            )
+            if attempt == 2:
+                raise
+            if exc.truncated and current_output_tokens >= _MAX_OUTPUT_TOKENS_RETRY_LIMIT:
+                raise AiInvalidJsonError(
+                    f"Gemini osiągnął limit {current_output_tokens} tokenów wyjściowych; ponowienie z tym samym limitem zwiększyłoby koszt.",
+                    reason_code="max_tokens",
+                    truncated=True,
+                ) from exc
+            if exc.truncated:
+                current_output_tokens = _next_output_token_limit(current_output_tokens)
+                request_config = _generate_config(
+                    STORYBOARD_RESPONSE_SCHEMA,
+                    storyboard_system_instruction,
+                    current_output_tokens,
+                )
+            print(
+                f"Krok 1 (storyboard): ponawiam po {exc.reason_code}; "
+                f"limit tokenów wyjściowych: {current_output_tokens}.",
+                file=output,
+            )
+    if stage_one_response is None:
+        raise AiError("Nie udało się odczytać odpowiedzi JSON Kroku 1.")
     allowed_ids = {photo["photo_id"] for photo in photos if photo.get("media_type", "photo") != "video"}
     allowed_videos = {
         photo["photo_id"]: photo for photo in photos
         if include_videos and photo.get("media_type") == "video"
     }
     stage_one = _validate_storyboard(
-        _response_json(response),
+        stage_one_response,
         allowed_photo_ids=allowed_ids,
         allowed_fact_ids=facts.ids,
         min_scenes=stage_one_min_scenes,
