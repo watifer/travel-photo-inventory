@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 from PIL import Image
 
 from photo_inventory.ai.client import AiError
-from photo_inventory.ai.config import load_ai_config
+from photo_inventory.ai.config import load_ai_config, load_storyboard_style_examples
+from photo_inventory.ai.style_metrics import CATALOG_PHRASES, caption_stems
 from photo_inventory.ai.visual_review import (
     _encode_thumbnail_jpeg,
     build_visual_review_package,
@@ -85,6 +88,104 @@ class StoryboardVisualConfigurationTests(unittest.TestCase):
         self.assertEqual(config.storyboard_visual_max_candidates, 41)
         self.assertEqual(config.storyboard_visual_thumbnail_px, 320)
         self.assertEqual(config.storyboard_oversample_extra, 7)
+
+    def test_packaged_style_examples_are_neutral_grounded_varied_and_silence_balanced(self):
+        self.write_config()
+        config = load_ai_config(self.config)
+        self.assertIsNone(config.storyboard_style_examples_path)
+        examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
+        self.assertEqual(len(examples), 3)
+        frame_counts = [len(example["frames"]) for example in examples]
+        self.assertTrue(all(3 <= count <= 4 for count in frame_counts))
+        frame_count = sum(frame_counts)
+        self.assertTrue(9 <= frame_count <= 11)
+        silent_positions = [
+            tuple(index for index, frame in enumerate(example["frames"]) if frame["silent"])
+            for example in examples
+        ]
+        silent_count = sum(len(positions) for positions in silent_positions)
+        silent_ratio = silent_count / frame_count
+        self.assertTrue(0.25 <= silent_ratio <= 0.45, f"silent frame ratio was {silent_ratio:.3f}")
+        self.assertGreater(len(set(silent_positions)), 1, "silence must not occupy the same position in every example")
+        note_count = sum("user_note" in example for example in examples)
+        self.assertGreaterEqual(note_count, 1)
+        self.assertLess(note_count, len(examples))
+        self.assertEqual(examples[0]["label"], "Przesiadka przed promem")
+        self.assertEqual(
+            examples[0]["user_note"],
+            "Przesiadka o piątej rano; na pierwszy prom czekaliśmy prawie godzinę w mżawce.",
+        )
+        self.assertEqual(examples[1]["label"], "Przejście przez wąwóz")
+        self.assertNotIn("user_note", examples[1])
+
+        captions = []
+        text_values = []
+        frame_overlaps = []
+        for example in examples:
+            text_values.append(example["label"])
+            if "user_note" in example:
+                text_values.append(example["user_note"])
+            for frame in example["frames"]:
+                self.assertLess(list(frame).index("silent"), list(frame).index("caption"))
+                self.assertEqual(frame["caption"] == "", frame["silent"])
+                text_values.append(frame["visual_context"])
+                caption = frame["caption"]
+                if not caption:
+                    continue
+                captions.append(caption)
+                text_values.append(caption)
+                caption_tokens = set(caption_stems(caption))
+                context_tokens = set(caption_stems(frame["visual_context"]))
+                frame_overlaps.append(len(caption_tokens & context_tokens) / len(caption_tokens))
+
+        self.assertTrue(all(4 <= len(caption.split()) <= 8 for caption in captions))
+        self.assertEqual(len({caption.casefold() for caption in captions}), len(captions))
+        self.assertEqual(len({caption.split()[0].casefold() for caption in captions}), len(captions))
+        self.assertTrue(frame_overlaps)
+        self.assertLessEqual(sum(frame_overlaps) / len(frame_overlaps), 0.25)
+        self.assertTrue(all(overlap <= 0.35 for overlap in frame_overlaps))
+
+        for value in text_values:
+            for sentence in re.split(r"(?<=[.!?])\s+", value.strip()):
+                words = re.findall(r"\b[^\W\d_]+\b", sentence, flags=re.UNICODE)
+                self.assertFalse(
+                    any(word[0].isupper() for word in words[1:]),
+                    f"unexpected proper-name capitalization in: {sentence!r}",
+                )
+
+        source = (Path(__file__).parents[1] / "photo_inventory" / "ai" / "style_examples.yaml").read_text(encoding="utf-8")
+        self.assertNotRegex(
+            source,
+            r"(?i)\b(?:oman|muscat|masqat|nizwa|salalah|pustyn|wielbł|baobab|wrak|4x4|offroad|kokos|bugenwill|polar)",
+        )
+        self.assertNotRegex(source, r"(?i)\b(?:światł|świetl|drog[aęiąu]|drodz|cisz[aęyu]|wytchnien)")
+        for phrase in CATALOG_PHRASES:
+            self.assertNotIn(phrase.casefold(), source.casefold())
+
+    def test_style_example_override_resolves_relative_to_config_and_loads(self):
+        custom = self.root / "custom-style.yaml"
+        custom.write_text(
+            "version: 1\nexamples:\n"
+            "  - label: Ręczne\n    user_note: Spokojny spacer.\n    frames:\n"
+            "      - visual_context: Jasna fasada przy ulicy.\n        silent: false\n        caption: Fasada odbija poranne światło.\n"
+            "      - visual_context: Cień na chodniku.\n        silent: true\n        caption: ''\n",
+            encoding="utf-8",
+        )
+        self.write_config("storyboard_style_examples_path: custom-style.yaml\n")
+        config = load_ai_config(self.config)
+        self.assertEqual(config.storyboard_style_examples_path, str(custom.resolve()))
+        examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
+        self.assertEqual([item["label"] for item in examples], ["Ręczne"])
+        self.assertEqual(examples[0]["user_note"], "Spokojny spacer.")
+        self.assertEqual(examples[0]["frames"][1]["caption"], "")
+
+    def test_missing_style_example_override_warns_and_falls_back_to_package_default(self):
+        default = load_storyboard_style_examples()
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            fallback = load_storyboard_style_examples(self.root / "missing-style.yaml")
+        self.assertEqual(fallback, default)
+        self.assertTrue(any("używam wbudowanych przykładów" in str(item.message) for item in seen))
 
 
 class VisualReviewPackageTests(unittest.TestCase):

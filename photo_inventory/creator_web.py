@@ -26,6 +26,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .ai.config import load_api_key, normalize_model_name
+from .ai.style_metrics import METRIC_NAMES
 from .core import _is_link_or_junction as _core_is_link_or_junction
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
@@ -33,6 +34,55 @@ from .render import crop_eligibility_and_bands
 
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+STYLE_THREAD_ALIAS_RE = re.compile(r"^C[0-9]{2,4}$", flags=re.ASCII)
+_STYLE_FLOAT_METRICS = frozenset({
+    "empty_caption_ratio", "caption_word_count_average", "empty_photo_caption_ratio",
+})
+_STYLE_RATIO_METRICS = frozenset({"empty_caption_ratio", "empty_photo_caption_ratio"})
+
+
+def _clean_story_threads(value: Any) -> list[dict[str, Any]] | None:
+    """Keep only bounded internal themes and well-formed visual-review aliases."""
+    if not isinstance(value, list):
+        return None
+    cleaned: list[dict[str, Any]] = []
+    for item in value[:3]:
+        if not isinstance(item, dict):
+            continue
+        theme, aliases = item.get("theme"), item.get("aliases")
+        if (not isinstance(theme, str) or not theme.strip() or len(theme.strip()) > 160
+                or _contains_private_location_data(theme) or not isinstance(aliases, list)):
+            continue
+        safe_aliases = list(dict.fromkeys(
+            alias for alias in aliases[:10]
+            if isinstance(alias, str) and STYLE_THREAD_ALIAS_RE.fullmatch(alias)
+        ))
+        if len(safe_aliases) < 2:
+            continue
+        cleaned.append({"theme": theme.strip(), "aliases": safe_aliases[:3]})
+    return cleaned or None
+
+
+def _clean_style_metrics(value: Any) -> dict[str, int | float] | None:
+    """Preserve expected finite numeric metrics without recomputing them."""
+    if not isinstance(value, dict):
+        return None
+    cleaned: dict[str, int | float] = {}
+    for key in METRIC_NAMES:
+        metric = value.get(key)
+        if isinstance(metric, bool) or not isinstance(metric, (int, float)):
+            continue
+        if isinstance(metric, int):
+            if not 0 <= metric <= 1_000_000_000:
+                continue
+        elif not math.isfinite(metric) or not 0 <= metric <= 1_000_000_000:
+            continue
+        if key not in _STYLE_FLOAT_METRICS and not isinstance(metric, int):
+            continue
+        if key in _STYLE_RATIO_METRICS and metric > 1:
+            continue
+        cleaned[key] = metric
+    return cleaned or None
 
 
 def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
@@ -62,9 +112,19 @@ def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
         ))
     for key in ("thumbnails_kb", "duration_s"):
         metric = value.get(key)
-        if (not isinstance(metric, bool) and isinstance(metric, (int, float))
-                and math.isfinite(float(metric)) and 0 <= float(metric) <= 1_000_000_000):
-            cleaned[key] = round(float(metric), 3)
+        if isinstance(metric, bool) or not isinstance(metric, (int, float)):
+            continue
+        if isinstance(metric, int):
+            if 0 <= metric <= 1_000_000_000:
+                cleaned[key] = round(float(metric), 3)
+        elif math.isfinite(metric) and 0 <= metric <= 1_000_000_000:
+            cleaned[key] = round(metric, 3)
+    story_threads = _clean_story_threads(value.get("story_threads"))
+    if story_threads is not None:
+        cleaned["story_threads"] = story_threads
+    style_metrics = _clean_style_metrics(value.get("style_metrics"))
+    if style_metrics is not None:
+        cleaned["style_metrics"] = style_metrics
     return cleaned
 
 
@@ -1337,11 +1397,14 @@ class CreatorApp:
             caption = scene.get("caption", "")
             if scene_type == "video":
                 caption = ""
-            if not isinstance(caption, str) or len(caption) > 500:
+            if not isinstance(caption, str):
+                raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
+            caption = caption.strip()
+            if len(caption) > 500:
                 raise ValueError("Podpis musi mieć maksymalnie 500 znaków.")
             if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not minimum <= float(duration) <= maximum:
                 raise ValueError("Czas sceny jest poza dozwolonym zakresem.")
-            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption.strip(), "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
+            cleaned_scene = {"scene_order": index, "scene_type": scene_type, "photo_id": photo_id, "caption": caption, "duration_s": float(duration), **video_fields, "uncertain": bool(scene.get("uncertain", False)), "facts_used": scene.get("facts_used", []) if isinstance(scene.get("facts_used", []), list) else []}
             scene_id = scene.get("scene_id")
             if isinstance(scene_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id) and scene_id not in seen_scene_ids:
                 cleaned_scene["scene_id"] = scene_id
@@ -1400,6 +1463,19 @@ class CreatorApp:
                 if isinstance(item, dict) and isinstance(item.get("beat_index"), int)
                 and not isinstance(item.get("beat_index"), bool) and isinstance(item.get("title"), str)
             ]
+        generation_review = storyboard.get("visual_review")
+        is_generation_result = isinstance(generation_review, dict) and (
+            generation_review.get("used") is True or generation_review.get("fallback") is True
+        )
+        for field, cleaner in (("story_threads", _clean_story_threads), ("style_metrics", _clean_style_metrics)):
+            if field in storyboard:
+                value = cleaner(storyboard.get(field))
+            elif isinstance(old, dict) and not is_generation_result:
+                value = cleaner(old.get(field))
+            else:
+                value = None
+            if value is not None:
+                result[field] = value
         visual_review = _clean_visual_review_diagnostics(storyboard.get("visual_review"))
         if visual_review is not None:
             result["visual_review"] = visual_review

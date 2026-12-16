@@ -1,0 +1,40 @@
+version: 1
+examples:
+  - label: "Przesiadka przed promem"
+    user_note: "Przesiadka o piątej rano; na pierwszy prom czekaliśmy prawie godzinę w mżawce."
+    frames:
+      - visual_context: "Mokre ławki pod wiatą, zapalone latarnie i zegar ze wskazówką na piątej."
+        silent: false
+        caption: "Godzina czekania na pierwszy prom w mżawce."
+      - visual_context: "Dwa parujące kubki na tej samej mokrej ławce obok latarni."
+        silent: true
+        caption: ""
+      - visual_context: "Opuszczona rampa statku przy mokrym nabrzeżu i garstka podróżnych z walizkami."
+        silent: false
+        caption: "Wreszcie można wejść na pokład."
+  - label: "Przejście przez wąwóz"
+    frames:
+      - visual_context: "Pionowe, ciemne ściany zamykają kadr z obu stron, a u samego dołu idzie pojedynczy turysta."
+        silent: false
+        caption: "Między skałami zostaje zaledwie wąski korytarz."
+      - visual_context: "Wąski strumień wciska się między dwa ciemne, mokre głazy w głębi wąwozu."
+        silent: true
+        caption: ""
+      - visual_context: "Koniec zacienionego kanionu; przed wędrowcami widać szeroką, zieloną polanę w ostrym słońcu."
+        silent: false
+        caption: "Nagły kontrast po mrocznym, ciasnym przejściu."
+  - label: "Stragan po ulewie"
+    user_note: "Po krótkiej ulewie sprzedawcy wrócili w pięć minut, a owoce ważyli na mosiężnej wadze bez elektroniki."
+    frames:
+      - visual_context: "Mokry bruk rynku, pochmurne niebo i intensywnie pomarańczowe skrzynki pełne owoców."
+        silent: false
+        caption: "Pięć minut po ulewie handel rusza znowu."
+      - visual_context: "Kartonik z ręcznie pisaną ceną obok mosiężnej szalki z odważnikami przy skrzynce cytrusów."
+        silent: false
+        caption: "Ważenie odbywa się tu zupełnie bez elektroniki."
+      - visual_context: "Zbliżenie na krople deszczu na skórkach dojrzałych mandarynek i cytryn."
+        silent: true
+        caption: ""
+      - visual_context: "Kolejka mieszkańców z płóciennymi torbami ustawiona wzdłuż drewnianej lady straganu."
+        silent: false
+        caption: "Mimo deszczu chętnych do zakupów nie brakuje."

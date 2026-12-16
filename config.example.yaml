@@ -59,6 +59,10 @@ storyboard_visual_review: true
 storyboard_visual_max_candidates: 40
 storyboard_visual_thumbnail_px: 512
 storyboard_oversample_extra: 6
+# Opcjonalna ścieżka do własnych przykładów stylu dla Kroku 2; względna ścieżka
+# jest liczona od katalogu tego configu. Brak/błąd odczytu daje ostrzeżenie i
+# powrót do wbudowanych, neutralnych przykładów.
+# storyboard_style_examples_path: ./storyboard_style_examples.yaml
 
 # Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
 tts:

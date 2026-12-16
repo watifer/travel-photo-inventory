@@ -1387,6 +1387,11 @@ class RendererTests(unittest.TestCase):
                 output_path=output, force=True, stream=io.StringIO(),
             )
         self.assertTrue(Path(result["output"]).is_file())
+        self.assertEqual(result["scene_count"], 2)
+        self.assertEqual(
+            [scene["duration_s"] for scene in json.loads(storyboard_path.read_text(encoding="utf-8"))["scenes"]],
+            [4.0, 5.0],
+        )
         synth.assert_not_called()
 
         music = MusicPlan((AudioTrack(self.root / "music.wav", 5, 48000),), 5, False, 0)
@@ -1981,6 +1986,12 @@ class RendererTests(unittest.TestCase):
         storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
         storyboard["scenes"][0]["caption"] = "   \t"
         storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
+        photos, saved_scenes, source_root, _title = _load_project("render-test", self.project)
+        self.assertEqual(saved_scenes[0]["caption"], "")
+        self.assertEqual(saved_scenes[0]["duration_s"], 4.0)
+        normalized_scenes = _inspect_scenes(saved_scenes, photos, source_root, limit=None)
+        self.assertEqual(normalized_scenes[0].caption, "")
+        self.assertEqual(normalized_scenes[0].duration_s, 4.0)
         captured = {}
 
         def fake_execute(command, *, stage, progress_callback=None, process_group=None):

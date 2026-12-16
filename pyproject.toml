@@ -27,4 +27,4 @@ photo-inventory = "photo_inventory.cli:main"
 include = ["photo_inventory*"]
 
 [tool.setuptools.package-data]
-photo_inventory = ["creator_ui.html"]
+photo_inventory = ["creator_ui.html", "ai/style_examples.yaml"]
