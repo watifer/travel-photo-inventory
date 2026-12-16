@@ -1371,6 +1371,149 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(len(client.models.calls), 2)
         self.assertFalse((self.project / "storyboard.json").exists())
 
+    def _run_step_two_responses(self, responses):
+        ids = self.write_project(5, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+
+        def generate(kwargs, call_number):
+            if isinstance(kwargs["contents"], str):
+                return SimpleNamespace(text=json.dumps(stage_one))
+            response = responses[call_number - 2]
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        client = FakeClient(generate)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, execute=True, client=client, stream=output,
+            )
+        return result, client, output.getvalue()
+
+    @staticmethod
+    def _valid_step_two_response():
+        return SimpleNamespace(text=json.dumps({"scenes": [
+            {"alias": "C01", "caption": "Pierwszy kadr prowadzi do historii."},
+            {"alias": "C03", "caption": "Drugi kadr dopowiada szczegół."},
+        ]}))
+
+    def test_visual_review_invalid_json_retries_with_same_config_and_persists_safe_code(self):
+        result, client, output = self._run_step_two_responses([
+            SimpleNamespace(text="{"), self._valid_step_two_response(),
+        ])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 2)
+        self.assertIs(step_two_calls[0]["config"], step_two_calls[1]["config"])
+        self.assertTrue(result["visual_review"]["used"])
+        self.assertFalse(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["invalid_json"])
+        self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertIn("invalid_json", output)
+
+    def test_visual_review_max_tokens_retries_with_fresh_larger_config_and_retains_code(self):
+        from google.genai import types
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        truncated = SimpleNamespace(
+            text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
+        )
+        response = self._valid_step_two_response()
+        generated_configs = []
+        original_generate_config = pipeline_module._generate_config
+
+        def capture_config(*args, **kwargs):
+            result = original_generate_config(*args, **kwargs)
+            generated_configs.append(result)
+            return result
+
+        with patch("photo_inventory.ai.pipeline._generate_config", side_effect=capture_config):
+            result, client, output = self._run_step_two_responses([truncated, response])
+
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual([call["config"].max_output_tokens for call in step_two_calls], [8192, 24576])
+        self.assertIsNot(step_two_calls[0]["config"], step_two_calls[1]["config"])
+        self.assertEqual([item.max_output_tokens for item in generated_configs[-2:]], [8192, 24576])
+        self.assertTrue(result["visual_review"]["used"])
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["max_tokens"])
+        self.assertEqual(result["api_calls"], 3)
+        self.assertIn("24576", output)
+
+    def test_visual_review_max_tokens_at_ceiling_falls_back_without_retry(self):
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        truncated = SimpleNamespace(
+            text="", candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+        )
+        with patch.object(pipeline_module, "VISUAL_REVIEW_MAX_OUTPUT_TOKENS", 32768):
+            result, client, output = self._run_step_two_responses([truncated])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 1)
+        self.assertEqual(step_two_calls[0]["config"].max_output_tokens, 32768)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 0)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["max_tokens"])
+        self.assertIn("max_tokens", output)
+
+    def test_visual_review_does_not_retry_sdk_4xx_and_never_logs_exception_text(self):
+        from google.genai import errors as genai_errors
+
+        secret = "PRIVATE-ERROR-DETAILS"
+        failure = genai_errors.ClientError(403, {"error": {"message": secret}})
+        result, client, output = self._run_step_two_responses([failure])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 1)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 0)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["api_error_4xx"])
+        self.assertIn("api_error_4xx", result["visual_review"]["fallback_reason"])
+        self.assertNotIn(secret, result["visual_review"]["fallback_reason"])
+        self.assertNotIn(secret, output)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertNotIn(secret, json.dumps(saved))
+
+    def test_visual_review_timeout_and_unexpected_errors_use_safe_fallback_codes(self):
+        failures = [TimeoutError("PRIVATE-TIMEOUT-DETAILS"), RuntimeError("PRIVATE-RUNTIME-DETAILS")]
+        result, client, output = self._run_step_two_responses(failures)
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 2)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["timeout", "unexpected_error"])
+        self.assertIn("unexpected_error", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-", output)
+
+    def test_visual_review_storyboard_validation_uses_safe_retry_reasons(self):
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        original_validate = pipeline_module._validate_storyboard
+        validation_calls = 0
+
+        def reject_step_two(*args, **kwargs):
+            nonlocal validation_calls
+            validation_calls += 1
+            if validation_calls > 1:
+                raise AiError("PRIVATE-VALIDATION-DETAILS")
+            return original_validate(*args, **kwargs)
+
+        with patch("photo_inventory.ai.pipeline._validate_storyboard", side_effect=reject_step_two):
+            result, client, output = self._run_step_two_responses([
+                self._valid_step_two_response(), self._valid_step_two_response(),
+            ])
+        self.assertEqual(validation_calls, 3)
+        self.assertEqual(len(client.models.calls), 3)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(
+            result["visual_review"]["retry_reasons"],
+            ["storyboard_validation", "storyboard_validation"],
+        )
+        self.assertNotIn("PRIVATE-VALIDATION-DETAILS", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-VALIDATION-DETAILS", output)
+
     def test_visual_review_silent_caption_matrix_and_step_two_item_validation(self):
         specifications = [
             ("C01", "000000000001", "photo"),
@@ -1775,6 +1918,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["api_calls"], 3)
         self.assertTrue(result["visual_review"]["fallback"])
         self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["merge_validation", "merge_validation"])
         self.assertEqual(result["scene_count"], 3)
         self.assertEqual(result["visual_review"]["style_metrics"], result["style_metrics"])
         self.assertEqual(result["style_metrics"]["media_scene_count"], 3)

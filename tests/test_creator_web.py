@@ -735,7 +735,7 @@ class CreatorWebTests(unittest.TestCase):
             "enabled": True,
             "used": False,
             "fallback": True,
-            "fallback_reason": "Krok 2 nie powiódł się po 2 próbach (TimeoutError); użyto Kroku 1",
+            "fallback_reason": "Krok 2 nie powiódł się po 2 próbach (timeout); użyto Kroku 1",
             "candidates_count": 4,
             "thumbnail_count": 4,
             "candidates_without_preview": 0,
@@ -744,6 +744,7 @@ class CreatorWebTests(unittest.TestCase):
             "thumbnails_kb": 36.5,
             "duration_s": 12.25,
             "retries": 1,
+            "retry_reasons": ["timeout"],
         }
         progress_messages = []
 
@@ -1519,6 +1520,7 @@ class CreatorWebTests(unittest.TestCase):
         cleaned = _clean_visual_review_diagnostics({
             "enabled": True, "used": True, "fallback": False,
             "duration_s": 10 ** 400,
+            "retry_reasons": ["api_error_4xx", "timeout", "Authorization: secret", 17],
             "story_threads": [
                 {"theme": "woda i kamienie", "aliases": ["C01", "C02", "C01"]},
                 {"theme": "za krótki", "aliases": ["C03"]},
@@ -1535,6 +1537,7 @@ class CreatorWebTests(unittest.TestCase):
         })
         self.assertEqual(cleaned["story_threads"], [{"theme": "woda i kamienie", "aliases": ["C01", "C02"]}])
         self.assertEqual(cleaned["style_metrics"], {"empty_caption_count": 2, "empty_caption_ratio": 0.4})
+        self.assertEqual(cleaned["retry_reasons"], ["api_error_4xx", "timeout"])
         self.assertNotIn("duration_s", cleaned)
 
     def test_concept_cards_render_beats_safely_and_legacy_without_beats(self):

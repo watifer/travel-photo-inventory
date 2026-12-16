@@ -29,7 +29,7 @@ from ..project_scan import (
     project_dir_for,
     safe_project_id,
 )
-from .client import AiError, call_with_retry, create_client, list_generate_content_models
+from .client import AiError, call_with_retry, create_client, http_status_code, list_generate_content_models
 from .config import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_INITIAL_DELAY_S,
@@ -487,6 +487,17 @@ def _generate_config(
 
 _MAX_OUTPUT_TOKENS_RETRY_LIMIT = 32768
 _MIN_OUTPUT_TOKENS_RETRY_LIMIT = 24576
+VISUAL_REVIEW_RETRY_REASON_CODES = frozenset({
+    "max_tokens",
+    "invalid_json",
+    "empty_response",
+    "merge_validation",
+    "storyboard_validation",
+    "timeout",
+    "api_error",
+    "api_error_4xx",
+    "unexpected_error",
+})
 
 
 def _next_output_token_limit(current: int) -> int:
@@ -529,6 +540,46 @@ def _max_tokens_json_error() -> AiInvalidJsonError:
         reason_code="max_tokens",
         truncated=True,
     )
+
+
+def _visual_review_error_code(error: BaseException, *, phase: str) -> str:
+    """Classify Step 2 failures using bounded codes, never exception text."""
+    if isinstance(error, AiInvalidJsonError):
+        reason_code = getattr(error, "reason_code", None)
+        if isinstance(reason_code, str) and reason_code in VISUAL_REVIEW_RETRY_REASON_CODES:
+            return reason_code
+        return "unexpected_error"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+
+    timeout_types: list[type[BaseException]] = []
+    for module_name in ("httpx", "httpx2", "httpcore", "httpcore2"):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        timeout_type = getattr(module, "TimeoutException", None)
+        if isinstance(timeout_type, type) and issubclass(timeout_type, BaseException):
+            timeout_types.append(timeout_type)
+    if timeout_types and isinstance(error, tuple(timeout_types)):
+        return "timeout"
+
+    try:
+        from google.genai import errors as genai_errors
+    except ImportError:
+        genai_errors = None
+    api_error_type = getattr(genai_errors, "APIError", None)
+    if isinstance(api_error_type, type) and isinstance(error, api_error_type):
+        status = http_status_code(error)
+        if status is not None and 400 <= status < 500:
+            return "api_error_4xx"
+        return "api_error"
+
+    if phase == "merge_validation":
+        return "merge_validation"
+    if phase == "storyboard_validation":
+        return "storyboard_validation"
+    return "unexpected_error"
 
 
 def _response_json(response: Any) -> dict[str, Any]:
@@ -2955,6 +3006,7 @@ def run_storyboard(
             "thumbnails_kb": 0.0,
             "duration_s": 0.0,
             "retries": 0,
+            "retry_reasons": [],
         }
     if visual_review_enabled:
         if visual_review_planned:
@@ -3046,7 +3098,9 @@ def run_storyboard(
                 )
             else:
                 reviewed_storyboard: dict[str, Any] | None = None
-                last_review_error: Exception | None = None
+                retry_reasons: list[str] = []
+                visual_review_diagnostics["retry_reasons"] = retry_reasons
+                failure_phase = "prepare"
                 attempts_used = 0
                 try:
                     review_schema = _visual_review_response_schema(
@@ -3054,10 +3108,11 @@ def run_storyboard(
                         min_items=min(target_min_scenes, len(package.candidates)),
                         max_items=review_max_items,
                     )
+                    review_output_tokens = VISUAL_REVIEW_MAX_OUTPUT_TOKENS
                     review_config = _generate_config(
                         review_schema,
                         VISUAL_REVIEW_SYSTEM_INSTRUCTION,
-                        VISUAL_REVIEW_MAX_OUTPUT_TOKENS,
+                        review_output_tokens,
                         temperature=VISUAL_REVIEW_TEMPERATURE,
                         timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
                     )
@@ -3088,12 +3143,14 @@ def run_storyboard(
                         print(f"Przegląd miniatur (Vision): próba {attempt}/2.", file=output)
                         try:
                             visual_review_api_calls += 1
+                            failure_phase = "request"
                             review_response = gemini.models.generate_content(
                                 model=config.model,
                                 contents=contents,
                                 config=review_config,
                             )
                             review_data = _response_json(review_response)
+                            failure_phase = "merge_validation"
                             merged_scenes = _merge_visual_review_items(
                                 review_data,
                                 package,
@@ -3107,6 +3164,7 @@ def run_storyboard(
                             }
                             if isinstance(stage_one.get("story_plan"), list):
                                 stage_two_response["story_plan"] = stage_one["story_plan"]
+                            failure_phase = "storyboard_validation"
                             reviewed_storyboard = _validate_storyboard(
                                 stage_two_response,
                                 allowed_photo_ids=allowed_ids,
@@ -3162,17 +3220,41 @@ def run_storyboard(
                             )
                             break
                         except Exception as exc:
-                            last_review_error = exc
                             reviewed_storyboard = None
-                            if attempt == 1:
-                                print("Krok 2 (Vision) nie powiódł się; ponawiam raz z tą samą paczką miniatur.", file=output)
-                            else:
-                                print(f"Krok 2 (Vision) zakończył się błędem po 2 próbach ({type(exc).__name__}).", file=output)
+                            reason_code = _visual_review_error_code(exc, phase=failure_phase)
+                            retry_reasons.append(reason_code)
+                            can_retry = attempt == 1 and reason_code != "api_error_4xx"
+                            if can_retry and reason_code == "max_tokens":
+                                if review_output_tokens >= _MAX_OUTPUT_TOKENS_RETRY_LIMIT:
+                                    can_retry = False
+                                else:
+                                    review_output_tokens = _next_output_token_limit(review_output_tokens)
+                                    review_config = _generate_config(
+                                        review_schema,
+                                        VISUAL_REVIEW_SYSTEM_INSTRUCTION,
+                                        review_output_tokens,
+                                        temperature=VISUAL_REVIEW_TEMPERATURE,
+                                        timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
+                                    )
+                            if can_retry:
+                                print(
+                                    f"Krok 2 (Vision) nie powiódł się ({reason_code}); ponawiam raz, "
+                                    f"limit tokenów wyjściowych: {review_output_tokens}.",
+                                    file=output,
+                                )
+                                continue
+                            print(
+                                f"Krok 2 (Vision) zakończył się błędem ({reason_code}); "
+                                f"liczba prób: {attempt}; ponowienie=nie.",
+                                file=output,
+                            )
+                            break
                 except Exception as exc:
-                    last_review_error = exc
                     reviewed_storyboard = None
                     attempts_used = 0
-                    print(f"Nie udało się przygotować Kroku 2 (Vision) ({type(exc).__name__}).", file=output)
+                    reason_code = _visual_review_error_code(exc, phase=failure_phase)
+                    retry_reasons.append(reason_code)
+                    print(f"Nie udało się przygotować Kroku 2 (Vision) ({reason_code}).", file=output)
 
                 visual_review_diagnostics["retries"] = max(0, attempts_used - 1)
                 visual_review_diagnostics["duration_s"] = round(max(0.0, time.monotonic() - visual_started), 2)
@@ -3192,9 +3274,9 @@ def run_storyboard(
                 else:
                     storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
                     visual_review_diagnostics["fallback"] = True
+                    last_reason = retry_reasons[-1] if retry_reasons else "unexpected_error"
                     visual_review_diagnostics["fallback_reason"] = (
-                        f"Krok 2 nie powiódł się po {attempts_used or 1} próbach "
-                        f"({type(last_review_error).__name__ if last_review_error else 'błąd konfiguracji'}); użyto Kroku 1"
+                        f"Krok 2 nie powiódł się po {attempts_used or 1} próbach ({last_reason}); użyto Kroku 1"
                     )
                     visual_review_diagnostics["kept_count"] = sum(
                         scene.get("scene_type", "photo") in {"photo", "video"}

@@ -35,6 +35,10 @@ from .render import crop_eligibility_and_bands
 CREATOR_STATE_SCHEMA = "creator-state-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 STYLE_THREAD_ALIAS_RE = re.compile(r"^C[0-9]{2,4}$", flags=re.ASCII)
+_VISUAL_REVIEW_RETRY_REASON_CODES = frozenset({
+    "max_tokens", "invalid_json", "empty_response", "merge_validation",
+    "storyboard_validation", "timeout", "api_error", "api_error_4xx", "unexpected_error",
+})
 _STYLE_FLOAT_METRICS = frozenset({
     "empty_caption_ratio", "caption_word_count_average", "empty_photo_caption_ratio",
 })
@@ -110,6 +114,12 @@ def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
             photo_id for photo_id in dropped[:1000]
             if isinstance(photo_id, str) and PHOTO_ID_RE.fullmatch(photo_id)
         ))
+    retry_reasons = value.get("retry_reasons")
+    if isinstance(retry_reasons, list):
+        cleaned["retry_reasons"] = [
+            reason for reason in retry_reasons[:10]
+            if isinstance(reason, str) and reason in _VISUAL_REVIEW_RETRY_REASON_CODES
+        ]
     for key in ("thumbnails_kb", "duration_s"):
         metric = value.get(key)
         if isinstance(metric, bool) or not isinstance(metric, (int, float)):
