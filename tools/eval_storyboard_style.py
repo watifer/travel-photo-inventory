@@ -20,6 +20,8 @@ from photo_inventory.ai.style_metrics import (
     vision_notes_stem_overlap_average,
 )
 
+# ``METRIC_NAMES`` are always recomputed from scenes by compute_style_metrics;
+# this also backfills new heuristics when evaluating older saved storyboards.
 EVALUATOR_METRIC_NAMES = (*METRIC_NAMES, "vision_notes_stem_overlap_average")
 
 

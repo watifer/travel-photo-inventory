@@ -75,6 +75,48 @@ class EvaluateStoryboardStyleCliTests(unittest.TestCase):
             self.assertIsNone(report["group_averages"]["C"]["metrics"]["vision_notes_stem_overlap_average"])
             self.assertEqual({path: _sha256(path) for path in before}, before)
 
+    def test_new_openers_are_recomputed_for_legacy_storyboards_and_averaged(self):
+        with tempfile.TemporaryDirectory(prefix="legacy-style-eval-") as temporary:
+            root = Path(temporary)
+            no_saved_metrics = root / "no-style-metrics"
+            stale_metrics = root / "old-style-metrics"
+            first_path = _write_storyboard(no_saved_metrics, [
+                {"scene_type": "photo", "photo_id": "p1", "caption": "Zwiedzamy hotel."},
+                {"scene_type": "photo", "photo_id": "p2", "caption": "Brzeg zostaje z nami."},
+                {"scene_type": "photo", "photo_id": "p3", "caption": "  "},
+                {"scene_type": "video", "photo_id": "v1", "caption": "Mamy widok."},
+            ])
+            second_path = _write_storyboard(stale_metrics, [
+                {"scene_type": "photo", "photo_id": "p3", "caption": "Wybraliśmy różową terenówkę."},
+            ], saved_metrics={"media_scene_count": 999, "caption_word_count_total": 999})
+
+            completed = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--label", f"legacy={first_path}",
+                    "--label", f"legacy={second_path}",
+                ],
+                cwd=ROOT,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = json.loads(completed.stdout)
+            first_metrics = report["projects"][0]["metrics"]
+            second_metrics = report["projects"][1]["metrics"]
+            self.assertEqual(first_metrics["first_person_plural_opener_count"], 1)
+            self.assertEqual(first_metrics["first_person_plural_opener_ratio"], 0.5)
+            self.assertEqual(second_metrics["first_person_plural_opener_count"], 1)
+            self.assertEqual(second_metrics["first_person_plural_opener_ratio"], 1.0)
+            group_metrics = report["group_averages"]["legacy"]["metrics"]
+            self.assertEqual(group_metrics["first_person_plural_opener_count"], 1.0)
+            self.assertEqual(group_metrics["first_person_plural_opener_ratio"], 0.75)
+            self.assertNotEqual(first_metrics["media_scene_count"], 999)
+            self.assertNotEqual(second_metrics["caption_word_count_total"], 999)
+
     def test_vision_notes_overlap_is_optional_recomputed_and_read_only(self):
         with tempfile.TemporaryDirectory(prefix="notes-overlap-") as temporary:
             root = Path(temporary)
