@@ -10,6 +10,7 @@ from PIL import Image
 
 from photo_inventory.ai.client import AiError
 from photo_inventory.ai.config import load_ai_config, load_storyboard_style_examples
+from photo_inventory.ai.pipeline import VISUAL_REVIEW_ANSWERS_MAX_CHARS, VISUAL_REVIEW_FACTS_MAX_CHARS
 from photo_inventory.ai.style_metrics import CATALOG_PHRASES, caption_stems
 from photo_inventory.ai.visual_review import (
     _encode_thumbnail_jpeg,
@@ -51,6 +52,10 @@ class StoryboardVisualConfigurationTests(unittest.TestCase):
         self.assertEqual(config.storyboard_visual_max_candidates, 40)
         self.assertEqual(config.storyboard_visual_thumbnail_px, 512)
         self.assertEqual(config.storyboard_oversample_extra, 6)
+
+    def test_visual_review_prompt_input_limits_are_named_and_explicit(self):
+        self.assertEqual(VISUAL_REVIEW_FACTS_MAX_CHARS, 8000)
+        self.assertEqual(VISUAL_REVIEW_ANSWERS_MAX_CHARS, 1200)
 
     def test_visual_review_boolean_requires_a_yaml_boolean(self):
         for invalid in ("storyboard_visual_review: 1\n", "storyboard_visual_review: 'true'\n"):

@@ -1520,6 +1520,8 @@ class CreatorWebTests(unittest.TestCase):
         cleaned = _clean_visual_review_diagnostics({
             "enabled": True, "used": True, "fallback": False,
             "duration_s": 10 ** 400,
+            "facts_truncated": True,
+            "answers_truncated": False,
             "retry_reasons": ["api_error_4xx", "timeout", "Authorization: secret", 17],
             "story_threads": [
                 {"theme": "woda i kamienie", "aliases": ["C01", "C02", "C01"]},
@@ -1538,6 +1540,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(cleaned["story_threads"], [{"theme": "woda i kamienie", "aliases": ["C01", "C02"]}])
         self.assertEqual(cleaned["style_metrics"], {"empty_caption_count": 2, "empty_caption_ratio": 0.4})
         self.assertEqual(cleaned["retry_reasons"], ["api_error_4xx", "timeout"])
+        self.assertTrue(cleaned["facts_truncated"])
+        self.assertFalse(cleaned["answers_truncated"])
         self.assertNotIn("duration_s", cleaned)
 
     def test_concept_cards_render_beats_safely_and_legacy_without_beats(self):

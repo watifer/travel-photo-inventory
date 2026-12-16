@@ -97,6 +97,9 @@ def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
     if any(not isinstance(value.get(key), bool) for key in flags):
         return None
     cleaned: dict[str, Any] = {key: value[key] for key in flags}
+    for key in ("facts_truncated", "answers_truncated"):
+        if isinstance(value.get(key), bool):
+            cleaned[key] = value[key]
     reason = value.get("fallback_reason")
     if reason is None:
         cleaned["fallback_reason"] = None

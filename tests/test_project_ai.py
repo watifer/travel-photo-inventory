@@ -27,6 +27,8 @@ from photo_inventory.ai.pipeline import (
     NARRATION_STYLE_RULES,
     STORYBOARD_SYSTEM_INSTRUCTION,
     STORYBOARD_SCHEMA,
+    VISUAL_REVIEW_ANSWERS_MAX_CHARS,
+    VISUAL_REVIEW_FACTS_MAX_CHARS,
     VISUAL_REVIEW_SYSTEM_INSTRUCTION,
     VISION_NOTES_SCHEMA,
     AiInvalidJsonError,
@@ -1371,7 +1373,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(len(client.models.calls), 2)
         self.assertFalse((self.project / "storyboard.json").exists())
 
-    def _run_step_two_responses(self, responses):
+    def _run_step_two_responses(self, responses, *, answers=None):
         ids = self.write_project(5, with_vision_notes=True)
         config = self._write_visual_review_config(extra=2)
         stage_one = self._stage_one_visual_story(ids)
@@ -1389,7 +1391,7 @@ class AiPipelineTests(unittest.TestCase):
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
             result = run_storyboard(
                 "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
-                min_scenes=2, max_scenes=3, execute=True, client=client, stream=output,
+                min_scenes=2, max_scenes=3, answers=answers, execute=True, client=client, stream=output,
             )
         return result, client, output.getvalue()
 
@@ -1399,6 +1401,56 @@ class AiPipelineTests(unittest.TestCase):
             {"alias": "C01", "caption": "Pierwszy kadr prowadzi do historii."},
             {"alias": "C03", "caption": "Drugi kadr dopowiada szczegół."},
         ]}))
+
+    def _write_overlong_visual_review_inputs(self) -> Path:
+        facts = self.facts.read_text(encoding="utf-8")
+        facts += "F" * (VISUAL_REVIEW_FACTS_MAX_CHARS + 1 - len(facts))
+        self.facts.write_text(facts, encoding="utf-8")
+        answers = self.root / "answers.md"
+        answers.write_text("A" * (VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1), encoding="utf-8")
+        return answers
+
+    def test_visual_review_truncates_inputs_and_reports_original_lengths_and_limits(self):
+        answers = self._write_overlong_visual_review_inputs()
+        result, client, output = self._run_step_two_responses(
+            [self._valid_step_two_response()], answers=answers,
+        )
+        step_two_call = next(call for call in client.models.calls if not isinstance(call["contents"], str))
+        context_parts = [part.text for part in step_two_call["contents"] if isinstance(getattr(part, "text", None), str)]
+        context_payload = json.loads(context_parts[0].rsplit("\n", 1)[-1])
+        self.assertEqual(len(context_payload["facts_md"]), VISUAL_REVIEW_FACTS_MAX_CHARS)
+        self.assertEqual(len(context_payload["answers_to_questions"]), VISUAL_REVIEW_ANSWERS_MAX_CHARS)
+        diagnostics = result["visual_review"]
+        self.assertTrue(diagnostics["facts_truncated"])
+        self.assertTrue(diagnostics["answers_truncated"])
+        self.assertIn(
+            f"facts_md ma {VISUAL_REVIEW_FACTS_MAX_CHARS + 1} znaków; limit Kroku 2 wynosi {VISUAL_REVIEW_FACTS_MAX_CHARS} znaków",
+            output,
+        )
+        self.assertIn(
+            f"odpowiedzi mają {VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1} znaków; limit Kroku 2 wynosi {VISUAL_REVIEW_ANSWERS_MAX_CHARS} znaków",
+            output,
+        )
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved["visual_review"]["facts_truncated"])
+        self.assertTrue(saved["visual_review"]["answers_truncated"])
+
+    def test_visual_review_truncation_flags_and_warnings_survive_fallback(self):
+        answers = self._write_overlong_visual_review_inputs()
+        result, _client, output = self._run_step_two_responses([
+            RuntimeError("PRIVATE-STEP-TWO-ERROR"), RuntimeError("PRIVATE-STEP-TWO-ERROR"),
+        ], answers=answers)
+        diagnostics = result["visual_review"]
+        self.assertTrue(diagnostics["fallback"])
+        self.assertTrue(diagnostics["facts_truncated"])
+        self.assertTrue(diagnostics["answers_truncated"])
+        self.assertEqual(diagnostics["retry_reasons"], ["unexpected_error", "unexpected_error"])
+        self.assertEqual(output.count("Ostrzeżenie: facts_md"), 1)
+        self.assertEqual(output.count("Ostrzeżenie: odpowiedzi"), 1)
+        self.assertNotIn("PRIVATE-STEP-TWO-ERROR", output)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved["visual_review"]["facts_truncated"])
+        self.assertTrue(saved["visual_review"]["answers_truncated"])
 
     def test_visual_review_invalid_json_retries_with_same_config_and_persists_safe_code(self):
         result, client, output = self._run_step_two_responses([
@@ -1632,18 +1684,23 @@ class AiPipelineTests(unittest.TestCase):
             thumbnail_count=2, thumbnails_bytes=len(image_candidate.image_bytes) + len(muted_video_candidate.image_bytes),
             candidates_without_preview=1,
         )
+        facts_text = "F" * (VISUAL_REVIEW_FACTS_MAX_CHARS + 1)
+        answers_text = "A" * (VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1)
         parts = _storyboard_visual_review_contents(
-            package, facts=FilmFacts("Jawny fakt użytkownika.", frozenset(), None, None),
+            package, facts=FilmFacts(facts_text, frozenset(), None, None),
             topic="podróż", tone="rzeczowy", concept=None,
             stage_one={"title": "Wyjazd", "scenes": [
                 image_candidate.scene, no_preview_candidate.scene, muted_video_candidate.scene,
             ]},
-            answers="", ordering_mode="auto", focus_person=None, narrator_mode="auto",
+            answers=answers_text, ordering_mode="auto", focus_person=None, narrator_mode="auto",
             narrator_voice="we", participants=None, pace="standard", narration_mode="voiceover",
             min_scenes=1, max_scenes=2, style_examples=[],
         )
         text_parts = [part.text for part in parts if isinstance(getattr(part, "text", None), str)]
         full_text = "\n".join(text_parts)
+        context_payload = json.loads(text_parts[0].rsplit("\n", 1)[-1])
+        self.assertEqual(len(context_payload["facts_md"]), VISUAL_REVIEW_FACTS_MAX_CHARS)
+        self.assertEqual(len(context_payload["answers_to_questions"]), VISUAL_REVIEW_ANSWERS_MAX_CHARS)
         self.assertNotIn("PRIVATE_STEP_ONE_WORKING_CAPTION", full_text)
         self.assertNotIn("PRIVATE_SECOND_STEP_ONE_CAPTION", full_text)
         self.assertNotIn("PRIVATE_JPEG_VISION_NOTES", full_text)
@@ -1806,6 +1863,10 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(diagnostics["used"])
         self.assertFalse(diagnostics["fallback"])
         self.assertEqual(diagnostics["retries"], 0, "missing silent is a valid tolerant Step 2 response")
+        self.assertFalse(diagnostics["facts_truncated"])
+        self.assertFalse(diagnostics["answers_truncated"])
+        self.assertNotIn("Ostrzeżenie: facts_md", output.getvalue())
+        self.assertNotIn("Ostrzeżenie: odpowiedzi", output.getvalue())
         self.assertEqual(diagnostics["story_threads"], [{"theme": "cień i światło", "aliases": ["C01", "C04"]}])
         self.assertEqual(diagnostics["candidates_count"], 5)
         self.assertEqual(diagnostics["thumbnail_count"], 5)
@@ -1924,6 +1985,8 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(result["visual_review"]["fallback"])
         self.assertEqual(result["visual_review"]["retries"], 1)
         self.assertEqual(result["visual_review"]["retry_reasons"], ["merge_validation", "merge_validation"])
+        self.assertFalse(result["visual_review"]["facts_truncated"])
+        self.assertFalse(result["visual_review"]["answers_truncated"])
         self.assertEqual(result["scene_count"], 3)
         self.assertEqual(result["visual_review"]["style_metrics"], result["style_metrics"])
         self.assertEqual(result["style_metrics"]["media_scene_count"], 3)
