@@ -27,9 +27,14 @@ from photo_inventory.ai.pipeline import (
     NARRATION_STYLE_RULES,
     STORYBOARD_SYSTEM_INSTRUCTION,
     STORYBOARD_SCHEMA,
+    VISUAL_REVIEW_ANSWERS_MAX_CHARS,
+    VISUAL_REVIEW_FACTS_MAX_CHARS,
     VISUAL_REVIEW_SYSTEM_INSTRUCTION,
     VISION_NOTES_SCHEMA,
+    AiInvalidJsonError,
     FilmFacts,
+    _response_finish_reason,
+    _response_json,
     filter_creator_models,
     _story_prompt,
     _sort_chronological_scenes,
@@ -1197,6 +1202,370 @@ class AiPipelineTests(unittest.TestCase):
             "scenes": scenes,
         }
 
+    def _write_stage_one_retry_config(self, output_tokens: int) -> None:
+        self.config.write_text(
+            "model: models/main-flash\n"
+            f"storyboard_max_output_tokens: {output_tokens}\n"
+            "storyboard_visual_review: false\n"
+            "max_retries: 0\n",
+            encoding="utf-8",
+        )
+
+    def test_response_json_keeps_exact_legacy_messages_and_identifies_max_tokens(self):
+        from google.genai import types
+
+        self.assertTrue(issubclass(AiInvalidJsonError, AiError))
+        for reason in (
+            types.FinishReason.MAX_TOKENS,
+            "MAX_TOKENS",
+            "FinishReason.MAX_TOKENS",
+            "models.FinishReason.MAX_TOKENS",
+        ):
+            with self.subTest(finish_reason=reason):
+                self.assertEqual(
+                    _response_finish_reason(SimpleNamespace(candidates=[SimpleNamespace(finish_reason=reason)])),
+                    "MAX_TOKENS",
+                )
+        for response in (
+            SimpleNamespace(),
+            SimpleNamespace(candidates=[]),
+            SimpleNamespace(candidates=[SimpleNamespace()]),
+            SimpleNamespace(candidates=None),
+        ):
+            with self.subTest(response=response):
+                self.assertIsNone(_response_finish_reason(response))
+
+        max_reason = SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)
+        for response in (
+            SimpleNamespace(text="", candidates=[max_reason]),
+            SimpleNamespace(text="{", candidates=[max_reason]),
+        ):
+            with self.subTest(response=response):
+                with self.assertRaises(AiInvalidJsonError) as raised:
+                    _response_json(response)
+                self.assertEqual(raised.exception.reason_code, "max_tokens")
+                self.assertTrue(raised.exception.truncated)
+                self.assertIn("limit tokenów wyjściowych", str(raised.exception))
+
+        legacy_cases = (
+            (SimpleNamespace(text="  ", candidates=[]), "empty_response", "Gemini nie zwrócił treści JSON; wynik nie został zapisany."),
+            (SimpleNamespace(text="{", candidates=[]), "invalid_json", "Gemini zwrócił nieprawidłowy JSON; wynik nie został zapisany."),
+            (SimpleNamespace(text="[]"), "invalid_json", "Odpowiedź Gemini musi być obiektem JSON."),
+        )
+        for response, reason_code, message in legacy_cases:
+            with self.subTest(reason_code=reason_code):
+                with self.assertRaises(AiInvalidJsonError) as raised:
+                    _response_json(response)
+                self.assertIsInstance(raised.exception, AiError)
+                self.assertEqual(raised.exception.reason_code, reason_code)
+                self.assertFalse(raised.exception.truncated)
+                self.assertEqual(str(raised.exception), message)
+
+    def _run_stage_one_retry_case(self, responses, *, output_tokens: int = 16384):
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(output_tokens)
+        payloads = [json.dumps(item) if isinstance(item, dict) else item for item in responses]
+
+        def generate(_kwargs, call_number):
+            response = payloads[call_number - 1]
+            if isinstance(response, BaseException):
+                raise response
+            if isinstance(response, str):
+                return SimpleNamespace(text=response)
+            return response
+
+        client = FakeClient(generate)
+        generated_configs = []
+
+        def make_config(_schema, _instruction, max_output_tokens, **_kwargs):
+            result = SimpleNamespace(max_output_tokens=max_output_tokens)
+            generated_configs.append(result)
+            return result
+
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline._generate_config", side_effect=make_config,
+        ):
+            result = run_storyboard(
+                "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=2, execute=True, client=client, stream=output,
+            )
+        return result, client, generated_configs, output.getvalue()
+
+    def test_storyboard_stage_one_retries_max_tokens_with_fresh_larger_config(self):
+        from google.genai import types
+
+        first = SimpleNamespace(text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)])
+        valid = self._stage_one_visual_story(self.write_project(2, with_vision_notes=True))
+        result, client, configs, output = self._run_stage_one_retry_case([first, valid])
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertEqual([item.max_output_tokens for item in configs], [16384, 32768])
+        self.assertIsNot(configs[0], configs[1])
+        self.assertEqual(client.models.calls[0]["config"].max_output_tokens, 16384)
+        self.assertIn("max_tokens", output)
+        self.assertIn("32768", output)
+        self.assertEqual(result["scene_count"], 2)
+
+    def test_storyboard_stage_one_at_token_ceiling_does_not_retry_or_save(self):
+        from google.genai import types
+
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(32768)
+        truncated = SimpleNamespace(text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)])
+        client = FakeClient(lambda _kwargs, _call: truncated)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiInvalidJsonError) as raised:
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(raised.exception.reason_code, "max_tokens")
+        self.assertIn("zwiększyłoby koszt", str(raised.exception))
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+    def test_storyboard_stage_one_retries_plain_invalid_json_with_same_limit(self):
+        valid = json.dumps(self._stage_one_visual_story(self.write_project(2, with_vision_notes=True)))
+        result, client, configs, output = self._run_stage_one_retry_case(["{", valid])
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertEqual([item.max_output_tokens for item in configs], [16384])
+        self.assertIs(client.models.calls[0]["config"], client.models.calls[1]["config"])
+        self.assertIn("invalid_json", output)
+        self.assertIn("16384", output)
+        self.assertEqual(result["scene_count"], 2)
+
+    def test_storyboard_stage_one_does_not_retry_validation_or_general_ai_errors(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        invalid_story = json.dumps({"title": "Bad", "scenes": []})
+        client = FakeClient(lambda _kwargs, _call: SimpleNamespace(text=invalid_story))
+        self._write_stage_one_retry_config(16384)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+        client = FakeClient(lambda _kwargs, _call: (_ for _ in ()).throw(RuntimeError("synthetic failure")))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError):
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertEqual(len(client.models.calls), 1)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+    def test_storyboard_stage_one_two_invalid_responses_raise_without_saving(self):
+        ids = self.write_project(2, with_vision_notes=True)
+        self._write_stage_one_retry_config(16384)
+        client = FakeClient(lambda _kwargs, call: SimpleNamespace(text="{" if call == 1 else ""))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            with self.assertRaises(AiError) as raised:
+                run_storyboard(
+                    "test-project", config_path=self.config, facts_path=self.facts, project_dir=self.project,
+                    min_scenes=2, max_scenes=2, execute=True, client=client, stream=io.StringIO(),
+                )
+        self.assertIsInstance(raised.exception, AiInvalidJsonError)
+        self.assertEqual(len(client.models.calls), 2)
+        self.assertFalse((self.project / "storyboard.json").exists())
+
+    def _run_step_two_responses(self, responses, *, answers=None):
+        ids = self.write_project(5, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+
+        def generate(kwargs, call_number):
+            if isinstance(kwargs["contents"], str):
+                return SimpleNamespace(text=json.dumps(stage_one))
+            response = responses[call_number - 2]
+            if isinstance(response, BaseException):
+                raise response
+            return response
+
+        client = FakeClient(generate)
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, answers=answers, execute=True, client=client, stream=output,
+            )
+        return result, client, output.getvalue()
+
+    @staticmethod
+    def _valid_step_two_response():
+        return SimpleNamespace(text=json.dumps({"scenes": [
+            {"alias": "C01", "caption": "Pierwszy kadr prowadzi do historii."},
+            {"alias": "C03", "caption": "Drugi kadr dopowiada szczegół."},
+        ]}))
+
+    def _write_overlong_visual_review_inputs(self) -> Path:
+        facts = self.facts.read_text(encoding="utf-8")
+        facts += "F" * (VISUAL_REVIEW_FACTS_MAX_CHARS + 1 - len(facts))
+        self.facts.write_text(facts, encoding="utf-8")
+        answers = self.root / "answers.md"
+        answers.write_text("A" * (VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1), encoding="utf-8")
+        return answers
+
+    def test_visual_review_truncates_inputs_and_reports_original_lengths_and_limits(self):
+        answers = self._write_overlong_visual_review_inputs()
+        result, client, output = self._run_step_two_responses(
+            [self._valid_step_two_response()], answers=answers,
+        )
+        step_two_call = next(call for call in client.models.calls if not isinstance(call["contents"], str))
+        context_parts = [part.text for part in step_two_call["contents"] if isinstance(getattr(part, "text", None), str)]
+        context_payload = json.loads(context_parts[0].rsplit("\n", 1)[-1])
+        self.assertEqual(len(context_payload["facts_md"]), VISUAL_REVIEW_FACTS_MAX_CHARS)
+        self.assertEqual(len(context_payload["answers_to_questions"]), VISUAL_REVIEW_ANSWERS_MAX_CHARS)
+        diagnostics = result["visual_review"]
+        self.assertTrue(diagnostics["facts_truncated"])
+        self.assertTrue(diagnostics["answers_truncated"])
+        self.assertIn(
+            f"facts_md ma {VISUAL_REVIEW_FACTS_MAX_CHARS + 1} znaków; limit Kroku 2 wynosi {VISUAL_REVIEW_FACTS_MAX_CHARS} znaków",
+            output,
+        )
+        self.assertIn(
+            f"odpowiedzi mają {VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1} znaków; limit Kroku 2 wynosi {VISUAL_REVIEW_ANSWERS_MAX_CHARS} znaków",
+            output,
+        )
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved["visual_review"]["facts_truncated"])
+        self.assertTrue(saved["visual_review"]["answers_truncated"])
+
+    def test_visual_review_truncation_flags_and_warnings_survive_fallback(self):
+        answers = self._write_overlong_visual_review_inputs()
+        result, _client, output = self._run_step_two_responses([
+            RuntimeError("PRIVATE-STEP-TWO-ERROR"), RuntimeError("PRIVATE-STEP-TWO-ERROR"),
+        ], answers=answers)
+        diagnostics = result["visual_review"]
+        self.assertTrue(diagnostics["fallback"])
+        self.assertTrue(diagnostics["facts_truncated"])
+        self.assertTrue(diagnostics["answers_truncated"])
+        self.assertEqual(diagnostics["retry_reasons"], ["unexpected_error", "unexpected_error"])
+        self.assertEqual(output.count("Ostrzeżenie: facts_md"), 1)
+        self.assertEqual(output.count("Ostrzeżenie: odpowiedzi"), 1)
+        self.assertNotIn("PRIVATE-STEP-TWO-ERROR", output)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertTrue(saved["visual_review"]["facts_truncated"])
+        self.assertTrue(saved["visual_review"]["answers_truncated"])
+
+    def test_visual_review_invalid_json_retries_with_same_config_and_persists_safe_code(self):
+        result, client, output = self._run_step_two_responses([
+            SimpleNamespace(text="{"), self._valid_step_two_response(),
+        ])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 2)
+        self.assertIs(step_two_calls[0]["config"], step_two_calls[1]["config"])
+        self.assertTrue(result["visual_review"]["used"])
+        self.assertFalse(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["invalid_json"])
+        self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertIn("invalid_json", output)
+
+    def test_visual_review_max_tokens_retries_with_fresh_larger_config_and_retains_code(self):
+        from google.genai import types
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        truncated = SimpleNamespace(
+            text="", candidates=[SimpleNamespace(finish_reason=types.FinishReason.MAX_TOKENS)],
+        )
+        response = self._valid_step_two_response()
+        generated_configs = []
+        original_generate_config = pipeline_module._generate_config
+
+        def capture_config(*args, **kwargs):
+            result = original_generate_config(*args, **kwargs)
+            generated_configs.append(result)
+            return result
+
+        with patch("photo_inventory.ai.pipeline._generate_config", side_effect=capture_config):
+            result, client, output = self._run_step_two_responses([truncated, response])
+
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual([call["config"].max_output_tokens for call in step_two_calls], [8192, 24576])
+        self.assertIsNot(step_two_calls[0]["config"], step_two_calls[1]["config"])
+        self.assertEqual([item.max_output_tokens for item in generated_configs[-2:]], [8192, 24576])
+        self.assertTrue(result["visual_review"]["used"])
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["max_tokens"])
+        self.assertEqual(result["api_calls"], 3)
+        self.assertIn("24576", output)
+
+    def test_visual_review_max_tokens_at_ceiling_falls_back_without_retry(self):
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        truncated = SimpleNamespace(
+            text="", candidates=[SimpleNamespace(finish_reason="FinishReason.MAX_TOKENS")],
+        )
+        with patch.object(pipeline_module, "VISUAL_REVIEW_MAX_OUTPUT_TOKENS", 32768):
+            result, client, output = self._run_step_two_responses([truncated])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 1)
+        self.assertEqual(step_two_calls[0]["config"].max_output_tokens, 32768)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 0)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["max_tokens"])
+        self.assertIn("max_tokens", output)
+
+    def test_visual_review_does_not_retry_sdk_4xx_and_never_logs_exception_text(self):
+        from google.genai import errors as genai_errors
+
+        secret = "PRIVATE-ERROR-DETAILS"
+        failure = genai_errors.ClientError(403, {"error": {"message": secret}})
+        result, client, output = self._run_step_two_responses([failure])
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 1)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 0)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["api_error_4xx"])
+        self.assertIn("api_error_4xx", result["visual_review"]["fallback_reason"])
+        self.assertNotIn(secret, result["visual_review"]["fallback_reason"])
+        self.assertNotIn(secret, output)
+        saved = json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))
+        self.assertNotIn(secret, json.dumps(saved))
+
+    def test_visual_review_timeout_and_unexpected_errors_use_safe_fallback_codes(self):
+        failures = [TimeoutError("PRIVATE-TIMEOUT-DETAILS"), RuntimeError("PRIVATE-RUNTIME-DETAILS")]
+        result, client, output = self._run_step_two_responses(failures)
+        step_two_calls = [call for call in client.models.calls if not isinstance(call["contents"], str)]
+        self.assertEqual(len(step_two_calls), 2)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["timeout", "unexpected_error"])
+        self.assertIn("unexpected_error", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-", output)
+
+    def test_visual_review_storyboard_validation_uses_safe_retry_reasons(self):
+        import photo_inventory.ai.pipeline as pipeline_module
+
+        original_validate = pipeline_module._validate_storyboard
+        validation_calls = 0
+
+        def reject_step_two(*args, **kwargs):
+            nonlocal validation_calls
+            validation_calls += 1
+            if validation_calls > 1:
+                raise AiError("PRIVATE-VALIDATION-DETAILS")
+            return original_validate(*args, **kwargs)
+
+        with patch("photo_inventory.ai.pipeline._validate_storyboard", side_effect=reject_step_two):
+            result, client, output = self._run_step_two_responses([
+                self._valid_step_two_response(), self._valid_step_two_response(),
+            ])
+        self.assertEqual(validation_calls, 3)
+        self.assertEqual(len(client.models.calls), 3)
+        self.assertTrue(result["visual_review"]["fallback"])
+        self.assertEqual(
+            result["visual_review"]["retry_reasons"],
+            ["storyboard_validation", "storyboard_validation"],
+        )
+        self.assertNotIn("PRIVATE-VALIDATION-DETAILS", result["visual_review"]["fallback_reason"])
+        self.assertNotIn("PRIVATE-VALIDATION-DETAILS", output)
+
     def test_visual_review_silent_caption_matrix_and_step_two_item_validation(self):
         specifications = [
             ("C01", "000000000001", "photo"),
@@ -1315,18 +1684,23 @@ class AiPipelineTests(unittest.TestCase):
             thumbnail_count=2, thumbnails_bytes=len(image_candidate.image_bytes) + len(muted_video_candidate.image_bytes),
             candidates_without_preview=1,
         )
+        facts_text = "F" * (VISUAL_REVIEW_FACTS_MAX_CHARS + 1)
+        answers_text = "A" * (VISUAL_REVIEW_ANSWERS_MAX_CHARS + 1)
         parts = _storyboard_visual_review_contents(
-            package, facts=FilmFacts("Jawny fakt użytkownika.", frozenset(), None, None),
+            package, facts=FilmFacts(facts_text, frozenset(), None, None),
             topic="podróż", tone="rzeczowy", concept=None,
             stage_one={"title": "Wyjazd", "scenes": [
                 image_candidate.scene, no_preview_candidate.scene, muted_video_candidate.scene,
             ]},
-            answers="", ordering_mode="auto", focus_person=None, narrator_mode="auto",
+            answers=answers_text, ordering_mode="auto", focus_person=None, narrator_mode="auto",
             narrator_voice="we", participants=None, pace="standard", narration_mode="voiceover",
             min_scenes=1, max_scenes=2, style_examples=[],
         )
         text_parts = [part.text for part in parts if isinstance(getattr(part, "text", None), str)]
         full_text = "\n".join(text_parts)
+        context_payload = json.loads(text_parts[0].rsplit("\n", 1)[-1])
+        self.assertEqual(len(context_payload["facts_md"]), VISUAL_REVIEW_FACTS_MAX_CHARS)
+        self.assertEqual(len(context_payload["answers_to_questions"]), VISUAL_REVIEW_ANSWERS_MAX_CHARS)
         self.assertNotIn("PRIVATE_STEP_ONE_WORKING_CAPTION", full_text)
         self.assertNotIn("PRIVATE_SECOND_STEP_ONE_CAPTION", full_text)
         self.assertNotIn("PRIVATE_JPEG_VISION_NOTES", full_text)
@@ -1334,7 +1708,12 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("SHORT_NO_PREVIEW_NOTE_ONLY", full_text)
         self.assertIn("[C03]", full_text)
         self.assertIn("medium=video audio=muted", full_text)
-        self.assertIn("facts_md wprost podaje fakt", full_text)
+        self.assertIn(
+            "Jeśli video jest oznaczone jako ciche/wyciszone (audio=muted), a facts_md wprost podaje fakt "
+            "dotyczący zdarzenia w klipie, przenieś wyłącznie ten jawny fakt jako pełne, domknięte zdanie "
+            "do jednego bezpośrednio sąsiadującego wybranego photo.",
+            full_text,
+        )
         self.assertIn("nie używaj vision_notes jako źródła tego faktu", full_text)
         image_parts = [part for part in parts if getattr(part, "inline_data", None) is not None]
         self.assertEqual(len(image_parts), 2)
@@ -1484,6 +1863,10 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(diagnostics["used"])
         self.assertFalse(diagnostics["fallback"])
         self.assertEqual(diagnostics["retries"], 0, "missing silent is a valid tolerant Step 2 response")
+        self.assertFalse(diagnostics["facts_truncated"])
+        self.assertFalse(diagnostics["answers_truncated"])
+        self.assertNotIn("Ostrzeżenie: facts_md", output.getvalue())
+        self.assertNotIn("Ostrzeżenie: odpowiedzi", output.getvalue())
         self.assertEqual(diagnostics["story_threads"], [{"theme": "cień i światło", "aliases": ["C01", "C04"]}])
         self.assertEqual(diagnostics["candidates_count"], 5)
         self.assertEqual(diagnostics["thumbnail_count"], 5)
@@ -1601,6 +1984,9 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["api_calls"], 3)
         self.assertTrue(result["visual_review"]["fallback"])
         self.assertEqual(result["visual_review"]["retries"], 1)
+        self.assertEqual(result["visual_review"]["retry_reasons"], ["merge_validation", "merge_validation"])
+        self.assertFalse(result["visual_review"]["facts_truncated"])
+        self.assertFalse(result["visual_review"]["answers_truncated"])
         self.assertEqual(result["scene_count"], 3)
         self.assertEqual(result["visual_review"]["style_metrics"], result["style_metrics"])
         self.assertEqual(result["style_metrics"]["media_scene_count"], 3)
