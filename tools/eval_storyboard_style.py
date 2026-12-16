@@ -15,6 +15,7 @@ if str(_REPOSITORY_ROOT) not in sys.path:
 
 from photo_inventory.ai.style_metrics import (
     METRIC_NAMES,
+    caption_stems,
     compute_style_metrics,
     vision_notes_stem_overlap_average,
 )
@@ -93,6 +94,7 @@ def evaluate_labels(label_specs: list[str]) -> dict[str, Any]:
         metrics["vision_notes_stem_overlap_average"] = vision_notes_stem_overlap_average(
             storyboard,
             _read_vision_notes_by_photo_id(source_path),
+            stemmer=caption_stems,
         )
         projects.append({
             "label": label,

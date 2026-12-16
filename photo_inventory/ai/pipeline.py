@@ -2004,6 +2004,7 @@ def _visual_review_response_schema(
             },
             "scenes": {
                 "type": "array",
+                "minItems": min_items,
                 "maxItems": max_items,
                 "items": {
                     "type": "object",
@@ -2141,27 +2142,34 @@ def _storyboard_visual_review_contents(
         "Nie identyfikuj ludzi po wyglądzie. Nie układaj nazw w spis ani nie wymieniaj po kolei wszystkich elementów: wybierz jedną "
         "relację, formę albo zmianę widoczną w ujęciu. Zmieniaj początki i składnię sąsiednich podpisów; przeplataj różne konstrukcje "
         "zdań i unikaj powielania tej samej formuły. Zakończ caption konkretnym, potwierdzonym obiektem, kształtem albo skutkiem, "
-        "nie ogólnym komentarzem. Każdy caption photo ma być pełną, samodzielną myślą; nie zapowiadaj późniejszej sceny "
-        "ani nie zostawiaj odwołania bez kontekstu. Dla kandydatów z miniaturą JPEG korzystaj z obrazu i jawnych faktów; nie masz ich "
+        "nie ogólnym komentarzem. Nie otwieraj kolejnych podpisów powtarzalnym znacznikiem pory dnia ani dnia tygodnia, chyba że "
+        "faktycznie wprowadzasz zmianę etapu podróży. Ostatnią scenę zdjęciową zakończ konkretnym obrazem, detalem lub faktem "
+        "z notatek, bez ogólnego podsumowania dnia, wyprawy czy wspomnień. Każdy caption photo ma być pełną, samodzielną myślą; "
+        "nie zapowiadaj późniejszej sceny ani nie zostawiaj odwołania bez kontekstu. Dla kandydatów z miniaturą JPEG korzystaj z obrazu "
+        "i jawnych faktów; nie masz ich "
         "roboczych podpisów ani vision_notes. Dla [brak podglądu] oprzyj opis widocznej treści wyłącznie na krótkich vision_notes "
         "podanych przy tym aliasie albo pomiń kandydata, jeśli notatka nie daje podstaw. Vision_notes nie potwierdzają miejsc, dat, "
         "wydarzeń, własności ani przyczyn. Przy ordering_mode=chronological zachowaj przekazaną chronologię. "
         "story_threads zawiera od zera do trzech konkretnych tematów krótkich mikro-sekwencji z 2–3 bezpośrednio sąsiadujących "
         "wybranych zdjęć. Theme ma nazywać wspólny, widoczny detal, kształt, relację lub zmianę w tych ujęciach, a nie ogólne hasło "
         "podróżnicze. Wskazuj wyłącznie aliasy wybranych photo; pomiń wątki bez czytelnej podstawy. Motyw nie jest dodatkowym "
-        "źródłem faktów. Zwróć sceny z samodzielnymi podpisami photo, także dla zdjęć wybranych do wyciszenia. "
-        "silent_aliases jest jedyną podstawową decyzją o ciszy: wpisz do tej listy wyłącznie aliasy wybranych photo, około 25–35% "
-        "zachowanych zdjęć, niezależnie od liczby scen video. Przy małej puli zaokrąglij naturalnie; nie przesuwaj celu z powodu video. "
-        "Rozłóż pauzy naturalnie, bez wyciszania pierwszego lub ostatniego photo ani dwóch sąsiadujących zdjęć. Nie wpisuj video "
-        "do silent_aliases; caption każdego video ma być pustym ciągiem. EKSPERYMENT DO RĘCZNEJ WERYFIKACJI: jeśli oznaczony "
-        "video ma audio=muted i facts_md wprost podaje fakt o widocznym tam zdarzeniu, możesz przenieść tylko ten jawny fakt "
-        "do jednego bezpośrednio sąsiadującego wybranego photo, bez dopowiadania szczegółów i bez używania vision_notes jako źródła "
-        "tego faktu. Jeśli notatka nie wiąże faktu z tym zdarzeniem albo nie ma sąsiedniego photo, pomiń transfer. "
-        "Zwróć wymagane pola story_threads, silent_aliases i scenes w tej kolejności. W scenes każdy element zawiera wyłącznie alias "
-        "i caption; alias musi pochodzić z przekazanej puli i nie może się powtarzać. Nie zwracaj plansz title_card, photo_id, pola "
-        "silent ani żadnych innych pól. Nie kopiuj sformułowań z style_examples: wykorzystuj je wyłącznie jako wzorce rytmu i różnorodności. "
-        "Pole silent we frames przykładów pokazuje pauzę w przykładzie; w odpowiedzi zbierz wszystkie wyciszone wybrane zdjęcia "
-        "wyłącznie w silent_aliases."
+        "źródłem faktów. Podpisuj photo wtedy, gdy zdjęcie wnosi konkret z notatek lub odpowiedzi, relację skali, kontrast albo "
+        "motyw wykraczający poza oczywisty widok. silent_aliases jest jedyną podstawową decyzją o ciszy: wpisz wyłącznie aliasy photo, "
+        "które zachowujesz w scenes, stanowiące około 25–35% zachowanych zdjęć niezależnie od liczby scen video. Dla każdego aliasu "
+        "z silent_aliases zwróć w scenes pusty caption: \"\". Przy małej puli zaokrąglij naturalnie; video nie zmienia celu. "
+        "W pierwszej kolejności wybieraj drugie ujęcie z pary lub serii tego samego miejsca albo chwili, także wewnątrz story_threads, "
+        "oraz samodzielny kadr widokowy. Nie wyciszaj photo niosącego kluczowy fakt z notatek lub odpowiedzi użytkownika, w tym photo "
+        "otrzymującego jawny fakt o video. Rozłóż pauzy naturalnie: nie wyciszaj pierwszego ani ostatniego photo i nie wybieraj dwóch "
+        "sąsiadujących zdjęć. Nie wpisuj video do silent_aliases; caption każdego video ma być pustym ciągiem. "
+        "Jeśli video jest oznaczone jako ciche/wyciszone (audio=muted), a facts_md wprost podaje fakt dotyczący zdarzenia "
+        "wyłącznie ten jawny fakt jako pełne, domknięte zdanie do jednego bezpośrednio sąsiadującego wybranego photo. Nie przenoś "
+        "żadnych obiektów ani szczegółów wizualnych z klipu lub innych kadrów i nie używaj vision_notes jako źródła tego faktu. "
+        "Photo, do którego przenosisz fakt, nie może znaleźć się w silent_aliases. Jeśli fakt nie jest jawny albo brakuje sąsiedniego "
+        "photo, pomiń transfer. Zwróć wymagane pola story_threads, silent_aliases i scenes w tej kolejności. W scenes każdy element "
+        "zawiera wyłącznie alias i caption; alias musi pochodzić z przekazanej puli i nie może się powtarzać. Nie zwracaj plansz "
+        "title_card, photo_id, pola silent ani żadnych innych pól. Nie kopiuj sformułowań z style_examples: wykorzystuj je wyłącznie "
+        "jako wzorce rytmu i różnorodności. Pole silent we frames przykładów pokazuje pauzę; visual_context w przykładach to wewnętrzny "
+        "opis obrazu niewidoczny dla widza. W odpowiedzi zbierz ciszę wyłącznie w silent_aliases."
     )
     parts: list[Any] = [types.Part.from_text(text=(
         instructions + "\nKontekst storyboardu (bez roboczych podpisów):\n"
@@ -2946,7 +2954,7 @@ def run_storyboard(
                 try:
                     review_schema = _visual_review_response_schema(
                         package,
-                        min_items=review_min_items,
+                        min_items=min(target_min_scenes, len(package.candidates)),
                         max_items=review_max_items,
                     )
                     review_config = _generate_config(

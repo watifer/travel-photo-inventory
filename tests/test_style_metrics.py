@@ -172,6 +172,7 @@ class StoryboardStyleMetricTests(unittest.TestCase):
 
     def test_stem_helper_is_deterministic_and_notes_overlap_uses_matching_media_only(self):
         self.assertEqual(caption_stems("Żółte, żółte łódki! 12345 x_y"), ("żółte", "łódki", "12345"))
+        self.assertEqual(caption_stems("STRAẞE"), ("straß",), "stems use lowercase, not casefold expansion")
         storyboard = {"scenes": [
             {"scene_type": "photo", "photo_id": "p1", "caption": "Czerwona walizka czeka."},
             {"scene_type": "photo", "photo_id": "p2", "caption": "Krótki opis."},

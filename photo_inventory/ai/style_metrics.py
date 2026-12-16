@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 
 METRIC_NAMES = (
@@ -174,7 +174,7 @@ def caption_stems(text: str) -> tuple[str, ...]:
     if not isinstance(text, str):
         return ()
     return tuple(dict.fromkeys(
-        word.casefold()[:5]
+        word.lower()[:5]
         for word in _words(text)
         if len(word) >= 4 and word.isalnum()
     ))
@@ -183,6 +183,8 @@ def caption_stems(text: str) -> tuple[str, ...]:
 def vision_notes_stem_overlap_average(
     storyboard: Mapping[str, Any],
     vision_notes_by_photo_id: Mapping[str, str],
+    *,
+    stemmer: Callable[[str], tuple[str, ...]] = caption_stems,
 ) -> float | None:
     """Average the share of caption stems found in the matching visual notes."""
     raw_scenes = storyboard.get("scenes", []) if isinstance(storyboard, Mapping) else []
@@ -196,8 +198,8 @@ def vision_notes_stem_overlap_average(
         notes = vision_notes_by_photo_id.get(photo_id) if isinstance(photo_id, str) else None
         if not caption or not isinstance(notes, str):
             continue
-        caption_tokens = caption_stems(caption)
-        note_tokens = set(caption_stems(notes))
+        caption_tokens = stemmer(caption)
+        note_tokens = set(stemmer(notes))
         if not caption_tokens:
             continue
         overlaps.append(len(set(caption_tokens) & note_tokens) / len(caption_tokens))

@@ -1335,7 +1335,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("[C03]", full_text)
         self.assertIn("medium=video audio=muted", full_text)
         self.assertIn("facts_md wprost podaje fakt", full_text)
-        self.assertIn("bez używania vision_notes jako źródła tego faktu", full_text)
+        self.assertIn("nie używaj vision_notes jako źródła tego faktu", full_text)
         image_parts = [part for part in parts if getattr(part, "inline_data", None) is not None]
         self.assertEqual(len(image_parts), 2)
         self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
@@ -1369,15 +1369,16 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(kwargs["model"], "main-flash", "both storyboard steps use the configured main model")
             if isinstance(contents, str):
                 self.assertIn("jawnie ustawiony zakres 4–5 scen", contents)
-                self.assertNotIn("Dachy i nabrzeże", contents, "packaged style examples are injected only in Step 2")
+                self.assertNotIn("Przesiadka przed promem", contents, "packaged style examples are injected only in Step 2")
                 return SimpleNamespace(text=json.dumps(stage_one))
             self.assertIsInstance(contents, list)
-            review_text = "\n".join(
+            part_text = [
                 part.text for part in contents if isinstance(getattr(part, "text", None), str)
-            )
+            ]
+            review_text = "\n".join(part_text)
             self.assertIn("[C01]", review_text)
             self.assertIn("[C05]", review_text)
-            self.assertIn("Dachy i nabrzeże", review_text)
+            self.assertIn("Przesiadka przed promem", review_text)
             self.assertIn("visual_context", review_text)
             self.assertIn("4–8 słów", review_text)
             self.assertIn("Nie układaj nazw w spis", review_text)
@@ -1386,33 +1387,45 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("Zakończ caption konkretnym, potwierdzonym obiektem", review_text)
             self.assertIn("Theme ma nazywać wspólny, widoczny detal", review_text)
             self.assertIn("około 25–35%", review_text)
+            self.assertIn("25–35% zachowanych zdjęć", review_text)
             self.assertIn("niezależnie od liczby scen video", review_text)
             self.assertIn("silent_aliases jest jedyną podstawową decyzją", review_text)
+            self.assertIn("z silent_aliases zwróć w scenes pusty caption", review_text)
+            self.assertIn("Nie wyciszaj photo niosącego kluczowy fakt", review_text)
+            self.assertIn("jednego bezpośrednio sąsiadującego wybranego photo", review_text)
+            self.assertIn("nie może znaleźć się w silent_aliases", review_text)
             self.assertIn("Pole silent we frames przykładów", review_text)
-            self.assertIn("EKSPERYMENT DO RĘCZNEJ WERYFIKACJI", review_text)
+            self.assertIn("visual_context w przykładach to wewnętrzny opis obrazu niewidoczny dla widza", review_text)
+            self.assertIn("Nie otwieraj kolejnych podpisów powtarzalnym znacznikiem pory dnia ani dnia tygodnia", review_text)
+            self.assertIn("Ostatnią scenę zdjęciową zakończ konkretnym obrazem, detalem lub faktem z notatek", review_text)
+            self.assertIn("Przesiadka o piątej rano; na pierwszy prom czekaliśmy prawie godzinę w mżawce.", review_text)
+            self.assertIn("Po krótkiej ulewie sprzedawcy wrócili w pięć minut", review_text)
+            self.assertNotIn("EKSPERYMENT", review_text)
             self.assertNotIn("ROBOCZY PODPIS", review_text)
             self.assertNotIn("Widać zabudowę miejską", review_text, "JPEG candidates do not receive vision_notes")
             self.assertNotIn("C:/private/photos", review_text)
             self.assertNotIn("latitude_decimal_degrees", review_text)
             config_object = kwargs["config"]
             self.assertEqual(config_object.system_instruction, VISUAL_REVIEW_SYSTEM_INSTRUCTION)
-            complete_prompt = config_object.system_instruction + "\n" + review_text
+            complete_payload = "\n".join([config_object.system_instruction, *part_text])
+            for internal_trace in ("Commit", "PR #", "EKSPERYMENT"):
+                self.assertNotIn(internal_trace.casefold(), complete_payload.casefold())
             for phrase in CATALOG_PHRASES:
-                self.assertNotIn(phrase.casefold(), complete_prompt.casefold())
+                self.assertNotIn(phrase.casefold(), complete_payload.casefold())
             for inherited_rules in (
                 NARRATION_STYLE_RULES, STORYBOARD_SYSTEM_INSTRUCTION,
                 CONCEPTS_SYSTEM_INSTRUCTION, EDIT_STYLE_OVERRIDE_RULE,
                 "--no-visual-review", "fallback",
             ):
-                self.assertNotIn(inherited_rules, complete_prompt)
+                self.assertNotIn(inherited_rules, complete_payload)
             for contradictory_rule in (
                 "10–15%", "5–12 słowach", "dłuższych niż 14 słów",
                 "Poranek w Omanie, jeszcze w miękkim świetle",
                 "przy maksymalnie 12 zdjęciach dopuść 0–1",
                 "najlepiej nie wyciszaj zdjęć",
             ):
-                self.assertNotIn(contradictory_rule, complete_prompt)
-            self.assertIn("25–35%", complete_prompt)
+                self.assertNotIn(contradictory_rule.casefold(), complete_payload.casefold())
+            self.assertIn("25–35%", complete_payload)
             image_parts = [part for part in contents if getattr(part, "inline_data", None) is not None]
             self.assertEqual(len(image_parts), 5)
             self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
@@ -1435,16 +1448,11 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(item_schema["required"], ["alias", "caption"])
             self.assertEqual(item_schema["properties"]["caption"]["minLength"], 0)
             self.assertEqual(schema["properties"]["silent_aliases"]["items"]["enum"], [f"C{i:02d}" for i in range(1, 6)])
-
-            def assert_no_positive_min_items(node):
-                if isinstance(node, dict):
-                    self.assertNotIn("minItems", node, "planning/selection arrays remain empty-capable")
-                    for value in node.values():
-                        assert_no_positive_min_items(value)
-                elif isinstance(node, list):
-                    for value in node:
-                        assert_no_positive_min_items(value)
-            assert_no_positive_min_items(schema)
+            self.assertEqual(scenes_schema["minItems"], 2)
+            self.assertEqual(scenes_schema["maxItems"], 3)
+            self.assertNotIn("minItems", thread_schema)
+            self.assertNotIn("minItems", thread_item_schema["properties"]["aliases"])
+            self.assertNotIn("minItems", schema["properties"]["silent_aliases"])
             self.assertEqual(kwargs["config"].temperature, 0.2)
             self.assertEqual(kwargs["config"].max_output_tokens, 8192)
             self.assertEqual(kwargs["config"].http_options.timeout, 120_000)
@@ -1500,6 +1508,45 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(saved["scenes"][1]["uncertain"], "Step 2 must not erase Stage 1 uncertainty metadata")
         self.assertEqual(saved["scenes"][0]["beat_index"], 1)
         self.assertEqual(saved["story_plan"][0]["title"], "Wyruszamy")
+
+    def test_visual_review_schema_minimum_is_clamped_to_a_small_candidate_pool(self):
+        ids = self.write_project(4, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids[:3], title_card=True)
+        calls = []
+
+        def generate(kwargs, _call):
+            contents = kwargs["contents"]
+            if isinstance(contents, str):
+                calls.append("step-one")
+                return SimpleNamespace(text=json.dumps(stage_one))
+            calls.append("step-two")
+            schema = kwargs["config"].response_json_schema
+            self.assertEqual(len(schema["properties"]["scenes"]["items"]["properties"]["alias"]["enum"]), 3)
+            self.assertEqual(schema["properties"]["scenes"]["minItems"], 3)
+            self.assertEqual(schema["properties"]["scenes"]["maxItems"], 3)
+            return SimpleNamespace(text=json.dumps({
+                "story_threads": [],
+                "silent_aliases": [],
+                "scenes": [
+                    {"alias": "C01", "caption": "Jasny mur zamyka wąski kadr."},
+                    {"alias": "C02", "caption": "Krótki łuk prowadzi w głąb ulicy."},
+                    {"alias": "C03", "caption": "Zielone liście odcinają się od ściany."},
+                ],
+            }))
+
+        fake = FakeClient(generate)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=4, max_scenes=4, execute=True, client=fake, stream=io.StringIO(),
+            )
+        self.assertEqual(calls, ["step-one", "step-two"])
+        self.assertEqual(result["api_calls"], 2)
+        self.assertTrue(result["visual_review"]["used"])
+        self.assertEqual(result["visual_review"]["candidates_count"], 3)
+        self.assertEqual(result["visual_review"]["kept_count"], 3)
+        self.assertEqual(result["scene_count"], 4, "the retained title card is restored around three photos")
 
     def test_no_visual_review_cli_execute_uses_exactly_one_text_call_and_saves_metrics(self):
         ids = self.write_project(2, with_vision_notes=True)

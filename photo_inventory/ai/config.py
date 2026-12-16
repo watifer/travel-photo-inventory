@@ -201,8 +201,8 @@ def _validate_storyboard_style_examples(value: Any) -> list[dict[str, Any]]:
         frames = example.get("frames")
         if not isinstance(label, str) or not label.strip() or len(label.strip()) > 100:
             raise ValueError("label przykładu musi być krótkim tekstem")
-        if not isinstance(frames, list) or not 2 <= len(frames) <= 3:
-            raise ValueError("każda sekwencja przykładowa musi zawierać 2–3 frames")
+        if not isinstance(frames, list) or not 2 <= len(frames) <= 4:
+            raise ValueError("każda sekwencja przykładowa musi zawierać 2–4 frames")
         clean_example: dict[str, Any] = {"label": label.strip()}
         if "user_note" in example:
             note = example["user_note"]
