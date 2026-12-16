@@ -18,6 +18,7 @@ from photo_inventory.ai.client import AiError, call_with_retry
 from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA
 from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
 from photo_inventory.ai.visual_review import VisualCandidate, VisualReviewPackage
+from photo_inventory.ai.style_metrics import CATALOG_PHRASES
 from photo_inventory.cli import _configure_utf8_streams, main
 from photo_inventory.candidates import select_vision_candidates
 from photo_inventory.ai.pipeline import (
@@ -26,6 +27,7 @@ from photo_inventory.ai.pipeline import (
     NARRATION_STYLE_RULES,
     STORYBOARD_SYSTEM_INSTRUCTION,
     STORYBOARD_SCHEMA,
+    VISUAL_REVIEW_SYSTEM_INSTRUCTION,
     VISION_NOTES_SCHEMA,
     FilmFacts,
     filter_creator_models,
@@ -35,7 +37,9 @@ from photo_inventory.ai.pipeline import (
     _concept_history,
     _generate_config,
     _merge_visual_review_items,
+    _storyboard_visual_review_contents,
     _validate_concepts,
+    _visual_review_response_schema,
     _validate_storyboard,
     api_metadata,
     run_concepts,
@@ -1241,13 +1245,13 @@ class AiPipelineTests(unittest.TestCase):
             {"alias": "C08", "silent": False, "caption": "Napisy wideo są ignorowane."},
         ]
         merged = _merge_visual_review_items(
-            {"scenes": response_items}, package,
+            {"silent_aliases": ["C01", "C03", "C07", "C08", "C99"], "scenes": response_items}, package,
             [candidate.scene for candidate in candidates if candidate.scene["scene_type"] != "title_card"],
             min_items=8, max_items=8,
         )
         by_alias = {candidate.alias: scene for candidate, scene in zip(candidates, merged)}
         expected = {
-            "C01": "", "C02": "", "C03": "Zachowaj i przytnij.", "C04": "",
+            "C01": "", "C02": "", "C03": "", "C04": "",
             "C05": "Brak pola silent jest zgodny wstecznie.", "C06": "",
             "C07": "Plansza ignoruje silent.", "C08": "",
         }
@@ -1255,6 +1259,22 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(by_alias[alias]["caption"], caption, alias)
             self.assertNotIn("silent", by_alias[alias], alias)
         self.assertEqual(by_alias["C07"]["scene_type"], "title_card")
+
+        unselected = _merge_visual_review_items(
+            {"silent_aliases": ["C02", "unknown"], "scenes": [{"alias": "C01", "caption": "Selected photo."}]},
+            package, [], min_items=1, max_items=1,
+        )
+        self.assertEqual(unselected[0]["caption"], "Selected photo.", "unknown and unselected silence aliases are ignored")
+        uncorrected = _merge_visual_review_items(
+            {"silent_aliases": ["C01", "C02", "C03"], "scenes": [
+                {"alias": "C01", "caption": "Opening."},
+                {"alias": "C02", "caption": "Middle."},
+                {"alias": "C03", "caption": "Ending."},
+            ]},
+            package, [], min_items=3, max_items=3,
+        )
+        self.assertEqual([scene["caption"] for scene in uncorrected], ["", "", ""],
+                         "Python applies silence but does not repair opening, ending, or consecutive-photo choices")
 
         with self.assertRaisesRegex(AiError, "silent.*wartość logiczną"):
             _merge_visual_review_items(
@@ -1266,6 +1286,61 @@ class AiPipelineTests(unittest.TestCase):
                 {"scenes": [{"alias": "C01", "caption": "tekst", "unknown": True}]},
                 package, [], min_items=1, max_items=1,
             )
+
+    def test_visual_review_prompt_keeps_jpeg_and_no_preview_sources_separate(self):
+        image_candidate = VisualCandidate(
+            alias="C01", photo_id="000000000001", media_type="photo",
+            scene={"scene_order": 1, "scene_type": "photo", "photo_id": "000000000001",
+                   "caption": "PRIVATE_STEP_ONE_WORKING_CAPTION"},
+            media={"photo_id": "000000000001", "media_type": "photo"},
+            moment_id=None, vision_notes="PRIVATE_JPEG_VISION_NOTES", image_bytes=b"jpeg-bytes",
+        )
+        no_preview_candidate = VisualCandidate(
+            alias="C02", photo_id="000000000002", media_type="photo",
+            scene={"scene_order": 2, "scene_type": "photo", "photo_id": "000000000002",
+                   "caption": "PRIVATE_SECOND_STEP_ONE_CAPTION"},
+            media={"photo_id": "000000000002", "media_type": "photo"},
+            moment_id=None, vision_notes="SHORT_NO_PREVIEW_NOTE_ONLY", image_bytes=None,
+        )
+        muted_video_candidate = VisualCandidate(
+            alias="C03", photo_id="000000000003", media_type="video",
+            scene={"scene_order": 3, "scene_type": "video", "photo_id": "000000000003",
+                   "caption": "", "video_audio": "muted"},
+            media={"photo_id": "000000000003", "media_type": "video"},
+            moment_id=None, vision_notes="PRIVATE_VIDEO_VISION_NOTE", image_bytes=b"video-frame-jpeg",
+        )
+        package = VisualReviewPackage(
+            candidates=(image_candidate, no_preview_candidate, muted_video_candidate),
+            alias_to_photo_id={item.alias: item.photo_id for item in (image_candidate, no_preview_candidate, muted_video_candidate)},
+            photo_id_to_alias={item.photo_id: item.alias for item in (image_candidate, no_preview_candidate, muted_video_candidate)},
+            thumbnail_count=2, thumbnails_bytes=len(image_candidate.image_bytes) + len(muted_video_candidate.image_bytes),
+            candidates_without_preview=1,
+        )
+        parts = _storyboard_visual_review_contents(
+            package, facts=FilmFacts("Jawny fakt użytkownika.", frozenset(), None, None),
+            topic="podróż", tone="rzeczowy", concept=None,
+            stage_one={"title": "Wyjazd", "scenes": [
+                image_candidate.scene, no_preview_candidate.scene, muted_video_candidate.scene,
+            ]},
+            answers="", ordering_mode="auto", focus_person=None, narrator_mode="auto",
+            narrator_voice="we", participants=None, pace="standard", narration_mode="voiceover",
+            min_scenes=1, max_scenes=2, style_examples=[],
+        )
+        text_parts = [part.text for part in parts if isinstance(getattr(part, "text", None), str)]
+        full_text = "\n".join(text_parts)
+        self.assertNotIn("PRIVATE_STEP_ONE_WORKING_CAPTION", full_text)
+        self.assertNotIn("PRIVATE_SECOND_STEP_ONE_CAPTION", full_text)
+        self.assertNotIn("PRIVATE_JPEG_VISION_NOTES", full_text)
+        self.assertNotIn("PRIVATE_VIDEO_VISION_NOTE", full_text)
+        self.assertIn("SHORT_NO_PREVIEW_NOTE_ONLY", full_text)
+        self.assertIn("[C03]", full_text)
+        self.assertIn("medium=video audio=muted", full_text)
+        self.assertIn("facts_md wprost podaje fakt", full_text)
+        self.assertIn("bez używania vision_notes jako źródła tego faktu", full_text)
+        image_parts = [part for part in parts if getattr(part, "inline_data", None) is not None]
+        self.assertEqual(len(image_parts), 2)
+        self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
+        self.assertEqual([part.inline_data.data for part in image_parts], [b"jpeg-bytes", b"video-frame-jpeg"])
 
     def test_no_visual_review_cli_flag_keeps_storyboard_text_only_and_explains_dry_run(self):
         self.write_project(2, with_vision_notes=True)
@@ -1305,18 +1380,39 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("[C05]", review_text)
             self.assertIn("Ulica i światło", review_text)
             self.assertIn("visual_context", review_text)
-            self.assertIn("tylko w tej samej jawnie wskazanej mikro-sekwencji", review_text)
-            self.assertIn("po co najmniej 4–5 podpisanych zdjęciach", review_text)
-            self.assertIn("przy maksymalnie 12 zdjęciach dopuść 0–1", review_text)
-            self.assertIn("jeśli film zawiera video, najlepiej nie wyciszaj zdjęć", review_text)
+            self.assertIn("około 25–35%", review_text)
+            self.assertIn("niezależnie od liczby scen video", review_text)
+            self.assertIn("silent_aliases jest jedyną podstawową decyzją", review_text)
+            self.assertIn("EKSPERYMENT DO RĘCZNEJ WERYFIKACJI", review_text)
             self.assertNotIn("ROBOCZY PODPIS", review_text)
+            self.assertNotIn("Widać zabudowę miejską", review_text, "JPEG candidates do not receive vision_notes")
             self.assertNotIn("C:/private/photos", review_text)
             self.assertNotIn("latitude_decimal_degrees", review_text)
             config_object = kwargs["config"]
+            complete_prompt = config_object.system_instruction + "\n" + review_text
+            for phrase in CATALOG_PHRASES:
+                self.assertNotIn(phrase.casefold(), complete_prompt.casefold())
+            for inherited_rules in (
+                NARRATION_STYLE_RULES, STORYBOARD_SYSTEM_INSTRUCTION,
+                CONCEPTS_SYSTEM_INSTRUCTION, EDIT_STYLE_OVERRIDE_RULE,
+                "--no-visual-review", "fallback",
+            ):
+                self.assertNotIn(inherited_rules, complete_prompt)
+            for contradictory_rule in (
+                "10–15%", "5–12 słowach", "dłuższych niż 14 słów",
+                "Poranek w Omanie, jeszcze w miękkim świetle",
+                "przy maksymalnie 12 zdjęciach dopuść 0–1",
+                "najlepiej nie wyciszaj zdjęć",
+            ):
+                self.assertNotIn(contradictory_rule, complete_prompt)
+            self.assertIn("25–35%", complete_prompt)
+            image_parts = [part for part in contents if getattr(part, "inline_data", None) is not None]
+            self.assertEqual(len(image_parts), 5)
+            self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
             schema = config_object.response_json_schema
-            self.assertEqual(list(schema["properties"]), ["story_threads", "scenes"])
-            self.assertEqual(schema["propertyOrdering"], ["story_threads", "scenes"])
-            self.assertEqual(schema["required"], ["scenes"])
+            self.assertEqual(list(schema["properties"]), ["story_threads", "silent_aliases", "scenes"])
+            self.assertEqual(schema["propertyOrdering"], ["story_threads", "silent_aliases", "scenes"])
+            self.assertEqual(schema["required"], ["story_threads", "silent_aliases", "scenes"])
             self.assertFalse(schema["additionalProperties"])
             thread_schema = schema["properties"]["story_threads"]
             thread_item_schema = thread_schema["items"]
@@ -1325,13 +1421,23 @@ class AiPipelineTests(unittest.TestCase):
             self.assertFalse(thread_item_schema["additionalProperties"])
             scenes_schema = schema["properties"]["scenes"]
             item_schema = scenes_schema["items"]
-            self.assertEqual(list(item_schema["properties"]), ["alias", "silent", "caption"])
-            self.assertEqual(item_schema["propertyOrdering"], ["alias", "silent", "caption"])
+            self.assertEqual(list(item_schema["properties"]), ["alias", "caption"])
+            self.assertEqual(item_schema["propertyOrdering"], ["alias", "caption"])
             self.assertFalse(item_schema["additionalProperties"])
             self.assertEqual(item_schema["properties"]["alias"]["enum"], [f"C{i:02d}" for i in range(1, 6)])
             self.assertEqual(item_schema["required"], ["alias", "caption"])
             self.assertEqual(item_schema["properties"]["caption"]["minLength"], 0)
-            self.assertEqual(item_schema["properties"]["silent"]["type"], "boolean")
+            self.assertEqual(schema["properties"]["silent_aliases"]["items"]["enum"], [f"C{i:02d}" for i in range(1, 6)])
+
+            def assert_no_positive_min_items(node):
+                if isinstance(node, dict):
+                    self.assertNotIn("minItems", node, "planning/selection arrays remain empty-capable")
+                    for value in node.values():
+                        assert_no_positive_min_items(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        assert_no_positive_min_items(value)
+            assert_no_positive_min_items(schema)
             self.assertEqual(kwargs["config"].temperature, 0.2)
             self.assertEqual(kwargs["config"].max_output_tokens, 8192)
             self.assertEqual(kwargs["config"].http_options.timeout, 120_000)
