@@ -358,6 +358,17 @@ def _run_vision_audit(project_dir: Path, stream: TextIO) -> dict[str, Any]:
     return summary
 
 
+def _describe_batches(
+    pending: list[dict[str, Any]],
+    batch_size: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    photos = [photo for photo in pending if photo.get("media_type", "photo") != "video"]
+    videos = [photo for photo in pending if photo.get("media_type") == "video"]
+    photo_batches = [photos[index:index + batch_size] for index in range(0, len(photos), batch_size)]
+    video_batches = [videos[index:index + batch_size] for index in range(0, len(videos), batch_size)]
+    return photos, videos, photo_batches, video_batches
+
+
 def _print_describe_plan(
     *,
     project_id: str,
@@ -367,26 +378,44 @@ def _print_describe_plan(
     completed_count: int,
     execute: bool,
     stream: TextIO,
-) -> None:
-    batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
+) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    pending_photos, pending_videos, photo_batches, video_batches = _describe_batches(pending, config.batch_size)
+    batches = [*photo_batches, *video_batches]
     if execute:
         print("TRYB EXECUTE — jawnie zezwolono na wywołania Gemini API dla tego etapu.", file=stream)
     else:
         print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
     print(f"Projekt: {project_id} | model Vision z config.yaml: {config.vision_model or config.model}", file=stream)
-    print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
-    print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
+    print(
+        f"Do opisania: {len(pending_photos)} zdjęć i {len(pending_videos)} klipów; "
+        f"{completed_count} już zapisanych i pominiętych.",
+        file=stream,
+    )
+    print(
+        f"Partie: {len(photo_batches) + len(video_batches)} "
+        f"(zdjęcia {len(photo_batches)} + klipy {len(video_batches)}, "
+        f"rozmiar każdej partii maks. {config.batch_size}).",
+        file=stream,
+    )
     fields = "photo_id, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
     print(f"Pola metadanych wysyłane dla każdego zdjęcia: {fields}.", file=stream)
+    if pending_videos:
+        print(
+            "Pola metadanych wysyłane dla każdego klipu: photo_id, taken_at, place_label, "
+            "media_type, duration_s, has_audio, orientation, relative_path.",
+            file=stream,
+        )
     print("Obraz: inline JPEG do 1024 px, bez EXIF; bajty obrazu nie są wypisywane w planie.", file=stream)
     for index, photo in enumerate(pending, start=1):
         local_path = photo.get("relative_path", "(brak ścieżki względnej)")
         fields = api_metadata(photo, use_folder_tags=config.use_folder_tags)
         print(f"  [{index}/{len(pending)}] lokalnie {local_path} -> {json.dumps(fields, ensure_ascii=False)}", file=stream)
     for index, batch in enumerate(batches, start=1):
+        media_label = "klipy" if batch[0].get("media_type") == "video" else "zdjęcia"
         ids = ", ".join(photo["photo_id"] for photo in batch)
-        print(f"  Partia {index}: {ids}", file=stream)
+        print(f"  Partia {index} ({media_label}): {ids}", file=stream)
     print(f"Plik wznowienia: {project_dir / 'vision_notes.json'} (lokalny, ignorowany przez Git).", file=stream)
+    return photo_batches, video_batches
 
 
 def _source_media_path(project_dir: Path, manifest: dict[str, Any], photo: dict[str, Any]) -> Path | None:
@@ -884,7 +913,7 @@ def run_describe(
                 selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
                 selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     _set_vision_selection(moments, selection_photos, folder)
-    _print_describe_plan(
+    photo_batches, video_batches = _print_describe_plan(
         project_id=slug,
         config=config,
         project_dir=folder,
@@ -893,12 +922,15 @@ def run_describe(
         execute=execute,
         stream=output,
     )
+    batches = [*photo_batches, *video_batches]
     if not execute:
         return {
             "dry_run": True,
             "model": vision_model,
             "pending_count": len(pending),
-            "batches": math.ceil(len(pending) / config.batch_size),
+            "batches": len(batches),
+            "photo_batches": len(photo_batches),
+            "video_batches": len(video_batches),
             "audit_summary": None,
         }
     if not pending:
@@ -906,7 +938,15 @@ def run_describe(
         _atomic_write_json(notes_path, _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags))
         print("Wszystkie wybrane media mają już opisy; API nie zostało wywołane.", file=output)
         summary = _run_vision_audit(folder, output)
-        return {"dry_run": False, "completed_count": len(completed), "api_calls": 0, "audit_summary": summary}
+        return {
+            "dry_run": False,
+            "completed_count": len(completed),
+            "api_calls": 0,
+            "batches": len(batches),
+            "photo_batches": len(photo_batches),
+            "video_batches": len(video_batches),
+            "audit_summary": summary,
+        }
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
@@ -915,19 +955,29 @@ def run_describe(
     except ImportError as exc:
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
-    batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
     if progress_callback is not None:
         progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
     request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
     api_calls = 0
 
     def request_batch(batch: list[dict[str, Any]]) -> Any:
-        contents: list[Any] = [types.Part.from_text(text=(
-            "Opisz każde zdjęcie lub klip oddzielnie, krótko i rzeczowo po polsku. "
-            "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu obrazem JPEG. "
-            "Tryptyk oznacza od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch/zmianę bez dopowiadania dźwięku. "
-            "Zwróć dokładnie jeden element photos dla każdego photo_id."
-        ))]
+        is_video_batch = bool(batch) and batch[0].get("media_type") == "video"
+        if any((photo.get("media_type") == "video") != is_video_batch for photo in batch):
+            raise AiError("Partia Vision nie może mieszać zdjęć i klipów.")
+        if is_video_batch:
+            batch_instruction = (
+                "Opisz każdy klip oddzielnie, krótko i rzeczowo po polsku. "
+                "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu arkuszem JPEG. "
+                "Tryptyk przedstawia od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch lub zmianę, "
+                "bez dopowiadania dźwięku. Zwróć dokładnie jeden element photos dla każdego photo_id."
+            )
+        else:
+            batch_instruction = (
+                "Opisz każde pojedyncze zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
+                "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu obrazem JPEG. "
+                "Zwróć dokładnie jeden element photos dla każdego photo_id."
+            )
+        contents: list[Any] = [types.Part.from_text(text=batch_instruction)]
         for photo in batch:
             metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
@@ -1019,6 +1069,9 @@ def run_describe(
         "completed_count": len(completed),
         "skipped_count": len(selected) - len(completed),
         "api_calls": api_calls,
+        "batches": len(batches),
+        "photo_batches": len(photo_batches),
+        "video_batches": len(video_batches),
         "audit_summary": summary,
     }
 
