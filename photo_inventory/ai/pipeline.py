@@ -63,7 +63,7 @@ PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 MIN_DUPLICATE_GUARD_WORDS = 5
 ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
-VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
+VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied alias return exactly one short factual visual description and preserve the alias unchanged. Do not return original photo identifiers, GPS coordinates, or file paths."""
 
 NARRATION_STYLE_RULES = """PRIORYTET: przy konflikcie wygrywają twarde fakty użytkownika/place_label, limity długości, reguły video/title_card i format odpowiedzi.
 Wszystkie przykłady w tych zasadach są wyłącznie ilustracją, nigdy szablonem do kopiowania.
@@ -259,6 +259,19 @@ def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dic
     return result
 
 
+def _vision_request_metadata(
+    photo: dict[str, Any],
+    alias: str,
+    *,
+    use_folder_tags: bool = False,
+) -> dict[str, Any]:
+    raw_metadata = api_metadata(photo, use_folder_tags=use_folder_tags)
+    return {
+        "alias": alias,
+        **{key: value for key, value in raw_metadata.items() if key != "photo_id"},
+    }
+
+
 def _preview_path(project_dir: Path, photo: dict[str, Any]) -> Path:
     expected = f"previews/{photo['photo_id']}.jpg"
     relative = photo.get("preview_path")
@@ -405,19 +418,28 @@ def _print_describe_plan(
         f"rozmiar każdej partii maks. {config.batch_size}).",
         file=stream,
     )
-    fields = "photo_id, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
+    fields = "alias, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
     print(f"Pola metadanych wysyłane dla każdego zdjęcia: {fields}.", file=stream)
     if pending_videos:
         print(
-            "Pola metadanych wysyłane dla każdego klipu: photo_id, taken_at, place_label, "
+            "Pola metadanych wysyłane dla każdego klipu: alias, taken_at, place_label, "
             "media_type, duration_s, has_audio, orientation, relative_path.",
             file=stream,
         )
     print("Obraz: inline JPEG do 1024 px, bez EXIF; bajty obrazu nie są wypisywane w planie.", file=stream)
-    for index, photo in enumerate(pending, start=1):
-        local_path = photo.get("relative_path", "(brak ścieżki względnej)")
-        fields = api_metadata(photo, use_folder_tags=config.use_folder_tags)
-        print(f"  [{index}/{len(pending)}] lokalnie {local_path} -> {json.dumps(fields, ensure_ascii=False)}", file=stream)
+    send_index = 0
+    for batch in batches:
+        for alias_index, photo in enumerate(batch, start=1):
+            send_index += 1
+            local_path = photo.get("relative_path", "(brak ścieżki względnej)")
+            alias = _vision_alias(alias_index)
+            fields = _vision_request_metadata(photo, alias, use_folder_tags=config.use_folder_tags)
+            label = "Tryptyk" if photo.get("media_type") == "video" else "Obraz"
+            print(
+                f"  [{send_index}/{len(pending)}] lokalnie {local_path} -> {label} {alias}: "
+                f"{json.dumps(fields, ensure_ascii=False)}",
+                file=stream,
+            )
     for index, batch in enumerate(batches, start=1):
         media_label = "klipy" if batch[0].get("media_type") == "video" else "zdjęcia"
         ids = ", ".join(photo["photo_id"] for photo in batch)
@@ -673,47 +695,84 @@ def _response_json(response: Any) -> dict[str, Any]:
     return parsed
 
 
+def _vision_alias(index: int) -> str:
+    return f"D{index:02d}"
+
+
+def _normalize_vision_alias(alias: str) -> str:
+    return alias.strip().casefold()
+
+
 def _parse_vision_response(
     response: dict[str, Any],
     batch: list[dict[str, Any]],
     *,
-    allow_single_id_correction: bool = False,
+    individual_retry: bool = False,
 ) -> tuple[dict[str, str], list[str], list[str]]:
-    """Keep valid entries and report missing IDs instead of rejecting a whole batch."""
+    """Map normalized response aliases to local IDs and report missing items."""
     entries = response.get("photos")
     expected_ids = [photo["photo_id"] for photo in batch]
-    expected = set(expected_ids)
+    alias_to_id = {
+        _normalize_vision_alias(_vision_alias(index)): photo["photo_id"]
+        for index, photo in enumerate(batch, start=1)
+    }
     if not isinstance(entries, list):
         return {}, expected_ids, ["odpowiedź nie zawiera tablicy photos"]
 
     notes: dict[str, str] = {}
     diagnostics: list[str] = []
-    unknown_ids: list[str] = []
-    duplicate_ids: list[str] = []
+    unknown_aliases: list[str] = []
+    duplicate_aliases: list[str] = []
+    repeated_alias_ids: set[str] = set()
+    seen_aliases: set[str] = set()
     invalid_entries = 0
     for item in entries:
         if not isinstance(item, dict):
             invalid_entries += 1
             continue
-        photo_id = item.get("photo_id")
+        alias = item.get("alias")
+        alias_key = _normalize_vision_alias(alias) if isinstance(alias, str) else None
+        photo_id = alias_to_id.get(alias_key) if alias_key is not None else None
+        if alias_key is not None and photo_id is not None:
+            if alias_key in seen_aliases:
+                repeated_alias_ids.add(photo_id)
+                duplicate_aliases.append(alias.strip())
+            else:
+                seen_aliases.add(alias_key)
+        elif isinstance(alias, str):
+            unknown_aliases.append(alias)
+        else:
+            unknown_aliases.append("<brak aliasu>")
+
         note = item.get("vision_notes")
         if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600 or _contains_private_location_data(note):
             invalid_entries += 1
             continue
-        if not isinstance(photo_id, str) or photo_id not in expected:
-            if isinstance(photo_id, str):
-                unknown_ids.append(photo_id)
-            else:
-                unknown_ids.append("<brak photo_id>")
-            if allow_single_id_correction and len(expected_ids) == 1 and len(entries) == 1 and isinstance(photo_id, str):
+        if photo_id is None:
+            if len(expected_ids) == 1 and len(entries) == 1 and isinstance(alias, str):
                 photo_id = expected_ids[0]
-                diagnostics.append(f"skorygowano przekręcone photo_id {item.get('photo_id')!r} dla jedynego wysłanego zdjęcia")
+                diagnostics.append(
+                    f"skorygowano przekręcony alias {alias!r} dla jedynego wysłanego elementu"
+                )
             else:
                 continue
         if photo_id in notes:
-            duplicate_ids.append(photo_id)
+            repeated_alias_ids.add(photo_id)
+            duplicate_aliases.append(alias.strip() if isinstance(alias, str) else "<brak aliasu>")
             continue
         notes[photo_id] = note.strip()
+
+    if repeated_alias_ids:
+        for photo_id in repeated_alias_ids:
+            notes.pop(photo_id, None)
+        diagnostics.append(
+            "powtórzone aliasy w odpowiedzi; ponowienie dla: " + ", ".join(sorted(repeated_alias_ids))
+        )
+    if unknown_aliases and len(expected_ids) > 1:
+        # An unrecognized alias cannot be associated safely with one member of a
+        # multi-item request, so retry the whole batch as one-item requests.
+        notes.clear()
+        diagnostics.append("nieznany alias w wieloelementowej partii; ponowienie całej partii")
 
     if len(batch) > 1:
         normalized_groups: dict[str, list[str]] = defaultdict(list)
@@ -746,7 +805,7 @@ def _parse_vision_response(
             diagnostics.append("STRONG marker w opisach zdjęć, ponowienie: " + ", ".join(strong_ids))
         if rejected_ids:
             notes = {photo_id: note for photo_id, note in notes.items() if photo_id not in rejected_ids}
-    elif allow_single_id_correction:
+    elif individual_retry:
         photo = batch[0]
         photo_id = photo["photo_id"]
         if (
@@ -761,10 +820,10 @@ def _parse_vision_response(
     missing_ids = [photo_id for photo_id in expected_ids if photo_id not in notes]
     if len(entries) != len(expected_ids):
         diagnostics.append(f"model zwrócił {len(entries)}/{len(expected_ids)} elementów")
-    if unknown_ids:
-        diagnostics.append("nieznane photo_id: " + ", ".join(unknown_ids[:5]))
-    if duplicate_ids:
-        diagnostics.append("zduplikowane photo_id: " + ", ".join(dict.fromkeys(duplicate_ids)))
+    if unknown_aliases:
+        diagnostics.append("nieznane aliasy: " + ", ".join(unknown_aliases[:5]))
+    if duplicate_aliases:
+        diagnostics.append("powtórzone aliasy: " + ", ".join(dict.fromkeys(duplicate_aliases)))
     if invalid_entries:
         diagnostics.append(f"nieprawidłowe wpisy/opisy: {invalid_entries}")
     if missing_ids:
@@ -1021,23 +1080,25 @@ def run_describe(
         if is_video_batch:
             batch_instruction = (
                 "Opisz każdy klip oddzielnie, krótko i rzeczowo po polsku. "
-                "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu arkuszem JPEG. "
+                "Każdy blok metadanych dotyczy następującego po nim arkusza JPEG. "
                 "Tryptyk przedstawia od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch lub zmianę, "
-                "bez dopowiadania dźwięku. Zwróć dokładnie jeden element photos dla każdego photo_id."
+                "bez dopowiadania dźwięku. Zwróć dokładnie jeden element photos dla każdego aliasu, zachowując alias bez zmian."
             )
         else:
             batch_instruction = (
                 "Opisz każde pojedyncze zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
-                "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu obrazem JPEG. "
-                "Zwróć dokładnie jeden element photos dla każdego photo_id."
+                "Każdy blok metadanych dotyczy następującego po nim obrazu JPEG. "
+                "Zwróć dokładnie jeden element photos dla każdego aliasu, zachowując alias bez zmian."
             )
         contents: list[Any] = [types.Part.from_text(text=batch_instruction)]
-        for photo in batch:
-            metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
+        for index, photo in enumerate(batch, start=1):
+            alias = _vision_alias(index)
+            metadata = _vision_request_metadata(photo, alias, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
+            contents.append(types.Part.from_text(text=f"{'Tryptyk' if is_video_batch else 'Obraz'} {alias}:"))
             image_bytes = (
                 video_sheets.get(photo["photo_id"])
-                if photo.get("media_type") == "video"
+                if is_video_batch
                 else _read_preview_bytes(folder, photo)
             )
             if image_bytes is None:
@@ -1087,7 +1148,7 @@ def run_describe(
                     api_calls += 1
                     response_data = _response_json(response)
                     single_notes, still_missing, single_diagnostics = _parse_vision_response(
-                        response_data, [photo], allow_single_id_correction=True,
+                        response_data, [photo], individual_retry=True,
                     )
                 except AiError as exc:
                     single_notes = {}

@@ -8,10 +8,10 @@ VISION_RESPONSE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "photo_id": {"type": "string"},
+                    "alias": {"type": "string"},
                     "vision_notes": {"type": "string"},
                 },
-                "required": ["photo_id", "vision_notes"],
+                "required": ["alias", "vision_notes"],
                 "additionalProperties": False,
             },
         }
