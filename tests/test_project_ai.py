@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from photo_inventory.ai.client import AiError, call_with_retry
-from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA
+from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
 from photo_inventory.ai.config import load_ai_config, load_api_key, load_film_facts, resolve_topic_tone
 from photo_inventory.ai.visual_review import VisualCandidate, VisualReviewPackage
 from photo_inventory.ai.style_metrics import CATALOG_PHRASES
@@ -33,6 +34,8 @@ from photo_inventory.ai.pipeline import (
     VISION_NOTES_SCHEMA,
     AiInvalidJsonError,
     FilmFacts,
+    MIN_DUPLICATE_GUARD_WORDS,
+    _parse_vision_response,
     _response_finish_reason,
     _response_json,
     filter_creator_models,
@@ -52,6 +55,8 @@ from photo_inventory.ai.pipeline import (
     run_storyboard,
 )
 from photo_inventory.project_scan import MANIFEST_SCHEMA, MOMENTS_SCHEMA, scan_project
+
+_DESCRIBE_RESPONSE_SEQUENCE = count(1)
 
 
 class FakeHttpError(Exception):
@@ -515,20 +520,218 @@ class AiPipelineTests(unittest.TestCase):
 
     @staticmethod
     def describe_response(kwargs: dict) -> SimpleNamespace:
-        ids = []
+        aliases = []
         for part in kwargs["contents"]:
             text = getattr(part, "text", None)
             if isinstance(text, str) and text.startswith("PHOTO_METADATA "):
-                ids.append(json.loads(text.removeprefix("PHOTO_METADATA "))["photo_id"])
+                aliases.append(json.loads(text.removeprefix("PHOTO_METADATA "))["alias"])
         return SimpleNamespace(text=json.dumps({
             "photos": [
-                {"photo_id": photo_id, "vision_notes": "Widać jasny budynek i spacerujących ludzi."}
-                for photo_id in ids
+                {
+                    "alias": alias,
+                    "vision_notes": (
+                        f"W testowym materiale widnieje kadrzero{next(_DESCRIBE_RESPONSE_SEQUENCE)} "
+                        f"detaljeden{next(_DESCRIBE_RESPONSE_SEQUENCE)} formajeden{next(_DESCRIBE_RESPONSE_SEQUENCE)}."
+                    ),
+                }
+                for alias in aliases
             ]
         }))
 
+    def test_vision_response_guards_strong_markers_only_for_multi_item_photos(self):
+        response_item_schema = VISION_RESPONSE_SCHEMA["properties"]["photos"]["items"]
+        self.assertEqual(set(response_item_schema["properties"]), {"alias", "vision_notes"})
+        self.assertEqual(set(response_item_schema["required"]), {"alias", "vision_notes"})
+        self.assertEqual(MIN_DUPLICATE_GUARD_WORDS, 5)
+        photo_batch = [{"photo_id": "photo-strong"}, {"photo_id": "photo-weak"}]
+        response = {"photos": [
+            {"alias": "D01", "vision_notes": "Klip prezentuje osobę stojącą przy jasnej ścianie."},
+            {"alias": " d02 ", "vision_notes": "Kamera wideo stoi obok drewnianych drzwi."},
+        ]}
+        notes, missing, diagnostics = _parse_vision_response(response, photo_batch)
+        self.assertEqual(missing, ["photo-strong"])
+        self.assertEqual(set(notes), {"photo-weak"})
+        self.assertTrue(any("STRONG marker" in message for message in diagnostics))
+
+        video_batch = [{"photo_id": "video-1", "media_type": "video"}, {"photo_id": "video-2", "media_type": "video"}]
+        video_response = {"photos": [
+            {"alias": "D01", "vision_notes": "Klip prezentuje fale przechodzące przez kadr."},
+            {"alias": "D02", "vision_notes": "Na łodzi porusza się jasny żagiel."},
+        ]}
+        video_notes, video_missing, _ = _parse_vision_response(video_response, video_batch)
+        self.assertEqual(set(video_notes), {"video-1", "video-2"})
+        self.assertEqual(video_missing, [])
+
+        single_notes, single_missing, single_diagnostics = _parse_vision_response(
+            {"photos": [{"alias": "D01", "vision_notes": response["photos"][0]["vision_notes"]}]},
+            [photo_batch[0]],
+        )
+        self.assertEqual(set(single_notes), {"photo-strong"}, "a one-item initial request is not rejected by the batch guard")
+        self.assertEqual(single_missing, [])
+        self.assertFalse(any(message.startswith("type_marker_warning:") for message in single_diagnostics))
+
+        retry_notes, retry_missing, retry_diagnostics = _parse_vision_response(
+            {"photos": [{"alias": " D99 ", "vision_notes": response["photos"][0]["vision_notes"]}]},
+            [photo_batch[0]],
+            individual_retry=True,
+        )
+        self.assertEqual(retry_notes["photo-strong"], response["photos"][0]["vision_notes"])
+        self.assertEqual(retry_missing, [])
+        self.assertTrue(any(message.startswith("type_marker_warning:") for message in retry_diagnostics))
+        self.assertTrue(any("skorygowano przekręcony alias" in message for message in retry_diagnostics))
+
+    def test_vision_response_duplicate_guard_threshold_and_single_item_retry(self):
+        long_description = "Na jasnej plaży stoi stary samochód obok wysokich palm."
+        batch = [{"photo_id": "photo-1"}, {"photo_id": "photo-2"}, {"photo_id": "photo-3"}]
+        notes, missing, diagnostics = _parse_vision_response({"photos": [
+            {"alias": "D01", "vision_notes": long_description},
+            {"alias": "D02", "vision_notes": long_description.lower()},
+            {"alias": "D03", "vision_notes": "Zielona łódź płynie wzdłuż skalistego brzegu."},
+        ]}, batch)
+        self.assertEqual(set(missing), {"photo-1", "photo-2"})
+        self.assertEqual(set(notes), {"photo-3"})
+        self.assertTrue(any("długie zduplikowane opisy" in message for message in diagnostics))
+
+        short = "Plaża morska."
+        short_notes, short_missing, short_diagnostics = _parse_vision_response({"photos": [
+            {"alias": "D01", "vision_notes": short},
+            {"alias": "D02", "vision_notes": short.lower()},
+        ]}, batch[:2])
+        self.assertEqual(set(short_notes), {"photo-1", "photo-2"})
+        self.assertEqual(short_missing, [])
+        self.assertTrue(any("krótkie zduplikowane opisy" in message for message in short_diagnostics))
+
+        retry_notes, retry_missing, retry_diagnostics = _parse_vision_response(
+            {"photos": [{"alias": "D01", "vision_notes": long_description}]},
+            [batch[0]],
+            individual_retry=True,
+        )
+        self.assertEqual(retry_notes, {"photo-1": long_description})
+        self.assertEqual(retry_missing, [])
+        self.assertFalse(any("zduplikowane opisy" in message for message in retry_diagnostics))
+
+    def test_vision_response_unknown_and_repeated_aliases_retry_multielement_targets(self):
+        batch = [{"photo_id": "photo-1"}, {"photo_id": "photo-2"}, {"photo_id": "photo-3"}]
+        repeated_notes, repeated_missing, repeated_diagnostics = _parse_vision_response({"photos": [
+            {"alias": "D01", "vision_notes": "Pierwszy kadr przedstawia czerwony samochód."},
+            {"alias": "d01", "vision_notes": "Druga wersja opisu tego samego aliasu."},
+            {"alias": "D03", "vision_notes": "Zielona łódź płynie obok skalistego brzegu."},
+        ]}, batch)
+        self.assertEqual(repeated_missing, ["photo-1", "photo-2"])
+        self.assertEqual(set(repeated_notes), {"photo-3"})
+        self.assertTrue(any("powtórzone aliasy" in message for message in repeated_diagnostics))
+
+        unknown_notes, unknown_missing, unknown_diagnostics = _parse_vision_response({"photos": [
+            {"alias": "D01", "vision_notes": "Pierwszy kadr przedstawia czerwony samochód."},
+            {"alias": "D02", "vision_notes": "Nad jasną plażą płyną chmury."},
+            {"alias": "D99", "vision_notes": "Nieznany element przedstawia zieloną łódź."},
+        ]}, batch)
+        self.assertEqual(unknown_notes, {})
+        self.assertEqual(unknown_missing, ["photo-1", "photo-2", "photo-3"])
+        self.assertTrue(any("nieznany alias w wieloelementowej partii" in message for message in unknown_diagnostics))
+
+        corrected_notes, corrected_missing, corrected_diagnostics = _parse_vision_response(
+            {"photos": [{"alias": "D1", "vision_notes": "Jasna plaża i skalisty brzeg."}]},
+            [batch[0]],
+            individual_retry=True,
+        )
+        self.assertEqual(corrected_notes, {"photo-1": "Jasna plaża i skalisty brzeg."})
+        self.assertEqual(corrected_missing, [])
+        self.assertTrue(any("skorygowano przekręcony alias" in message for message in corrected_diagnostics))
+
+    def test_describe_aggregates_persistent_type_markers_from_single_retries(self):
+        self.write_project(10)
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        selected_order = sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))
+        target_id = selected_order[4]["photo_id"]
+        target_alias = "D05"
+        marker_description = "Klip prezentuje osobę przy kamiennej ścianie obok zielonych roślin."
+
+        def persistent_marker(kwargs, call_number):
+            response = json.loads(self.describe_response(kwargs).text)
+            expected_alias = target_alias if call_number == 1 else "D01"
+            for item in response["photos"]:
+                if item["alias"] == expected_alias:
+                    item["vision_notes"] = marker_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(persistent_marker), sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertEqual(result["type_marker_warning_ids"], [target_id])
+        self.assertIn(f"type_marker_warning — STRONG marker utrzymał się po indywidualnym ponowieniu dla photo_id: {target_id}", output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        saved_target = next(item for item in saved["photos"] if item["photo_id"] == target_id)
+        self.assertEqual(saved_target["vision_notes"], marker_description)
+
+    def test_describe_retries_long_exact_duplicates_but_only_warns_on_short_duplicates(self):
+        self.write_project(10)
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        selected_order = sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))
+        long_duplicate_ids = {photo["photo_id"] for photo in selected_order[:2]}
+        long_duplicate_aliases = {"D01", "D02"}
+        long_description = "Na jasnej plaży stoi stary samochód obok wysokich palm."
+
+        def long_duplicate_response(kwargs, call_number):
+            response = json.loads(self.describe_response(kwargs).text)
+            for item in response["photos"]:
+                if (call_number == 1 and item["alias"] in long_duplicate_aliases) or call_number in (2, 3):
+                    item["vision_notes"] = long_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        long_output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            long_result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(long_duplicate_response), sleep=lambda _delay: None,
+                stream=long_output,
+            )
+        self.assertEqual(long_result["completed_count"], 10)
+        self.assertEqual(long_result["api_calls"], 3)
+        self.assertIn("długie zduplikowane opisy", long_output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        duplicate_notes = [item["vision_notes"] for item in saved["photos"] if item["photo_id"] in long_duplicate_ids]
+        self.assertEqual(duplicate_notes, [long_description, long_description])
+
+        self.write_project(10)
+        notes_path = self.project / "vision_notes.json"
+        if notes_path.exists():
+            notes_path.unlink()
+        short_manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        short_order = sorted(short_manifest, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))
+        short_duplicate_ids = {photo["photo_id"] for photo in short_order[:2]}
+        short_duplicate_aliases = {"D01", "D02"}
+        short_description = "Plaża morska."
+
+        def short_duplicate_response(kwargs, _call):
+            response = json.loads(self.describe_response(kwargs).text)
+            for item in response["photos"]:
+                if item["alias"] in short_duplicate_aliases:
+                    item["vision_notes"] = short_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        short_output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            short_result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(short_duplicate_response), sleep=lambda _delay: None,
+                stream=short_output,
+            )
+        self.assertEqual(short_result["completed_count"], 10)
+        self.assertEqual(short_result["api_calls"], 1)
+        self.assertIn("Ostrzeżenie: odpowiedź partii 1 —", short_output.getvalue())
+        self.assertIn("krótkie zduplikowane opisy", short_output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        duplicate_notes = [item["vision_notes"] for item in saved["photos"] if item["photo_id"] in short_duplicate_ids]
+        self.assertEqual(duplicate_notes, [short_description, short_description])
+
     def test_dry_run_prints_plan_without_calling_mock_sdk(self):
-        ids = self.write_project(11)
+        self.write_project(11)
         fake = FakeClient(lambda _kwargs, _call: self.fail("dry-run must not call the SDK"))
         output = io.StringIO()
 
@@ -543,21 +746,63 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["pending_count"], 11)
         self.assertEqual(result["batches"], 2)
+        self.assertEqual(result["type_marker_warning_ids"], [])
+        self.assertIsNone(result["audit_summary"])
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
         self.assertIn("model Vision z config.yaml: mock-model", output.getvalue())
         self.assertIn("Partie: 2", output.getvalue())
-        self.assertIn("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, place_label.", output.getvalue())
+        self.assertIn("Pola metadanych wysyłane dla każdego zdjęcia: alias, taken_at, place_label.", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
-        self.assertIn(ids[0], output.getvalue())
+        self.assertIn("Obraz D01:", output.getvalue())
+        self.assertNotIn('"photo_id":', output.getvalue())
+
+    def test_describe_audits_saved_notes_and_returns_lightweight_summary(self):
+        self.write_project(2)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 2)
+        self.assertEqual(result["audit_summary"]["entries"], 2)
+        self.assertEqual(result["audit_summary"]["strong"], 0)
+        self.assertEqual(result["audit_summary"]["exact"], 0)
+        self.assertNotIn("Ostrzeżenie: audyt vision_notes.json", output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["photos"]), 2)
+
+    def test_describe_audit_error_is_reported_without_undoing_saved_notes(self):
+        self.write_project(2)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline.audit_vision_notes", side_effect=OSError("synthetic audit failure"),
+        ):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 2)
+        self.assertIn("error", result["audit_summary"])
+        self.assertIn("synthetic audit failure", output.getvalue())
+        self.assertEqual(len(json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))["photos"]), 2)
 
     def test_describe_preselects_large_pool_and_persists_same_moment_alternatives(self):
         ids = self.write_project(12)
         fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
         output = io.StringIO()
+        sent_ids = []
+
+        def capture_preview(_folder, photo):
+            sent_ids.append(photo["photo_id"])
+            return b"synthetic-preview"
+
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
             "photo_inventory.candidates._technical_photo_score", side_effect=lambda path: float(int(path.stem, 16))
-        ):
+        ), patch("photo_inventory.ai.pipeline._read_preview_bytes", side_effect=capture_preview):
             result = run_describe(
                 "test-project",
                 config_path=self.config,
@@ -568,11 +813,12 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None,
                 stream=output,
             )
-        sent_ids = [
-            json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+        sent_aliases = [
+            json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
             for part in fake.models.calls[0]["contents"]
             if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
         ]
+        self.assertEqual(sent_aliases, ["D01", "D02", "D03", "D04"])
         self.assertEqual(len(sent_ids), 4)
         self.assertEqual(result["completed_count"], 4)
         self.assertIn("4/4 wybranych zdjęć; w projekcie: 12", output.getvalue())
@@ -996,23 +1242,26 @@ class AiPipelineTests(unittest.TestCase):
 
     def test_describe_saves_partial_batch_and_repairs_single_misidentified_photo(self):
         ids = self.write_project(10)
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        selected_order = sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))
         missing_id = ids[4]
+        missing_alias = f"D{[photo['photo_id'] for photo in selected_order].index(missing_id) + 1:02d}"
 
         def partial_then_corrected(kwargs, call_number):
-            sent_ids = [
-                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            sent_aliases = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
                 for part in kwargs["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
             if call_number == 1:
                 response = json.loads(self.describe_response(kwargs).text)
-                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                response["photos"] = [item for item in response["photos"] if item["alias"] != missing_alias]
                 return SimpleNamespace(text=json.dumps(response))
-            self.assertEqual(sent_ids, [missing_id])
+            self.assertEqual(sent_aliases, ["D01"])
             saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
             self.assertEqual(len(saved["photos"]), 9, "valid batch entries are persisted before the individual retry")
             return SimpleNamespace(text=json.dumps({
-                "photos": [{"photo_id": missing_id[:-1] + "x", "vision_notes": "Uzupełniony opis pojedynczego kadru."}]
+                "photos": [{"alias": "D99", "vision_notes": "Uzupełniony opis pojedynczego kadru."}]
             }))
 
         fake = FakeClient(partial_then_corrected)
@@ -1027,27 +1276,27 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["api_calls"], 2)
         saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
         self.assertEqual({item["photo_id"] for item in saved["photos"]}, set(ids))
-        self.assertIn("skorygowano przekręcone photo_id", output.getvalue())
+        self.assertIn("skorygowano przekręcony alias", output.getvalue())
         self.assertIn("9/10 elementów", output.getvalue())
 
     def test_describe_skips_unrecoverable_photo_and_continues_remaining_batches(self):
         self.write_project(11)
-        missing_id = None
+        manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
+        selected_order = sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))
+        missing_id = selected_order[0]["photo_id"]
 
         def omit_one_then_finish(kwargs, call_number):
-            nonlocal missing_id
-            sent_ids = [
-                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            sent_aliases = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
                 for part in kwargs["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
             ]
             if call_number == 1:
-                missing_id = sent_ids[0]
                 response = json.loads(self.describe_response(kwargs).text)
-                response["photos"] = [item for item in response["photos"] if item["photo_id"] != missing_id]
+                response["photos"] = [item for item in response["photos"] if item["alias"] != "D01"]
                 return SimpleNamespace(text=json.dumps(response))
             if call_number in (2, 3):
-                self.assertEqual(sent_ids, [missing_id])
+                self.assertEqual(sent_aliases, ["D01"])
                 return SimpleNamespace(text=json.dumps({"photos": []}))
             return self.describe_response(kwargs)
 
@@ -1075,10 +1324,17 @@ class AiPipelineTests(unittest.TestCase):
             photo["relative_path"] = f"trip/{12 - index:02d}.jpg"
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         chronological = sorted(manifest["photos"], key=lambda photo: (photo["taken_at"], photo["relative_path"]))
+        expected_ids = [photo["photo_id"] for photo in chronological]
+        sent_media_ids = []
+
+        def capture_preview(_folder, photo):
+            sent_media_ids.append(photo["photo_id"])
+            return b"synthetic-preview"
+
         fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
         with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
             "photo_inventory.ai.pipeline.select_vision_candidates", return_value=list(reversed(manifest["photos"])),
-        ):
+        ), patch("photo_inventory.ai.pipeline._read_preview_bytes", side_effect=capture_preview):
             run_describe(
                 "test-project", config_path=self.config, project_dir=self.project,
                 max_vision_photos=12, execute=True, client=fake,
@@ -1086,27 +1342,204 @@ class AiPipelineTests(unittest.TestCase):
             )
         batches = []
         for call in fake.models.calls:
-            batches.append([
-                json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+            metadata = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))
                 for part in call["contents"]
                 if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
-            ])
-        expected_ids = [photo["photo_id"] for photo in chronological]
-        self.assertEqual(batches, [expected_ids[:10], expected_ids[10:]])
+            ]
+            batches.append([item["alias"] for item in metadata])
+            self.assertTrue(all("photo_id" not in item for item in metadata))
+            for index, item in enumerate(metadata):
+                label = call["contents"][2 + index * 3].text
+                self.assertEqual(label, f"Obraz {item['alias']}:")
+                self.assertIsNotNone(call["contents"][3 + index * 3].inline_data)
+        expected_aliases = [
+            [f"D{index:02d}" for index in range(1, 11)],
+            ["D01", "D02"],
+        ]
+        self.assertEqual(batches, expected_aliases)
+        self.assertEqual(sent_media_ids, expected_ids)
         moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
         self.assertEqual(moments["vision_photo_ids"], expected_ids)
+
+    def test_mixed_describe_uses_homogeneous_chronological_batches_and_keeps_manifest_file_order(self):
+        photo_ids = self.write_project(12)
+        source = self.root / "mixed-source"
+        source.mkdir()
+        manifest_path = self.project / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["source_root"] = str(source)
+        photo_minutes = tuple(range(0, 24, 2))
+        for photo_id, minute in zip(photo_ids, photo_minutes):
+            photo = next(item for item in manifest["photos"] if item["photo_id"] == photo_id)
+            photo["taken_at"] = f"2026-06-01T10:{minute:02d}:00+00:00"
+            photo["relative_path"] = f"photos/{photo_id}.jpg"
+        video_ids = [f"abcdef123{index:03x}" for index in range(12)]
+        video_minutes = tuple(range(1, 24, 2))
+        for index, (video_id, minute) in enumerate(zip(video_ids, video_minutes)):
+            relative_path = f"videos/clip-{index}.mp4"
+            (source / relative_path).parent.mkdir(parents=True, exist_ok=True)
+            (source / relative_path).write_bytes(b"synthetic video bytes")
+            _write_jpeg(self.project / "previews" / f"{video_id}.jpg")
+            manifest["photos"].append({
+                **_photo(video_id, index=index + 7),
+                "relative_path": relative_path,
+                "media_type": "video",
+                "taken_at": f"2026-06-01T10:{minute:02d}:00+00:00",
+                "duration_s": 12.0,
+                "has_audio": True,
+            })
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        all_ids = [*photo_ids, *video_ids]
+        resumed_id = photo_ids[1]
+        notes_path = self.project / "vision_notes.json"
+        notes_path.write_text(json.dumps({
+            "schema_version": VISION_NOTES_SCHEMA,
+            "photos": [{"photo_id": resumed_id, "vision_notes": "Opis zapisany przed wznowieniem."}],
+        }), encoding="utf-8")
+
+        dry_output = io.StringIO()
+        dry = run_describe(
+            "test-project", config_path=self.config, project_dir=self.project,
+            photo_ids=all_ids, include_videos=True, stream=dry_output,
+        )
+        self.assertEqual(dry["pending_count"], 23)
+        self.assertEqual((dry["photo_batches"], dry["video_batches"], dry["batches"]), (2, 2, 4))
+        self.assertIn("Partie: 4 (zdjęcia 2 + klipy 2", dry_output.getvalue())
+
+        chronological = sorted(manifest["photos"], key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
+        expected_photos = [photo["photo_id"] for photo in chronological if photo.get("media_type", "photo") != "video" and photo["photo_id"] != resumed_id]
+        expected_videos = [photo["photo_id"] for photo in chronological if photo.get("media_type") == "video"]
+        expected_batches = [expected_photos[:10], expected_photos[10:], expected_videos[:10], expected_videos[10:]]
+        def alias_response(kwargs, _call):
+            aliases = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
+                for part in kwargs["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            return SimpleNamespace(text=json.dumps({
+                "photos": [
+                    {"alias": alias, "vision_notes": f"Opis testowy z aliasem {alias}."}
+                    for alias in aliases
+                ]
+            }))
+
+        fake = FakeClient(alias_response)
+        execute_output = io.StringIO()
+
+        photo_payload_ids = {}
+        video_payload_ids = {}
+
+        def synthetic_photo(_folder, photo):
+            payload = f"synthetic-photo-image-{len(photo_payload_ids) + 1}".encode("ascii")
+            photo_payload_ids[payload] = photo["photo_id"]
+            return payload
+
+        def synthetic_video(_folder, _manifest, photo):
+            payload = f"synthetic-video-image-{len(video_payload_ids) + 1}".encode("ascii")
+            video_payload_ids[payload] = photo["photo_id"]
+            return payload
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline._video_contact_sheet_bytes", side_effect=synthetic_video,
+        ), patch("photo_inventory.ai.pipeline._read_preview_bytes", side_effect=synthetic_photo):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                photo_ids=all_ids, include_videos=True, execute=True, client=fake,
+                sleep=lambda _delay: None, stream=execute_output,
+            )
+
+        actual_alias_batches = []
+        for call, expected_batch in zip(fake.models.calls, expected_batches):
+            metadata = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))
+                for part in call["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            aliases = [item["alias"] for item in metadata]
+            actual_alias_batches.append(aliases)
+            self.assertEqual(aliases, [f"D{index:02d}" for index in range(1, len(expected_batch) + 1)])
+            self.assertTrue(all("photo_id" not in item for item in metadata))
+            media_types = {item.get("media_type", "photo") for item in metadata}
+            self.assertEqual(len(media_types), 1)
+            is_video = media_types == {"video"}
+            instruction = call["contents"][0].text
+            if is_video:
+                for marker in ("15%", "50%", "85%", "widoczny ruch", "bez dopowiadania dźwięku"):
+                    self.assertIn(marker, instruction)
+            else:
+                self.assertNotRegex(instruction.casefold(), r"tryptyk|klip")
+            request_text = " ".join([
+                str(call.get("model", "")),
+                repr(call.get("config")),
+                *(part.text for part in call["contents"] if isinstance(getattr(part, "text", None), str)),
+            ])
+            for photo_id in all_ids:
+                self.assertNotIn(photo_id, request_text, "raw manifest IDs must not be sent in headers, metadata, or labels")
+            for index, (item, expected_id) in enumerate(zip(metadata, expected_batch)):
+                alias = item["alias"]
+                metadata_part = call["contents"][1 + index * 3]
+                self.assertEqual(
+                    json.loads(metadata_part.text.removeprefix("PHOTO_METADATA ")),
+                    item,
+                    "each Part sequence must begin with its metadata block",
+                )
+                label = call["contents"][2 + index * 3].text
+                self.assertEqual(label, f"{'Tryptyk' if is_video else 'Obraz'} {alias}:")
+                image_part = call["contents"][3 + index * 3]
+                image_bytes = image_part.inline_data.data
+                payload_ids = video_payload_ids if is_video else photo_payload_ids
+                self.assertEqual(payload_ids[image_bytes], expected_id)
+                for photo_id in all_ids:
+                    self.assertNotIn(photo_id.encode("ascii"), image_bytes)
+        self.assertEqual(actual_alias_batches, [
+            [f"D{index:02d}" for index in range(1, len(batch) + 1)] for batch in expected_batches
+        ])
+        self.assertEqual(result["batches"], dry["batches"])
+        self.assertEqual((result["photo_batches"], result["video_batches"], result["api_calls"]), (2, 2, 4))
+
+        saved = json.loads(notes_path.read_text(encoding="utf-8"))
+        saved_ids = [item["photo_id"] for item in saved["photos"]]
+        expected_manifest_order = [item["photo_id"] for item in manifest["photos"] if item["photo_id"] in set(all_ids)]
+        self.assertEqual(saved_ids, expected_manifest_order)
+        self.assertEqual(set(saved_ids), set(all_ids))
+        self.assertEqual(saved["schema_version"], VISION_NOTES_SCHEMA)
+        self.assertTrue(all("photo_id" in item and "alias" not in item for item in saved["photos"]))
+        saved_by_id = {item["photo_id"]: item["vision_notes"] for item in saved["photos"]}
+        self.assertEqual(saved_by_id[resumed_id], "Opis zapisany przed wznowieniem.")
+        for batch in expected_batches:
+            for alias_index, photo_id in enumerate(batch, start=1):
+                self.assertEqual(
+                    saved_by_id[photo_id],
+                    f"Opis testowy z aliasem D{alias_index:02d}.",
+                    "D01..DN must map each response back to the corresponding manifest photo ID",
+                )
 
     def test_describe_saves_each_batch_and_resumes_after_failure(self):
         self.write_project(11)
         manifest_photos = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))["photos"]
-        expected_retry_ids = [
-            photo["photo_id"]
-            for photo in sorted(manifest_photos, key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]))[10:]
+        chronological = sorted(
+            manifest_photos,
+            key=lambda photo: (photo.get("taken_at") or "", photo["relative_path"]),
+        )
+        batch_size = load_ai_config(self.config).batch_size
+        completed_after_first_batch = {photo["photo_id"] for photo in chronological[:batch_size]}
+        expected_partial_order = [
+            photo["photo_id"] for photo in manifest_photos if photo["photo_id"] in completed_after_first_batch
         ]
+        expected_manifest_order = [photo["photo_id"] for photo in manifest_photos]
+        expected_retry_ids = [photo["photo_id"] for photo in chronological[batch_size:]]
 
         def fail_second_batch(kwargs, call_number):
             if call_number == 1:
                 return self.describe_response(kwargs)
+            partial = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+            partial_ids = [item["photo_id"] for item in partial["photos"]]
+            self.assertEqual(
+                partial_ids,
+                expected_partial_order,
+                "the first batch must be persisted in manifest order before the next request",
+            )
             raise FakeHttpError(503)
 
         failed_client = FakeClient(fail_second_batch)
@@ -1127,13 +1560,29 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("TRYB DRY-RUN", execute_output.getvalue())
         notes_path = self.project / "vision_notes.json"
         saved = json.loads(notes_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["photos"]), 10)
+        saved_ids = [item["photo_id"] for item in saved["photos"]]
+        self.assertEqual(saved_ids, expected_partial_order)
+        self.assertEqual(len(saved["photos"]), len(expected_partial_order))
         self.assertNotIn("gps", json.dumps(saved).lower())
         self.assertNotIn("relative_path", json.dumps(saved))
         self.assertEqual(len(failed_client.models.calls), 3, "second batch receives one retry after HTTP 503")
 
-        resumed_client = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
-        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+        def resume_from_partial(kwargs, _call):
+            partial = json.loads(notes_path.read_text(encoding="utf-8"))
+            partial_ids = [item["photo_id"] for item in partial["photos"]]
+            self.assertEqual(partial_ids, expected_partial_order, "resume must start from the prior partial file")
+            return self.describe_response(kwargs)
+
+        resumed_client = FakeClient(resume_from_partial)
+        resumed_media_ids = []
+
+        def capture_resumed_preview(_folder, photo):
+            resumed_media_ids.append(photo["photo_id"])
+            return b"synthetic-resumed-preview"
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline._read_preview_bytes", side_effect=capture_resumed_preview,
+        ):
             result = run_describe(
                 "test-project",
                 config_path=self.config,
@@ -1143,15 +1592,21 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None,
                 stream=io.StringIO(),
             )
-        self.assertEqual(result["completed_count"], 11)
+        self.assertEqual(result["completed_count"], len(expected_manifest_order))
         self.assertEqual(result["api_calls"], 1)
         self.assertEqual(len(resumed_client.models.calls), 1)
-        resumed_ids = [
-            json.loads(part.text.removeprefix("PHOTO_METADATA "))["photo_id"]
+        resumed_notes = json.loads(notes_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [item["photo_id"] for item in resumed_notes["photos"]],
+            expected_manifest_order,
+        )
+        resumed_aliases = [
+            json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
             for part in resumed_client.models.calls[0]["contents"]
             if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
         ]
-        self.assertEqual(resumed_ids, expected_retry_ids)
+        self.assertEqual(resumed_aliases, ["D01"])
+        self.assertEqual(resumed_media_ids, expected_retry_ids)
 
     def _write_visual_review_config(self, *, extra: int = 2) -> Path:
         path = self.root / "visual-review-config.yaml"
@@ -2879,19 +3334,40 @@ class AiPipelineTests(unittest.TestCase):
             )
             self.assertEqual(result["completed_count"], 2)
             self.assertEqual(sheet.call_count, 1, "mixed projects reserve one video slot at a five-item budget")
-            payloads = [
-                json.loads(part.text.removeprefix("PHOTO_METADATA "))
-                for part in fake.models.calls[0]["contents"]
-                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
-            ]
-            video_metadata = [item for item in payloads if item["photo_id"] in video_ids]
+            self.assertEqual((result["photo_batches"], result["video_batches"], result["api_calls"]), (1, 1, 2))
+            payloads = []
+            for call in fake.models.calls:
+                metadata = [
+                    json.loads(part.text.removeprefix("PHOTO_METADATA "))
+                    for part in call["contents"]
+                    if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+                ]
+                self.assertEqual(len({item.get("media_type", "photo") for item in metadata}), 1)
+                self.assertTrue(all("photo_id" not in item for item in metadata))
+                payloads.extend(metadata)
+                instruction = call["contents"][0].text
+                is_video_batch = metadata[0].get("media_type") == "video"
+                for index, item in enumerate(metadata):
+                    self.assertEqual(call["contents"][2 + index * 3].text, f"{'Tryptyk' if is_video_batch else 'Obraz'} {item['alias']}:")
+                if is_video_batch:
+                    self.assertEqual([item["alias"] for item in metadata], ["D01"])
+                    self.assertIn("15%", instruction)
+                    self.assertIn("50%", instruction)
+                    self.assertIn("85%", instruction)
+                    self.assertIn("widoczny ruch", instruction)
+                    self.assertIn("bez dopowiadania dźwięku", instruction)
+                else:
+                    self.assertNotRegex(instruction.casefold(), r"tryptyk|klip")
+            video_metadata = [item for item in payloads if item.get("media_type") == "video"]
             self.assertEqual(len(video_metadata), 1)
-            self.assertIn(video_metadata[0]["photo_id"], video_ids)
-            self.assertTrue(video_metadata[0]["media_type"] == "video" and video_metadata[0]["has_audio"])
+            self.assertEqual(video_metadata[0]["alias"], "D01")
+            self.assertTrue(video_metadata[0]["has_audio"])
             self.assertEqual(video_metadata[0]["orientation"], "landscape")
             self.assertTrue(video_metadata[0]["relative_path"].endswith(".mp4"))
+            sent_video = next(item for item in manifest["photos"] if item["relative_path"] == video_metadata[0]["relative_path"])
+            self.assertIn(sent_video["photo_id"], video_ids)
             notes = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
-            self.assertIn(video_metadata[0]["photo_id"], {item["photo_id"] for item in notes["photos"]})
+            self.assertIn(sent_video["photo_id"], {item["photo_id"] for item in notes["photos"]})
             calls = len(fake.models.calls)
             resumed = run_describe(
                 "test-project", config_path=self.config, project_dir=self.project,
@@ -2899,6 +3375,7 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None, stream=io.StringIO(),
             )
             self.assertEqual(resumed["api_calls"], 0)
+            self.assertEqual(resumed["type_marker_warning_ids"], [])
             self.assertEqual(len(fake.models.calls), calls)
 
     def test_failed_selected_clip_releases_its_slot_to_next_candidate_within_global_limit(self):

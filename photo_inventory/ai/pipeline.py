@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+from collections import defaultdict
 import sys
 import time
 from datetime import datetime, timezone
@@ -46,15 +47,23 @@ from .config import (
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
 from .style_metrics import compute_style_metrics
+from .vision_audit import (
+    audit_vision_notes,
+    audit_summary as _vision_audit_summary,
+    has_strong_vision_marker,
+    normalize_vision_text,
+    vision_tokens,
+)
 from .visual_review import VisualReviewPackage, build_visual_review_package
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
 STORY_CONCEPTS_SCHEMA = "story-concepts-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+MIN_DUPLICATE_GUARD_WORDS = 5
 ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
-VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
+VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied alias return exactly one short factual visual description and preserve the alias unchanged. Do not return original photo identifiers, GPS coordinates, or file paths."""
 
 NARRATION_STYLE_RULES = """PRIORYTET: przy konflikcie wygrywają twarde fakty użytkownika/place_label, limity długości, reguły video/title_card i format odpowiedzi.
 Wszystkie przykłady w tych zasadach są wyłącznie ilustracją, nigdy szablonem do kopiowania.
@@ -250,6 +259,19 @@ def api_metadata(photo: dict[str, Any], *, use_folder_tags: bool = False) -> dic
     return result
 
 
+def _vision_request_metadata(
+    photo: dict[str, Any],
+    alias: str,
+    *,
+    use_folder_tags: bool = False,
+) -> dict[str, Any]:
+    raw_metadata = api_metadata(photo, use_folder_tags=use_folder_tags)
+    return {
+        "alias": alias,
+        **{key: value for key, value in raw_metadata.items() if key != "photo_id"},
+    }
+
+
 def _preview_path(project_dir: Path, photo: dict[str, Any]) -> Path:
     expected = f"previews/{photo['photo_id']}.jpg"
     relative = photo.get("preview_path")
@@ -334,6 +356,40 @@ def _vision_document(
     }
 
 
+def _run_vision_audit(project_dir: Path, stream: TextIO) -> dict[str, Any]:
+    """Audit the just-saved notes without allowing audit failures to undo them."""
+    try:
+        report = audit_vision_notes(project_dir)
+        summary = _vision_audit_summary(report)
+    except Exception as exc:
+        message = f"audyt vision_notes.json nie powiódł się ({type(exc).__name__}: {exc})"
+        print(f"Ostrzeżenie: {message}.", file=stream)
+        return {"error": message}
+
+    if any(summary[key] for key in ("strong", "weak", "exact", "near", "unmatched")):
+        classes = summary["pair_classes"]
+        print(
+            "Ostrzeżenie: audyt vision_notes.json — "
+            f"STRONG={summary['strong']}, WEAK={summary['weak']}, "
+            f"exact={summary['exact']}, near={summary['near']}, unmatched={summary['unmatched']} "
+            f"(same_burst={classes['same_burst']}, same_moment={classes['same_moment']}, "
+            f"different={classes['different']}, unknown={classes['unknown']}).",
+            file=stream,
+        )
+    return summary
+
+
+def _describe_batches(
+    pending: list[dict[str, Any]],
+    batch_size: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    photos = [photo for photo in pending if photo.get("media_type", "photo") != "video"]
+    videos = [photo for photo in pending if photo.get("media_type") == "video"]
+    photo_batches = [photos[index:index + batch_size] for index in range(0, len(photos), batch_size)]
+    video_batches = [videos[index:index + batch_size] for index in range(0, len(videos), batch_size)]
+    return photos, videos, photo_batches, video_batches
+
+
 def _print_describe_plan(
     *,
     project_id: str,
@@ -343,26 +399,53 @@ def _print_describe_plan(
     completed_count: int,
     execute: bool,
     stream: TextIO,
-) -> None:
-    batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
+) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    pending_photos, pending_videos, photo_batches, video_batches = _describe_batches(pending, config.batch_size)
+    batches = [*photo_batches, *video_batches]
     if execute:
         print("TRYB EXECUTE — jawnie zezwolono na wywołania Gemini API dla tego etapu.", file=stream)
     else:
         print("TRYB DRY-RUN — nie wykonano żadnego wywołania API. Do wysłania wymagane jest jawne --execute.", file=stream)
     print(f"Projekt: {project_id} | model Vision z config.yaml: {config.vision_model or config.model}", file=stream)
-    print(f"Zdjęcia: {len(pending)} do opisania; {completed_count} już zapisanych i pominiętych.", file=stream)
-    print(f"Partie: {len(batches)} (rozmiar {config.batch_size}, z wyjątkiem ostatniej).", file=stream)
-    fields = "photo_id, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
+    print(
+        f"Do opisania: {len(pending_photos)} zdjęć i {len(pending_videos)} klipów; "
+        f"{completed_count} już zapisanych i pominiętych.",
+        file=stream,
+    )
+    print(
+        f"Partie: {len(photo_batches) + len(video_batches)} "
+        f"(zdjęcia {len(photo_batches)} + klipy {len(video_batches)}, "
+        f"rozmiar każdej partii maks. {config.batch_size}).",
+        file=stream,
+    )
+    fields = "alias, taken_at, place_label" + (", folder_tags" if config.use_folder_tags else "")
     print(f"Pola metadanych wysyłane dla każdego zdjęcia: {fields}.", file=stream)
+    if pending_videos:
+        print(
+            "Pola metadanych wysyłane dla każdego klipu: alias, taken_at, place_label, "
+            "media_type, duration_s, has_audio, orientation, relative_path.",
+            file=stream,
+        )
     print("Obraz: inline JPEG do 1024 px, bez EXIF; bajty obrazu nie są wypisywane w planie.", file=stream)
-    for index, photo in enumerate(pending, start=1):
-        local_path = photo.get("relative_path", "(brak ścieżki względnej)")
-        fields = api_metadata(photo, use_folder_tags=config.use_folder_tags)
-        print(f"  [{index}/{len(pending)}] lokalnie {local_path} -> {json.dumps(fields, ensure_ascii=False)}", file=stream)
+    send_index = 0
+    for batch in batches:
+        for alias_index, photo in enumerate(batch, start=1):
+            send_index += 1
+            local_path = photo.get("relative_path", "(brak ścieżki względnej)")
+            alias = _vision_alias(alias_index)
+            fields = _vision_request_metadata(photo, alias, use_folder_tags=config.use_folder_tags)
+            label = "Tryptyk" if photo.get("media_type") == "video" else "Obraz"
+            print(
+                f"  [{send_index}/{len(pending)}] lokalnie {local_path} -> {label} {alias}: "
+                f"{json.dumps(fields, ensure_ascii=False)}",
+                file=stream,
+            )
     for index, batch in enumerate(batches, start=1):
+        media_label = "klipy" if batch[0].get("media_type") == "video" else "zdjęcia"
         ids = ", ".join(photo["photo_id"] for photo in batch)
-        print(f"  Partia {index}: {ids}", file=stream)
+        print(f"  Partia {index} ({media_label}): {ids}", file=stream)
     print(f"Plik wznowienia: {project_dir / 'vision_notes.json'} (lokalny, ignorowany przez Git).", file=stream)
+    return photo_batches, video_batches
 
 
 def _source_media_path(project_dir: Path, manifest: dict[str, Any], photo: dict[str, Any]) -> Path | None:
@@ -612,55 +695,135 @@ def _response_json(response: Any) -> dict[str, Any]:
     return parsed
 
 
+def _vision_alias(index: int) -> str:
+    return f"D{index:02d}"
+
+
+def _normalize_vision_alias(alias: str) -> str:
+    return alias.strip().casefold()
+
+
 def _parse_vision_response(
     response: dict[str, Any],
     batch: list[dict[str, Any]],
     *,
-    allow_single_id_correction: bool = False,
+    individual_retry: bool = False,
 ) -> tuple[dict[str, str], list[str], list[str]]:
-    """Keep valid entries and report missing IDs instead of rejecting a whole batch."""
+    """Map normalized response aliases to local IDs and report missing items."""
     entries = response.get("photos")
     expected_ids = [photo["photo_id"] for photo in batch]
-    expected = set(expected_ids)
+    alias_to_id = {
+        _normalize_vision_alias(_vision_alias(index)): photo["photo_id"]
+        for index, photo in enumerate(batch, start=1)
+    }
     if not isinstance(entries, list):
         return {}, expected_ids, ["odpowiedź nie zawiera tablicy photos"]
 
     notes: dict[str, str] = {}
     diagnostics: list[str] = []
-    unknown_ids: list[str] = []
-    duplicate_ids: list[str] = []
+    unknown_aliases: list[str] = []
+    duplicate_aliases: list[str] = []
+    repeated_alias_ids: set[str] = set()
+    seen_aliases: set[str] = set()
     invalid_entries = 0
     for item in entries:
         if not isinstance(item, dict):
             invalid_entries += 1
             continue
-        photo_id = item.get("photo_id")
+        alias = item.get("alias")
+        alias_key = _normalize_vision_alias(alias) if isinstance(alias, str) else None
+        photo_id = alias_to_id.get(alias_key) if alias_key is not None else None
+        if alias_key is not None and photo_id is not None:
+            if alias_key in seen_aliases:
+                repeated_alias_ids.add(photo_id)
+                duplicate_aliases.append(alias.strip())
+            else:
+                seen_aliases.add(alias_key)
+        elif isinstance(alias, str):
+            unknown_aliases.append(alias)
+        else:
+            unknown_aliases.append("<brak aliasu>")
+
         note = item.get("vision_notes")
         if not isinstance(note, str) or not note.strip() or len(note.strip()) > 600 or _contains_private_location_data(note):
             invalid_entries += 1
             continue
-        if not isinstance(photo_id, str) or photo_id not in expected:
-            if isinstance(photo_id, str):
-                unknown_ids.append(photo_id)
-            else:
-                unknown_ids.append("<brak photo_id>")
-            if allow_single_id_correction and len(expected_ids) == 1 and len(entries) == 1 and isinstance(photo_id, str):
+        if photo_id is None:
+            if len(expected_ids) == 1 and len(entries) == 1 and isinstance(alias, str):
                 photo_id = expected_ids[0]
-                diagnostics.append(f"skorygowano przekręcone photo_id {item.get('photo_id')!r} dla jedynego wysłanego zdjęcia")
+                diagnostics.append(
+                    f"skorygowano przekręcony alias {alias!r} dla jedynego wysłanego elementu"
+                )
             else:
                 continue
         if photo_id in notes:
-            duplicate_ids.append(photo_id)
+            repeated_alias_ids.add(photo_id)
+            duplicate_aliases.append(alias.strip() if isinstance(alias, str) else "<brak aliasu>")
             continue
         notes[photo_id] = note.strip()
+
+    if repeated_alias_ids:
+        for photo_id in repeated_alias_ids:
+            notes.pop(photo_id, None)
+        diagnostics.append(
+            "powtórzone aliasy w odpowiedzi; ponowienie dla: " + ", ".join(sorted(repeated_alias_ids))
+        )
+    if unknown_aliases and len(expected_ids) > 1:
+        # An unrecognized alias cannot be associated safely with one member of a
+        # multi-item request, so retry the whole batch as one-item requests.
+        notes.clear()
+        diagnostics.append("nieznany alias w wieloelementowej partii; ponowienie całej partii")
+
+    if len(batch) > 1:
+        normalized_groups: dict[str, list[str]] = defaultdict(list)
+        for photo_id, note in notes.items():
+            normalized_groups[normalize_vision_text(note)].append(photo_id)
+        rejected_ids: set[str] = set()
+        for photo_ids in normalized_groups.values():
+            if len(photo_ids) < 2:
+                continue
+            word_count = len(vision_tokens(notes[photo_ids[0]]))
+            if word_count >= MIN_DUPLICATE_GUARD_WORDS:
+                rejected_ids.update(photo_ids)
+                diagnostics.append(
+                    "długie zduplikowane opisy (co najmniej "
+                    f"{MIN_DUPLICATE_GUARD_WORDS} słów), ponowienie: " + ", ".join(photo_ids)
+                )
+            else:
+                diagnostics.append(
+                    f"krótkie zduplikowane opisy (mniej niż {MIN_DUPLICATE_GUARD_WORDS} słów), "
+                    "pozostawiono: " + ", ".join(photo_ids)
+                )
+
+        media_by_id = {photo["photo_id"]: photo for photo in batch}
+        strong_ids = [
+            photo_id for photo_id, note in notes.items()
+            if media_by_id[photo_id].get("media_type", "photo") != "video" and has_strong_vision_marker(note)
+        ]
+        if strong_ids:
+            rejected_ids.update(strong_ids)
+            diagnostics.append("STRONG marker w opisach zdjęć, ponowienie: " + ", ".join(strong_ids))
+        if rejected_ids:
+            notes = {photo_id: note for photo_id, note in notes.items() if photo_id not in rejected_ids}
+    elif individual_retry:
+        photo = batch[0]
+        photo_id = photo["photo_id"]
+        if (
+            photo.get("media_type", "photo") != "video"
+            and photo_id in notes
+            and has_strong_vision_marker(notes[photo_id])
+        ):
+            diagnostics.append(
+                "type_marker_warning: STRONG marker persisted after individual retry for " + photo_id
+            )
 
     missing_ids = [photo_id for photo_id in expected_ids if photo_id not in notes]
     if len(entries) != len(expected_ids):
         diagnostics.append(f"model zwrócił {len(entries)}/{len(expected_ids)} elementów")
-    if unknown_ids:
-        diagnostics.append("nieznane photo_id: " + ", ".join(unknown_ids[:5]))
-    if duplicate_ids:
-        diagnostics.append("zduplikowane photo_id: " + ", ".join(dict.fromkeys(duplicate_ids)))
+    if unknown_aliases:
+        diagnostics.append("nieznane aliasy: " + ", ".join(unknown_aliases[:5]))
+    if duplicate_aliases:
+        diagnostics.append("powtórzone aliasy: " + ", ".join(dict.fromkeys(duplicate_aliases)))
     if invalid_entries:
         diagnostics.append(f"nieprawidłowe wpisy/opisy: {invalid_entries}")
     if missing_ids:
@@ -816,6 +979,7 @@ def run_describe(
     notes_for_save = dict(existing_notes)
     photos_for_save = all_photos
     pending = [photo for photo in selected if photo["photo_id"] not in completed]
+    type_marker_warning_seen: set[str] = set()
     video_sheets: dict[str, bytes] = {}
     if execute:
         failed_video_ids: set[str] = set()
@@ -860,7 +1024,7 @@ def run_describe(
                 selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
                 selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
     _set_vision_selection(moments, selection_photos, folder)
-    _print_describe_plan(
+    photo_batches, video_batches = _print_describe_plan(
         project_id=slug,
         config=config,
         project_dir=folder,
@@ -869,13 +1033,33 @@ def run_describe(
         execute=execute,
         stream=output,
     )
+    batches = [*photo_batches, *video_batches]
     if not execute:
-        return {"dry_run": True, "model": vision_model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
+        return {
+            "dry_run": True,
+            "model": vision_model,
+            "pending_count": len(pending),
+            "batches": len(batches),
+            "photo_batches": len(photo_batches),
+            "video_batches": len(video_batches),
+            "audit_summary": None,
+            "type_marker_warning_ids": [],
+        }
     if not pending:
         notes_for_save.update(completed)
         _atomic_write_json(notes_path, _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags))
         print("Wszystkie wybrane media mają już opisy; API nie zostało wywołane.", file=output)
-        return {"dry_run": False, "completed_count": len(completed), "api_calls": 0}
+        summary = _run_vision_audit(folder, output)
+        return {
+            "dry_run": False,
+            "completed_count": len(completed),
+            "api_calls": 0,
+            "batches": len(batches),
+            "photo_batches": len(photo_batches),
+            "video_batches": len(video_batches),
+            "audit_summary": summary,
+            "type_marker_warning_ids": [],
+        }
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
@@ -884,25 +1068,37 @@ def run_describe(
     except ImportError as exc:
         raise AiError('Brakuje google-genai. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
 
-    batches = [pending[index:index + config.batch_size] for index in range(0, len(pending), config.batch_size)]
     if progress_callback is not None:
         progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
     request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
     api_calls = 0
 
     def request_batch(batch: list[dict[str, Any]]) -> Any:
-        contents: list[Any] = [types.Part.from_text(text=(
-            "Opisz każde zdjęcie lub klip oddzielnie, krótko i rzeczowo po polsku. "
-            "Każdy blok metadanych jest bezpośrednio przed odpowiadającym mu obrazem JPEG. "
-            "Tryptyk oznacza od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch/zmianę bez dopowiadania dźwięku. "
-            "Zwróć dokładnie jeden element photos dla każdego photo_id."
-        ))]
-        for photo in batch:
-            metadata = api_metadata(photo, use_folder_tags=config.use_folder_tags)
+        is_video_batch = bool(batch) and batch[0].get("media_type") == "video"
+        if any((photo.get("media_type") == "video") != is_video_batch for photo in batch):
+            raise AiError("Partia Vision nie może mieszać zdjęć i klipów.")
+        if is_video_batch:
+            batch_instruction = (
+                "Opisz każdy klip oddzielnie, krótko i rzeczowo po polsku. "
+                "Każdy blok metadanych dotyczy następującego po nim arkusza JPEG. "
+                "Tryptyk przedstawia od lewej klatki z około 15%, 50% i 85% długości klipu; opisz widoczny ruch lub zmianę, "
+                "bez dopowiadania dźwięku. Zwróć dokładnie jeden element photos dla każdego aliasu, zachowując alias bez zmian."
+            )
+        else:
+            batch_instruction = (
+                "Opisz każde pojedyncze zdjęcie oddzielnie, krótko i rzeczowo po polsku. "
+                "Każdy blok metadanych dotyczy następującego po nim obrazu JPEG. "
+                "Zwróć dokładnie jeden element photos dla każdego aliasu, zachowując alias bez zmian."
+            )
+        contents: list[Any] = [types.Part.from_text(text=batch_instruction)]
+        for index, photo in enumerate(batch, start=1):
+            alias = _vision_alias(index)
+            metadata = _vision_request_metadata(photo, alias, use_folder_tags=config.use_folder_tags)
             contents.append(types.Part.from_text(text="PHOTO_METADATA " + json.dumps(metadata, ensure_ascii=False)))
+            contents.append(types.Part.from_text(text=f"{'Tryptyk' if is_video_batch else 'Obraz'} {alias}:"))
             image_bytes = (
                 video_sheets.get(photo["photo_id"])
-                if photo.get("media_type") == "video"
+                if is_video_batch
                 else _read_preview_bytes(folder, photo)
             )
             if image_bytes is None:
@@ -952,12 +1148,14 @@ def run_describe(
                     api_calls += 1
                     response_data = _response_json(response)
                     single_notes, still_missing, single_diagnostics = _parse_vision_response(
-                        response_data, [photo], allow_single_id_correction=True,
+                        response_data, [photo], individual_retry=True,
                     )
                 except AiError as exc:
                     single_notes = {}
                     still_missing = [missing_id]
                     single_diagnostics = [str(exc)]
+                if any(message.startswith("type_marker_warning:") for message in single_diagnostics):
+                    type_marker_warning_seen.add(missing_id)
                 last_diagnostics = single_diagnostics
                 if missing_id in single_notes and not still_missing:
                     completed.update(single_notes)
@@ -982,11 +1180,26 @@ def run_describe(
         print(progress_message, file=output)
         if progress_callback is not None:
             progress_callback(len(completed), len(selected), progress_message)
+    summary = _run_vision_audit(folder, output)
+    type_marker_warning_ids = [
+        photo["photo_id"] for photo in selected if photo["photo_id"] in type_marker_warning_seen
+    ]
+    if type_marker_warning_ids:
+        print(
+            "Ostrzeżenie: type_marker_warning — STRONG marker utrzymał się po indywidualnym "
+            f"ponowieniu dla photo_id: {', '.join(type_marker_warning_ids)}.",
+            file=output,
+        )
     return {
         "dry_run": False,
         "completed_count": len(completed),
         "skipped_count": len(selected) - len(completed),
         "api_calls": api_calls,
+        "batches": len(batches),
+        "photo_batches": len(photo_batches),
+        "video_batches": len(video_batches),
+        "audit_summary": summary,
+        "type_marker_warning_ids": type_marker_warning_ids,
     }
 
 
