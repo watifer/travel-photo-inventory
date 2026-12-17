@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+from collections import defaultdict
 import sys
 import time
 from datetime import datetime, timezone
@@ -46,13 +47,20 @@ from .config import (
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
 from .style_metrics import compute_style_metrics
-from .vision_audit import audit_vision_notes, audit_summary as _vision_audit_summary
+from .vision_audit import (
+    audit_vision_notes,
+    audit_summary as _vision_audit_summary,
+    has_strong_vision_marker,
+    normalize_vision_text,
+    vision_tokens,
+)
 from .visual_review import VisualReviewPackage, build_visual_review_package
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
 STORY_CONCEPTS_SCHEMA = "story-concepts-v1"
 PHOTO_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+MIN_DUPLICATE_GUARD_WORDS = 5
 ORDERING_MODES = ("auto", "chronological", "thematic", "person")
 
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied photo_id return one short factual visual description. Do not return GPS coordinates or file paths."""
@@ -707,6 +715,49 @@ def _parse_vision_response(
             continue
         notes[photo_id] = note.strip()
 
+    if len(batch) > 1:
+        normalized_groups: dict[str, list[str]] = defaultdict(list)
+        for photo_id, note in notes.items():
+            normalized_groups[normalize_vision_text(note)].append(photo_id)
+        rejected_ids: set[str] = set()
+        for photo_ids in normalized_groups.values():
+            if len(photo_ids) < 2:
+                continue
+            word_count = len(vision_tokens(notes[photo_ids[0]]))
+            if word_count >= MIN_DUPLICATE_GUARD_WORDS:
+                rejected_ids.update(photo_ids)
+                diagnostics.append(
+                    "długie zduplikowane opisy (co najmniej "
+                    f"{MIN_DUPLICATE_GUARD_WORDS} słów), ponowienie: " + ", ".join(photo_ids)
+                )
+            else:
+                diagnostics.append(
+                    f"krótkie zduplikowane opisy (mniej niż {MIN_DUPLICATE_GUARD_WORDS} słów), "
+                    "pozostawiono: " + ", ".join(photo_ids)
+                )
+
+        media_by_id = {photo["photo_id"]: photo for photo in batch}
+        strong_ids = [
+            photo_id for photo_id, note in notes.items()
+            if media_by_id[photo_id].get("media_type", "photo") != "video" and has_strong_vision_marker(note)
+        ]
+        if strong_ids:
+            rejected_ids.update(strong_ids)
+            diagnostics.append("STRONG marker w opisach zdjęć, ponowienie: " + ", ".join(strong_ids))
+        if rejected_ids:
+            notes = {photo_id: note for photo_id, note in notes.items() if photo_id not in rejected_ids}
+    elif allow_single_id_correction:
+        photo = batch[0]
+        photo_id = photo["photo_id"]
+        if (
+            photo.get("media_type", "photo") != "video"
+            and photo_id in notes
+            and has_strong_vision_marker(notes[photo_id])
+        ):
+            diagnostics.append(
+                "type_marker_warning: STRONG marker persisted after individual retry for " + photo_id
+            )
+
     missing_ids = [photo_id for photo_id in expected_ids if photo_id not in notes]
     if len(entries) != len(expected_ids):
         diagnostics.append(f"model zwrócił {len(entries)}/{len(expected_ids)} elementów")
@@ -869,6 +920,7 @@ def run_describe(
     notes_for_save = dict(existing_notes)
     photos_for_save = all_photos
     pending = [photo for photo in selected if photo["photo_id"] not in completed]
+    type_marker_warning_seen: set[str] = set()
     video_sheets: dict[str, bytes] = {}
     if execute:
         failed_video_ids: set[str] = set()
@@ -932,6 +984,7 @@ def run_describe(
             "photo_batches": len(photo_batches),
             "video_batches": len(video_batches),
             "audit_summary": None,
+            "type_marker_warning_ids": [],
         }
     if not pending:
         notes_for_save.update(completed)
@@ -946,6 +999,7 @@ def run_describe(
             "photo_batches": len(photo_batches),
             "video_batches": len(video_batches),
             "audit_summary": summary,
+            "type_marker_warning_ids": [],
         }
 
     api_key = load_api_key()
@@ -1039,6 +1093,8 @@ def run_describe(
                     single_notes = {}
                     still_missing = [missing_id]
                     single_diagnostics = [str(exc)]
+                if any(message.startswith("type_marker_warning:") for message in single_diagnostics):
+                    type_marker_warning_seen.add(missing_id)
                 last_diagnostics = single_diagnostics
                 if missing_id in single_notes and not still_missing:
                     completed.update(single_notes)
@@ -1064,6 +1120,15 @@ def run_describe(
         if progress_callback is not None:
             progress_callback(len(completed), len(selected), progress_message)
     summary = _run_vision_audit(folder, output)
+    type_marker_warning_ids = [
+        photo["photo_id"] for photo in selected if photo["photo_id"] in type_marker_warning_seen
+    ]
+    if type_marker_warning_ids:
+        print(
+            "Ostrzeżenie: type_marker_warning — STRONG marker utrzymał się po indywidualnym "
+            f"ponowieniu dla photo_id: {', '.join(type_marker_warning_ids)}.",
+            file=output,
+        )
     return {
         "dry_run": False,
         "completed_count": len(completed),
@@ -1073,6 +1138,7 @@ def run_describe(
         "photo_batches": len(photo_batches),
         "video_batches": len(video_batches),
         "audit_summary": summary,
+        "type_marker_warning_ids": type_marker_warning_ids,
     }
 
 

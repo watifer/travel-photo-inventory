@@ -33,6 +33,8 @@ from photo_inventory.ai.pipeline import (
     VISION_NOTES_SCHEMA,
     AiInvalidJsonError,
     FilmFacts,
+    MIN_DUPLICATE_GUARD_WORDS,
+    _parse_vision_response,
     _response_finish_reason,
     _response_json,
     filter_creator_models,
@@ -527,6 +529,156 @@ class AiPipelineTests(unittest.TestCase):
             ]
         }))
 
+    def test_vision_response_guards_strong_markers_only_for_multi_item_photos(self):
+        self.assertEqual(MIN_DUPLICATE_GUARD_WORDS, 5)
+        photo_batch = [{"photo_id": "photo-strong"}, {"photo_id": "photo-weak"}]
+        response = {"photos": [
+            {"photo_id": "photo-strong", "vision_notes": "Klip prezentuje osobę stojącą przy jasnej ścianie."},
+            {"photo_id": "photo-weak", "vision_notes": "Kamera wideo stoi obok drewnianych drzwi."},
+        ]}
+        notes, missing, diagnostics = _parse_vision_response(response, photo_batch)
+        self.assertEqual(missing, ["photo-strong"])
+        self.assertEqual(set(notes), {"photo-weak"})
+        self.assertTrue(any("STRONG marker" in message for message in diagnostics))
+
+        video_batch = [{"photo_id": "video-1", "media_type": "video"}, {"photo_id": "video-2", "media_type": "video"}]
+        video_response = {"photos": [
+            {"photo_id": "video-1", "vision_notes": "Klip prezentuje fale przechodzące przez kadr."},
+            {"photo_id": "video-2", "vision_notes": "Na łodzi porusza się jasny żagiel."},
+        ]}
+        video_notes, video_missing, _ = _parse_vision_response(video_response, video_batch)
+        self.assertEqual(set(video_notes), {"video-1", "video-2"})
+        self.assertEqual(video_missing, [])
+
+        single_notes, single_missing, single_diagnostics = _parse_vision_response(
+            {"photos": [{"photo_id": "photo-strong", "vision_notes": response["photos"][0]["vision_notes"]}]},
+            [photo_batch[0]],
+        )
+        self.assertEqual(set(single_notes), {"photo-strong"}, "a one-item initial request is not rejected by the batch guard")
+        self.assertEqual(single_missing, [])
+        self.assertFalse(any(message.startswith("type_marker_warning:") for message in single_diagnostics))
+
+        retry_notes, retry_missing, retry_diagnostics = _parse_vision_response(
+            {"photos": [{"photo_id": "photo-strong", "vision_notes": response["photos"][0]["vision_notes"]}]},
+            [photo_batch[0]],
+            allow_single_id_correction=True,
+        )
+        self.assertEqual(retry_notes["photo-strong"], response["photos"][0]["vision_notes"])
+        self.assertEqual(retry_missing, [])
+        self.assertTrue(any(message.startswith("type_marker_warning:") for message in retry_diagnostics))
+
+    def test_vision_response_duplicate_guard_threshold_and_single_item_retry(self):
+        long_description = "Na jasnej plaży stoi stary samochód obok wysokich palm."
+        batch = [{"photo_id": "photo-1"}, {"photo_id": "photo-2"}, {"photo_id": "photo-3"}]
+        notes, missing, diagnostics = _parse_vision_response({"photos": [
+            {"photo_id": "photo-1", "vision_notes": long_description},
+            {"photo_id": "photo-2", "vision_notes": long_description.lower()},
+            {"photo_id": "photo-3", "vision_notes": "Zielona łódź płynie wzdłuż skalistego brzegu."},
+        ]}, batch)
+        self.assertEqual(set(missing), {"photo-1", "photo-2"})
+        self.assertEqual(set(notes), {"photo-3"})
+        self.assertTrue(any("długie zduplikowane opisy" in message for message in diagnostics))
+
+        short = "Plaża morska."
+        short_notes, short_missing, short_diagnostics = _parse_vision_response({"photos": [
+            {"photo_id": "photo-1", "vision_notes": short},
+            {"photo_id": "photo-2", "vision_notes": short.lower()},
+        ]}, batch[:2])
+        self.assertEqual(set(short_notes), {"photo-1", "photo-2"})
+        self.assertEqual(short_missing, [])
+        self.assertTrue(any("krótkie zduplikowane opisy" in message for message in short_diagnostics))
+
+        retry_notes, retry_missing, retry_diagnostics = _parse_vision_response(
+            {"photos": [{"photo_id": "photo-1", "vision_notes": long_description}]},
+            [batch[0]],
+            allow_single_id_correction=True,
+        )
+        self.assertEqual(retry_notes, {"photo-1": long_description})
+        self.assertEqual(retry_missing, [])
+        self.assertFalse(any("zduplikowane opisy" in message for message in retry_diagnostics))
+
+    def test_describe_aggregates_persistent_type_markers_from_single_retries(self):
+        ids = self.write_project(10)
+        target_id = ids[0]
+        marker_description = "Klip prezentuje osobę przy kamiennej ścianie obok zielonych roślin."
+
+        def persistent_marker(kwargs, _call):
+            response = json.loads(self.describe_response(kwargs).text)
+            for item in response["photos"]:
+                if item["photo_id"] == target_id:
+                    item["vision_notes"] = marker_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(persistent_marker), sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 10)
+        self.assertEqual(result["api_calls"], 2)
+        self.assertEqual(result["type_marker_warning_ids"], [target_id])
+        self.assertIn(f"type_marker_warning — STRONG marker utrzymał się po indywidualnym ponowieniu dla photo_id: {target_id}", output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        saved_target = next(item for item in saved["photos"] if item["photo_id"] == target_id)
+        self.assertEqual(saved_target["vision_notes"], marker_description)
+
+    def test_describe_retries_long_exact_duplicates_but_only_warns_on_short_duplicates(self):
+        ids = self.write_project(10)
+        long_duplicate_ids = set(ids[:2])
+        long_description = "Na jasnej plaży stoi stary samochód obok wysokich palm."
+
+        def long_duplicate_response(kwargs, call_number):
+            response = json.loads(self.describe_response(kwargs).text)
+            if call_number == 1 or len(response["photos"]) == 1:
+                for item in response["photos"]:
+                    if item["photo_id"] in long_duplicate_ids:
+                        item["vision_notes"] = long_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        long_output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            long_result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(long_duplicate_response), sleep=lambda _delay: None,
+                stream=long_output,
+            )
+        self.assertEqual(long_result["completed_count"], 10)
+        self.assertEqual(long_result["api_calls"], 3)
+        self.assertIn("długie zduplikowane opisy", long_output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        duplicate_notes = [item["vision_notes"] for item in saved["photos"] if item["photo_id"] in long_duplicate_ids]
+        self.assertEqual(duplicate_notes, [long_description, long_description])
+
+        self.write_project(10)
+        notes_path = self.project / "vision_notes.json"
+        if notes_path.exists():
+            notes_path.unlink()
+        short_duplicate_ids = set(ids[:2])
+        short_description = "Plaża morska."
+
+        def short_duplicate_response(kwargs, _call):
+            response = json.loads(self.describe_response(kwargs).text)
+            for item in response["photos"]:
+                if item["photo_id"] in short_duplicate_ids:
+                    item["vision_notes"] = short_description
+            return SimpleNamespace(text=json.dumps(response))
+
+        short_output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            short_result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=FakeClient(short_duplicate_response), sleep=lambda _delay: None,
+                stream=short_output,
+            )
+        self.assertEqual(short_result["completed_count"], 10)
+        self.assertEqual(short_result["api_calls"], 1)
+        self.assertIn("Ostrzeżenie: odpowiedź partii 1 —", short_output.getvalue())
+        self.assertIn("krótkie zduplikowane opisy", short_output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        duplicate_notes = [item["vision_notes"] for item in saved["photos"] if item["photo_id"] in short_duplicate_ids]
+        self.assertEqual(duplicate_notes, [short_description, short_description])
+
     def test_dry_run_prints_plan_without_calling_mock_sdk(self):
         ids = self.write_project(11)
         fake = FakeClient(lambda _kwargs, _call: self.fail("dry-run must not call the SDK"))
@@ -543,6 +695,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["pending_count"], 11)
         self.assertEqual(result["batches"], 2)
+        self.assertEqual(result["type_marker_warning_ids"], [])
         self.assertIsNone(result["audit_summary"])
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
@@ -3067,6 +3220,7 @@ class AiPipelineTests(unittest.TestCase):
                 sleep=lambda _delay: None, stream=io.StringIO(),
             )
             self.assertEqual(resumed["api_calls"], 0)
+            self.assertEqual(resumed["type_marker_warning_ids"], [])
             self.assertEqual(len(fake.models.calls), calls)
 
     def test_failed_selected_clip_releases_its_slot_to_next_candidate_within_global_limit(self):
