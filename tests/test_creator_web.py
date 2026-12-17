@@ -32,7 +32,7 @@ from photo_inventory.creator_web import (
     create_server,
 )
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
-from photo_inventory.project_scan import project_dir_for
+from photo_inventory.project_scan import _VideoTimeCandidate, project_dir_for
 
 
 def compact(source: str) -> str:
@@ -2120,6 +2120,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(records["day/0.jpg"]["photo_id"], self.ids[0])
         self.assertEqual(records["day/1.jpg"]["photo_id"], self.ids[1])
         self.assertEqual(records["day/new.mp4"]["photo_id"], video_id)
+        self.assertEqual(records["day/new.mp4"]["taken_at"], "2024-01-02T10:00:00")
+        self.assertNotIn("taken_at_provenance", records["day/new.mp4"])
         self.assertEqual((self.project / "previews" / f"{self.ids[0]}.jpg").read_bytes(), preview_before)
         self.assertEqual((self.project / "storyboard.json").read_bytes(), storyboard_before)
         self.assertEqual(vision_notes.read_bytes(), notes_before)
@@ -2136,6 +2138,59 @@ class CreatorWebTests(unittest.TestCase):
             "clip_start_s": 0, "clip_end_s": 2, "duration_s": 2, "video_audio": "on",
         }]})
         self.assertEqual(json.loads((self.project / "storyboard.json").read_text(encoding="utf-8"))["scenes"][0]["photo_id"], video_id)
+
+    def test_rescan_resolves_aware_video_time_from_current_scan_photo_offset(self):
+        offset_photo = self.root / "photos" / "day" / "offset.jpg"
+        Image.new("RGB", (80, 50), (70, 110, 150)).save(offset_photo)
+        video_path = self.root / "photos" / "day" / "aware.mp4"
+        video_path.write_bytes(b"synthetic aware video")
+        candidate = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00Z"), "creation_time", "aware_creation_time",
+        )
+
+        def inspect_photo(path, *_args):
+            has_offset = path.name == "offset.jpg"
+            return {
+                "dimensions": {"width_px": 80, "height_px": 50},
+                "exif_orientation": 1,
+                "orientation": "landscape",
+                "exif_datetime": {
+                    "value": "2026:06:01 11:00:00" if has_offset else None,
+                    "timezone": "+01:00" if has_offset else None,
+                },
+                "gps": {"status": "brak"},
+                "read_status": "ok",
+                "read_error": None,
+            }
+
+        def mock_video_preview(_source, target, **_kwargs):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (40, 30), (40, 80, 120)).save(target, format="JPEG")
+            return "ready", None
+
+        with (
+            patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+            patch("photo_inventory.project_scan.core._inspect_photo", side_effect=inspect_photo),
+            patch("photo_inventory.project_scan._probe_video", return_value={
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": False, "taken_at": "2026-06-01T10:00:00",
+                "_time_candidate": candidate,
+            }),
+            patch("photo_inventory.project_scan._write_video_preview", side_effect=mock_video_preview),
+        ):
+            job = self._start_rescan_http()
+
+        self.assertEqual(job["status"], "done", job)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        video = next(item for item in manifest["photos"] if item.get("relative_path") == "day/aware.mp4")
+        self.assertEqual(video["taken_at"], "2026-06-01T11:00:00+01:00")
+        self.assertEqual(video["taken_at_provenance"]["resolution"], "window_photo_offset")
+        self.assertEqual(video["taken_at_provenance"]["applied_offset"], "+01:00")
+        self.assertEqual(video["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertFalse(any(
+            warning.startswith("Kontrola czasu klipów:")
+            for warning in manifest["warnings"]
+        ))
 
     def test_rescan_preserves_explicit_video_opt_out(self):
         old_video = self.root / "photos" / "day" / "old.mp4"
@@ -2166,6 +2221,10 @@ class CreatorWebTests(unittest.TestCase):
             job = self._start_rescan_http()
         self.assertEqual(job["status"], "done", job)
         self.assertEqual(job["result"]["added_videos"], 1)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        new_video = next(item for item in manifest["photos"] if item.get("relative_path") == "day/new.mp4")
+        self.assertEqual(new_video["taken_at"], "2024-01-02T10:00:00")
+        self.assertNotIn("taken_at_provenance", new_video)
         self.assertFalse(self.app.project(self.project_id)["state"]["ai_include_videos"])
 
     def test_rescan_preserves_missing_storyboard_media_and_reports_warning(self):
