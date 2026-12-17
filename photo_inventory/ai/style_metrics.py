@@ -22,6 +22,8 @@ METRIC_NAMES = (
     "empty_caption_run_count",
     "participle_tail_count",
     "see_say_opener_count",
+    "first_person_plural_opener_count",
+    "first_person_plural_opener_ratio",
     "fragile_opener_count",
     "evaluative_adjective_prefix_count",
     "repeated_two_word_opener_excess",
@@ -104,6 +106,17 @@ _CATALOG_PHRASE_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(phrase) for phrase in CATALOG_PHRASES) + r")\b",
     re.IGNORECASE | re.UNICODE,
 )
+# Approximate first-person plural opener heuristic; checked against a small
+# working sample, not a full Polish grammar analysis. It can rarely flag a
+# noun homonym such as "Damy w kapeluszach"; the explicit exceptions below
+# cover common noun openers with these verb-like endings.
+_FIRST_PERSON_PLURAL_OPENER_RE = re.compile(r"(?:amy|emy|imy|ymy|śmy)$", re.IGNORECASE | re.UNICODE)
+_NON_VERB_FIRST_PERSON_PLURAL_OPENERS = frozenset({
+    "bramy", "ramy", "plamy", "lamy", "gamy", "jamy", "tamy", "szramy",
+    "programy", "panoramy", "reklamy", "kramy", "kremy", "systemy",
+    "problemy", "zimy", "dymy", "rymy", "olbrzymy", "pielgrzymy",
+})
+
 _TIME_MARKER_OPENER_RE = re.compile(
     r"^(?:poran\w*|wieczor\w*|rano\b|z\s+rana\b|południow\w*|w\s+południe\b|"
     r"popołudni\w*|kolejn\w+\s+(?:ranka|dnia)\b|następn\w+\s+(?:ranka|dnia)\b|"
@@ -219,6 +232,17 @@ def _has_participle_tail(text: str) -> bool:
     return any(tail.endswith(suffix) and len(tail) > len(suffix) for suffix in _PARTICIPLE_TAILS)
 
 
+def _has_first_person_plural_opener(text: str) -> bool:
+    """Approximate an opener from its first alphabetic token, not morphology."""
+    first_word = next((word for word in _words(text) if word.isalpha()), "")
+    normalized = first_word.casefold()
+    return (
+        bool(normalized)
+        and normalized not in _NON_VERB_FIRST_PERSON_PLURAL_OPENERS
+        and _FIRST_PERSON_PLURAL_OPENER_RE.search(normalized) is not None
+    )
+
+
 def compute_style_metrics(storyboard: Mapping[str, Any]) -> dict[str, int | float]:
     """Recompute numeric style metrics from storyboard ``scenes`` only.
 
@@ -232,6 +256,11 @@ def compute_style_metrics(storyboard: Mapping[str, Any]) -> dict[str, int | floa
     media_scenes = [scene for scene in scenes if _is_media_scene(scene)]
     photo_scenes = [scene for scene in scenes if _is_photo_scene(scene)]
     captions = [_caption(scene) for scene in media_scenes]
+    photo_captions = [_caption(scene) for scene in photo_scenes]
+    nonempty_photo_captions = [caption for caption in photo_captions if caption]
+    first_person_plural_opener_count = sum(
+        _has_first_person_plural_opener(caption) for caption in nonempty_photo_captions
+    )
     empty_caption_count = sum(not caption for caption in captions)
     empty_photo_caption_count = sum(not _caption(scene) for scene in photo_scenes)
     nonempty_captions = [caption for caption in captions if caption]
@@ -289,6 +318,11 @@ def compute_style_metrics(storyboard: Mapping[str, Any]) -> dict[str, int | floa
         "empty_caption_run_count": empty_caption_run_count,
         "participle_tail_count": participle_tail_count,
         "see_say_opener_count": see_say_count,
+        "first_person_plural_opener_count": first_person_plural_opener_count,
+        "first_person_plural_opener_ratio": (
+            first_person_plural_opener_count / len(nonempty_photo_captions)
+            if nonempty_photo_captions else 0.0
+        ),
         "fragile_opener_count": fragile_count,
         "evaluative_adjective_prefix_count": adjective_prefix_count,
         "repeated_two_word_opener_excess": repeated_opener_excess,

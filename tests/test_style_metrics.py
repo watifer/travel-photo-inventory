@@ -184,6 +184,48 @@ class StoryboardStyleMetricTests(unittest.TestCase):
         self.assertAlmostEqual(overlap, 2 / 3)
         self.assertIsNone(vision_notes_stem_overlap_average(storyboard, {}))
 
+    def test_first_person_plural_openers_are_approximate_photo_only_metrics(self):
+        captions = [
+            "Zwiedzamy hotel, zanim zacznie się upał.",
+            "Oglądamy łodzie przy nabrzeżu.",
+            "Wybraliśmy różową terenówkę.",
+            "Szłyśmy ścieżką wzdłuż skał.",
+            "Mamy widok na dolinę.",
+            "Damy radę wejść na klif.",
+            # Known rare false alarm: the noun homonym "Damy" matches the heuristic.
+            "Damy w kapeluszach spacerują po deptaku.",
+            "Bramy meczetu stoją otworem.",
+            "Ramy okien wychodzą na zatokę.",
+            "Dymy unoszą się nad brzegiem.",
+            "Systemy nawadniania przecinają dolinę.",
+            "Problemy z wiatrem mijają.",
+            "Na plaży odpoczywamy pod parasolem.",
+            "",
+        ]
+        scenes = [
+            {"scene_type": "photo", "photo_id": f"p{index}", "caption": caption}
+            for index, caption in enumerate(captions, start=1)
+        ]
+        scenes.append({"scene_type": "video", "photo_id": "v1", "caption": "Zwiedzamy starą twierdzę."})
+        metrics = compute_style_metrics({"scenes": scenes})
+        self.assertEqual(metrics["first_person_plural_opener_count"], 7)
+        self.assertAlmostEqual(metrics["first_person_plural_opener_ratio"], 7 / 13)
+        self.assertTrue(all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in metrics.values()))
+
+    def test_first_person_plural_opener_is_case_insensitive_and_zero_when_no_nonempty_photo_caption(self):
+        uppercase = compute_style_metrics({"scenes": [
+            {"scene_type": "photo", "photo_id": "p1", "caption": "ZWIEDZAMY hotel."},
+        ]})
+        self.assertEqual(uppercase["first_person_plural_opener_count"], 1)
+        self.assertEqual(uppercase["first_person_plural_opener_ratio"], 1.0)
+        empty = compute_style_metrics({"scenes": [
+            {"scene_type": "photo", "photo_id": "p2", "caption": " \t "},
+            {"scene_type": "video", "photo_id": "v1", "caption": "Oglądamy dolinę."},
+            {"scene_type": "title_card", "photo_id": None, "caption": "Mamy widok."},
+        ]})
+        self.assertEqual(empty["first_person_plural_opener_count"], 0)
+        self.assertEqual(empty["first_person_plural_opener_ratio"], 0.0)
+
     def test_repeated_two_word_openers_normalize_case_and_punctuation(self):
         storyboard = {"scenes": [
             {"scene_type": "photo", "photo_id": "p1", "caption": "„Zażółć,” gęślą jaźń."},
