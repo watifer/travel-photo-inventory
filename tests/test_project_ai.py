@@ -522,7 +522,7 @@ class AiPipelineTests(unittest.TestCase):
                 ids.append(json.loads(text.removeprefix("PHOTO_METADATA "))["photo_id"])
         return SimpleNamespace(text=json.dumps({
             "photos": [
-                {"photo_id": photo_id, "vision_notes": "Widać jasny budynek i spacerujących ludzi."}
+                {"photo_id": photo_id, "vision_notes": f"W testowym materiale widnieje kadrzero{photo_id} detaljeden{photo_id} formajeden{photo_id}."}
                 for photo_id in ids
             ]
         }))
@@ -543,6 +543,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         self.assertEqual(result["pending_count"], 11)
         self.assertEqual(result["batches"], 2)
+        self.assertIsNone(result["audit_summary"])
         self.assertEqual(fake.models.calls, [])
         self.assertIn("TRYB DRY-RUN", output.getvalue())
         self.assertIn("model Vision z config.yaml: mock-model", output.getvalue())
@@ -550,6 +551,39 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("Pola metadanych wysyłane dla każdego zdjęcia: photo_id, taken_at, place_label.", output.getvalue())
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
         self.assertIn(ids[0], output.getvalue())
+
+    def test_describe_audits_saved_notes_and_returns_lightweight_summary(self):
+        self.write_project(2)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 2)
+        self.assertEqual(result["audit_summary"]["entries"], 2)
+        self.assertEqual(result["audit_summary"]["strong"], 0)
+        self.assertEqual(result["audit_summary"]["exact"], 0)
+        self.assertNotIn("Ostrzeżenie: audyt vision_notes.json", output.getvalue())
+        saved = json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["photos"]), 2)
+
+    def test_describe_audit_error_is_reported_without_undoing_saved_notes(self):
+        self.write_project(2)
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        output = io.StringIO()
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.ai.pipeline.audit_vision_notes", side_effect=OSError("synthetic audit failure"),
+        ):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=fake, sleep=lambda _delay: None, stream=output,
+            )
+        self.assertEqual(result["completed_count"], 2)
+        self.assertIn("error", result["audit_summary"])
+        self.assertIn("synthetic audit failure", output.getvalue())
+        self.assertEqual(len(json.loads((self.project / "vision_notes.json").read_text(encoding="utf-8"))["photos"]), 2)
 
     def test_describe_preselects_large_pool_and_persists_same_moment_alternatives(self):
         ids = self.write_project(12)

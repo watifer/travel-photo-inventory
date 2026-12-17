@@ -46,6 +46,7 @@ from .config import (
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
 from .style_metrics import compute_style_metrics
+from .vision_audit import audit_vision_notes, audit_summary as _vision_audit_summary
 from .visual_review import VisualReviewPackage, build_visual_review_package
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
@@ -332,6 +333,29 @@ def _vision_document(
             for photo in photos if photo["photo_id"] in notes
         ],
     }
+
+
+def _run_vision_audit(project_dir: Path, stream: TextIO) -> dict[str, Any]:
+    """Audit the just-saved notes without allowing audit failures to undo them."""
+    try:
+        report = audit_vision_notes(project_dir)
+        summary = _vision_audit_summary(report)
+    except Exception as exc:
+        message = f"audyt vision_notes.json nie powiódł się ({type(exc).__name__}: {exc})"
+        print(f"Ostrzeżenie: {message}.", file=stream)
+        return {"error": message}
+
+    if any(summary[key] for key in ("strong", "weak", "exact", "near", "unmatched")):
+        classes = summary["pair_classes"]
+        print(
+            "Ostrzeżenie: audyt vision_notes.json — "
+            f"STRONG={summary['strong']}, WEAK={summary['weak']}, "
+            f"exact={summary['exact']}, near={summary['near']}, unmatched={summary['unmatched']} "
+            f"(same_burst={classes['same_burst']}, same_moment={classes['same_moment']}, "
+            f"different={classes['different']}, unknown={classes['unknown']}).",
+            file=stream,
+        )
+    return summary
 
 
 def _print_describe_plan(
@@ -870,12 +894,19 @@ def run_describe(
         stream=output,
     )
     if not execute:
-        return {"dry_run": True, "model": vision_model, "pending_count": len(pending), "batches": math.ceil(len(pending) / config.batch_size)}
+        return {
+            "dry_run": True,
+            "model": vision_model,
+            "pending_count": len(pending),
+            "batches": math.ceil(len(pending) / config.batch_size),
+            "audit_summary": None,
+        }
     if not pending:
         notes_for_save.update(completed)
         _atomic_write_json(notes_path, _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags))
         print("Wszystkie wybrane media mają już opisy; API nie zostało wywołane.", file=output)
-        return {"dry_run": False, "completed_count": len(completed), "api_calls": 0}
+        summary = _run_vision_audit(folder, output)
+        return {"dry_run": False, "completed_count": len(completed), "api_calls": 0, "audit_summary": summary}
 
     api_key = load_api_key()
     gemini = client or create_client(api_key)
@@ -982,11 +1013,13 @@ def run_describe(
         print(progress_message, file=output)
         if progress_callback is not None:
             progress_callback(len(completed), len(selected), progress_message)
+    summary = _run_vision_audit(folder, output)
     return {
         "dry_run": False,
         "completed_count": len(completed),
         "skipped_count": len(selected) - len(completed),
         "api_calls": api_calls,
+        "audit_summary": summary,
     }
 
 
