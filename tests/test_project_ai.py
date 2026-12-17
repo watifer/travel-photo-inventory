@@ -6,7 +6,9 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime
 from contextlib import redirect_stdout
 from itertools import count
 from pathlib import Path
@@ -54,7 +56,17 @@ from photo_inventory.ai.pipeline import (
     run_list_models,
     run_storyboard,
 )
-from photo_inventory.project_scan import MANIFEST_SCHEMA, MOMENTS_SCHEMA, scan_project
+from photo_inventory.project_scan import (
+    MANIFEST_SCHEMA,
+    MOMENTS_SCHEMA,
+    _VideoTimeCandidate,
+    _apply_video_time_postpass,
+    _probe_video,
+    _resolve_aware_video_time,
+    _video_metadata_time_candidate,
+    _video_taken_at,
+    scan_project,
+)
 
 _DESCRIBE_RESPONSE_SEQUENCE = count(1)
 
@@ -237,10 +249,30 @@ class ProjectScanTests(unittest.TestCase):
             self.assertTrue(first["has_audio"])
             self.assertAlmostEqual(first["fps"], 30000 / 1001)
             self.assertEqual(first["taken_at"], "2026-06-01T09:15:00")
+            self.assertEqual(first["taken_at_provenance"], {
+                "source": "com.apple.quicktime.creationdate",
+                "raw_value": "2026-06-01T09:15:00+02:00",
+                "resolution": "quicktime_wallclock_naive",
+                "applied_offset": None,
+                "evidence_photo_id": None,
+            })
             self.assertEqual((second["width"], second["height"]), (1080, 1920))
             self.assertFalse(second["has_audio"])
-            expected_utc = __import__("datetime").datetime.fromisoformat("2026-06-01T10:00:00+00:00").astimezone().replace(tzinfo=None)
-            self.assertEqual(second["taken_at"], expected_utc.isoformat(timespec="seconds"))
+            self.assertEqual(second["taken_at"], "2026-06-01T10:00:00+00:00")
+            self.assertEqual(second["taken_at_provenance"], {
+                "source": "creation_time",
+                "raw_value": "2026-06-01T10:00:00Z",
+                "resolution": "utc_fallback",
+                "applied_offset": "+00:00",
+                "evidence_photo_id": None,
+            })
+            self.assertEqual(set(second), {
+                "photo_id", "media_type", "relative_path", "folder_tags", "taken_at",
+                "duration_s", "width", "height", "fps", "has_audio", "dimensions",
+                "orientation", "display_orientation", "gps", "place_label", "read_status",
+                "read_error", "preview_path", "preview_status", "preview_error",
+                "taken_at_provenance",
+            })
             self.assertTrue(all(item["preview_status"] == "ready" for item in (first, second)))
             moments = json.loads((project / "moments.json").read_text(encoding="utf-8"))
             self.assertEqual(sum(len(episode["photo_ids"]) for episode in moments["episodes"]), 3)
@@ -253,6 +285,395 @@ class ProjectScanTests(unittest.TestCase):
             self.assertEqual(len(skipped["photos"]), 1)
             self.assertTrue(any("ffmpeg i ffprobe" in warning for warning in skipped["warnings"]))
             self.assertEqual(skipped["photos"][0].get("media_type"), "photo")
+
+    def test_video_metadata_time_candidate_is_pure_and_classifies_timestamp_sources(self):
+        aware_metadata = {"format": {"tags": {"Creation_Time": "2026-06-01T10:00:00Z"}}}
+        unchanged = json.loads(json.dumps(aware_metadata))
+        aware = _video_metadata_time_candidate(aware_metadata)
+        self.assertEqual(aware_metadata, unchanged)
+        self.assertEqual(aware.value, datetime.fromisoformat("2026-06-01T10:00:00+00:00"))
+        self.assertEqual((aware.source, aware.resolution), ("creation_time", "aware_creation_time"))
+
+        naive = _video_metadata_time_candidate({"format": {"tags": {"creation_time": "2026-06-01T10:00:00"}}})
+        self.assertEqual(naive.value.isoformat(), "2026-06-01T10:00:00")
+        self.assertEqual((naive.source, naive.resolution), ("creation_time", "naive_unconverted"))
+
+        quicktime = _video_metadata_time_candidate({"format": {"tags": {
+            "com.apple.quicktime.creationdate": "2026-06-01T12:00:00+02:00",
+            "creation_time": "2026-06-01T10:00:00Z",
+        }}})
+        self.assertEqual(quicktime.value.isoformat(), "2026-06-01T12:00:00")
+        self.assertEqual((quicktime.source, quicktime.resolution), (
+            "com.apple.quicktime.creationdate", "quicktime_wallclock_naive",
+        ))
+
+        invalid_metadata = {"format": {"tags": {"creation_time": "not-a-timestamp"}}}
+        self.assertIsNone(_video_metadata_time_candidate(invalid_metadata))
+        with tempfile.TemporaryDirectory() as temporary:
+            video_path = Path(temporary) / "invalid-creation-time.mp4"
+            video_path.write_bytes(b"synthetic video")
+            fixed_mtime = datetime.fromisoformat("2026-06-01T03:04:05+00:00").timestamp()
+            os.utime(video_path, (fixed_mtime, fixed_mtime))
+            ffprobe_document = {
+                "streams": [{"codec_type": "video", "width": 640, "height": 360}],
+                "format": {"duration": "4", "tags": {"creation_time": "not-a-timestamp"}},
+            }
+            with patch("photo_inventory.project_scan.subprocess.run", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(ffprobe_document), stderr="",
+            )):
+                probed = _probe_video(video_path, "synthetic-ffprobe")
+            self.assertEqual(probed["taken_at"], _video_taken_at({}, video_path))
+            self.assertEqual(probed["_time_candidate"].source, "file_mtime")
+            self.assertEqual(probed["_time_candidate"].resolution, "file_mtime_host_local")
+            self.assertIsNone(probed["_time_candidate"].raw_value)
+
+    def test_aware_video_time_resolver_uses_window_then_project_then_utc(self):
+        candidate = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00Z"), "creation_time", "aware_creation_time",
+        )
+        near_and_ambiguous = [
+            {"photo_id": "p-near", "media_type": "photo", "relative_path": "near.jpg",
+             "taken_at": "2026-06-01T11:01:00+01:00"},
+            {"photo_id": "p-far", "media_type": "photo", "relative_path": "far.jpg",
+             "taken_at": "2026-06-01T13:00:00+02:00"},
+            {"photo_id": "p-naive", "media_type": "photo", "relative_path": "naive.jpg",
+             "taken_at": "2026-06-01T10:00:00"},
+            {"photo_id": "v-offset", "media_type": "video", "relative_path": "other.mp4",
+             "taken_at": "2026-06-01T12:00:00+02:00"},
+        ]
+        resolved, provenance = _resolve_aware_video_time(candidate, near_and_ambiguous)
+        self.assertEqual(resolved, "2026-06-01T11:00:00+01:00")
+        self.assertEqual(provenance, {
+            "source": "creation_time", "raw_value": None, "resolution": "window_photo_offset",
+            "applied_offset": "+01:00", "evidence_photo_id": "p-near",
+        })
+        self.assertEqual(
+            datetime.fromisoformat(resolved).timestamp(),
+            candidate.value.timestamp(),
+            "offset inference must preserve the ffprobe instant to seconds",
+        )
+
+        project_photos = [
+            {"photo_id": "p-old-a", "media_type": "photo", "relative_path": "old-a.jpg",
+             "taken_at": "2026-06-03T12:00:00+02:00"},
+            {"photo_id": "p-old-b", "media_type": "photo", "relative_path": "old-b.jpg",
+             "taken_at": "2026-06-04T12:00:00+02:00"},
+            {"photo_id": "p-old-c", "media_type": "photo", "relative_path": "old-c.jpg",
+             "taken_at": "2026-06-05T12:00:00+01:00"},
+            {"photo_id": "p-undated", "media_type": "photo", "relative_path": "undated-offset.jpg",
+             "taken_at": "not-a-timestamp"},
+        ]
+        resolved, provenance = _resolve_aware_video_time(candidate, project_photos)
+        self.assertEqual(resolved, "2026-06-01T12:00:00+02:00")
+        self.assertEqual(provenance["resolution"], "project_photo_offset")
+        self.assertEqual(provenance["applied_offset"], "+02:00")
+        self.assertEqual(provenance["evidence_photo_id"], "p-old-a")
+
+        resolved, provenance = _resolve_aware_video_time(candidate, [
+            {"media_type": "photo", "relative_path": "naive.jpg", "taken_at": "2026-06-01T12:00:00"},
+            {"media_type": "video", "relative_path": "other.mp4", "taken_at": "2026-06-01T13:00:00+03:00"},
+        ])
+        self.assertEqual(resolved, "2026-06-01T10:00:00+00:00")
+        self.assertEqual(provenance["resolution"], "utc_fallback")
+        self.assertEqual(provenance["applied_offset"], "+00:00")
+        self.assertIsNone(provenance["evidence_photo_id"])
+
+    def test_window_offset_uses_mode_then_nearest_and_lexical_offset_ties(self):
+        candidate = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": "2026-06-01T10:00:00Z",
+        }}})
+        three_local_photos = [
+            {"photo_id": "p-01-near", "media_type": "photo", "relative_path": "one-near.jpg",
+             "taken_at": "2026-06-01T19:00:00+01:00"},
+            {"photo_id": "p-01-mid", "media_type": "photo", "relative_path": "one-mid.jpg",
+             "taken_at": "2026-06-01T21:00:00+01:00"},
+            {"photo_id": "p-01-far", "media_type": "photo", "relative_path": "one-far.jpg",
+             "taken_at": "2026-06-01T22:00:00+01:00"},
+            {"photo_id": "p-04-closest", "media_type": "photo", "relative_path": "four-closest.jpg",
+             "taken_at": "2026-06-01T14:01:00+04:00"},
+        ]
+        _resolved, provenance = _resolve_aware_video_time(candidate, three_local_photos)
+        self.assertEqual(provenance["applied_offset"], "+01:00")
+        self.assertEqual(provenance["evidence_photo_id"], "p-01-near")
+
+        tied_counts = [
+            {"photo_id": "p-01-far", "media_type": "photo", "relative_path": "one-far.jpg",
+             "taken_at": "2026-06-01T12:00:00+01:00"},
+            {"photo_id": "p-04-near", "media_type": "photo", "relative_path": "four-near.jpg",
+             "taken_at": "2026-06-01T14:01:00+04:00"},
+        ]
+        _resolved, provenance = _resolve_aware_video_time(candidate, tied_counts)
+        self.assertEqual(provenance["applied_offset"], "+04:00", "a modal tie uses the nearest photo")
+        self.assertEqual(provenance["evidence_photo_id"], "p-04-near")
+
+        equal_distance = [
+            {"photo_id": "p-04-lexically-first-path", "media_type": "photo", "relative_path": "a-four.jpg",
+             "taken_at": "2026-06-01T14:00:00+04:00"},
+            {"photo_id": "p-01-lexically-later-path", "media_type": "photo", "relative_path": "z-one.jpg",
+             "taken_at": "2026-06-01T11:00:00+01:00"},
+        ]
+        _resolved, provenance = _resolve_aware_video_time(candidate, equal_distance)
+        self.assertEqual(provenance["applied_offset"], "+01:00", "equal-distance offsets use lexical offset order")
+        self.assertEqual(provenance["evidence_photo_id"], "p-01-lexically-later-path")
+
+    def test_project_offset_tie_uses_earliest_photo_instead_of_smallest_offset(self):
+        candidate = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": "2026-06-01T10:00:00Z",
+        }}})
+        photos = [
+            {"photo_id": "p-earliest-04", "media_type": "photo", "relative_path": "earliest.jpg",
+             "taken_at": "2026-06-02T03:00:00+04:00"},
+            {"photo_id": "p-later-01", "media_type": "photo", "relative_path": "later.jpg",
+             "taken_at": "2026-06-02T10:00:00+01:00"},
+        ]
+        resolved, provenance = _resolve_aware_video_time(candidate, photos)
+        self.assertEqual(resolved, "2026-06-01T14:00:00+04:00")
+        self.assertEqual(provenance["applied_offset"], "+04:00")
+        self.assertEqual(provenance["evidence_photo_id"], "p-earliest-04")
+
+    def test_creation_time_accepts_lowercase_z_and_fractional_seconds(self):
+        lowercase = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": "2026-06-01T10:00:00.123456z",
+        }}})
+        uppercase = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": "2026-06-01T10:00:00.123456Z",
+        }}})
+        self.assertIsNotNone(lowercase)
+        self.assertIsNotNone(uppercase)
+        self.assertEqual(lowercase.value, uppercase.value)
+        self.assertEqual(lowercase.value.microsecond, 123456)
+        offset_value = "2026-06-01T10:00:00.987654+05:45"
+        offset_candidate = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": offset_value,
+        }}})
+        self.assertEqual(offset_candidate.value, datetime.fromisoformat(offset_value))
+        self.assertEqual(offset_candidate.raw_value, offset_value)
+
+    def test_taken_at_provenance_has_c1_schema_and_raw_evidence_for_every_path(self):
+        c1_keys = {"source", "raw_value", "resolution", "applied_offset", "evidence_photo_id"}
+        raw_aware = "2026-06-01T10:00:00Z"
+        aware = _video_metadata_time_candidate({"format": {"tags": {"creation_time": raw_aware}}})
+        near_photo = {
+            "photo_id": "photo-window", "media_type": "photo", "relative_path": "window.jpg",
+            "taken_at": "2026-06-01T11:00:00+01:00",
+        }
+        _resolved, resolver_provenance = _resolve_aware_video_time(aware, [near_photo])
+        self.assertEqual(set(resolver_provenance), c1_keys)
+
+        def apply_one(candidate, photos, photo_id, taken_at):
+            video = {
+                "photo_id": photo_id, "media_type": "video", "relative_path": f"{photo_id}.mp4",
+                "taken_at": taken_at,
+            }
+            records = [*photos, video]
+            _apply_video_time_postpass(records, {photo_id: candidate})
+            provenance = video["taken_at_provenance"]
+            return {key: provenance.get(key) for key in c1_keys}
+
+        self.assertEqual(apply_one(aware, [near_photo], "v-window", "legacy"), {
+            "source": "creation_time", "raw_value": raw_aware, "resolution": "window_photo_offset",
+            "applied_offset": "+01:00", "evidence_photo_id": "photo-window",
+        })
+        project_photo = {
+            "photo_id": "photo-project", "media_type": "photo", "relative_path": "project.jpg",
+            "taken_at": "2026-06-02T01:00:00+02:00",
+        }
+        self.assertEqual(apply_one(aware, [project_photo], "v-project", "legacy"), {
+            "source": "creation_time", "raw_value": raw_aware, "resolution": "project_photo_offset",
+            "applied_offset": "+02:00", "evidence_photo_id": "photo-project",
+        })
+        self.assertEqual(apply_one(aware, [], "v-utc", "legacy"), {
+            "source": "creation_time", "raw_value": raw_aware, "resolution": "utc_fallback",
+            "applied_offset": "+00:00", "evidence_photo_id": None,
+        })
+
+        raw_naive = "2026-06-01T10:00:00"
+        naive = _video_metadata_time_candidate({"format": {"tags": {"creation_time": raw_naive}}})
+        self.assertEqual(apply_one(naive, [], "v-naive", raw_naive), {
+            "source": "creation_time", "raw_value": raw_naive, "resolution": "naive_unconverted",
+            "applied_offset": None, "evidence_photo_id": None,
+        })
+        raw_quicktime = "2026-06-01T12:00:00+02:00"
+        quicktime = _video_metadata_time_candidate({"format": {"tags": {
+            "com.apple.quicktime.creationdate": raw_quicktime,
+        }}})
+        self.assertEqual(apply_one(quicktime, [], "v-quicktime", "2026-06-01T12:00:00"), {
+            "source": "com.apple.quicktime.creationdate", "raw_value": raw_quicktime,
+            "resolution": "quicktime_wallclock_naive", "applied_offset": None, "evidence_photo_id": None,
+        })
+        file_mtime = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00"), "file_mtime", "file_mtime_host_local",
+        )
+        self.assertEqual(apply_one(file_mtime, [], "v-mtime", "2026-06-01T10:00:00"), {
+            "source": "file_mtime", "raw_value": None, "resolution": "file_mtime_host_local",
+            "applied_offset": None, "evidence_photo_id": None,
+        })
+
+    def test_aware_video_postpass_uses_resolver_value_for_every_offset_path(self):
+        candidate = _video_metadata_time_candidate({"format": {"tags": {
+            "creation_time": "2026-06-01T10:00:00Z",
+        }}})
+        cases = [
+            ("window", [{
+                "photo_id": "photo-window", "media_type": "photo", "relative_path": "window.jpg",
+                "taken_at": "2026-06-01T11:00:00+01:00",
+            }], "window_photo_offset"),
+            ("project", [{
+                "photo_id": "photo-project", "media_type": "photo", "relative_path": "project.jpg",
+                "taken_at": "2026-06-02T01:00:00+02:00",
+            }], "project_photo_offset"),
+            ("utc", [], "utc_fallback"),
+        ]
+        for label, photos, resolution in cases:
+            expected_taken_at, expected_provenance = _resolve_aware_video_time(candidate, photos)
+            video = {
+                "photo_id": f"video-{label}", "media_type": "video", "relative_path": f"{label}.mp4",
+                "taken_at": "host-local temporary value",
+            }
+            records = [*photos, video]
+            _apply_video_time_postpass(records, {video["photo_id"]: candidate})
+            self.assertEqual(video["taken_at"], expected_taken_at)
+            self.assertEqual(
+                {key: video["taken_at_provenance"][key] for key in expected_provenance},
+                expected_provenance,
+            )
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "time.tzset() is not available on this platform")
+    def test_aware_video_postpass_is_independent_of_host_timezone(self):
+        candidate = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-01-15T12:00:00Z"), "creation_time", "aware_creation_time",
+        )
+        photo = {
+            "photo_id": "photo-evidence", "media_type": "photo", "relative_path": "evidence.jpg",
+            "taken_at": "2026-01-15T13:00:00+01:00",
+        }
+        expected, _provenance = _resolve_aware_video_time(candidate, [photo])
+        original_tz = os.environ.get("TZ")
+        local_offsets = []
+        results = []
+        try:
+            for zone in ("EST5EDT", "JST-9"):
+                os.environ["TZ"] = zone
+                time.tzset()
+                local = time.localtime(candidate.value.timestamp())
+                local_offset = getattr(local, "tm_gmtoff", None)
+                if local_offset is None:
+                    local_offset = -time.altzone if local.tm_isdst > 0 else -time.timezone
+                local_offsets.append(local_offset)
+
+                legacy_local_wallclock = candidate.value.astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+                records = [dict(photo), {
+                    "photo_id": "video", "media_type": "video", "relative_path": "clip.mp4",
+                    "taken_at": legacy_local_wallclock,
+                }]
+                _apply_video_time_postpass(records, {"video": candidate})
+                results.append(records[1]["taken_at"])
+
+            if local_offsets[0] == local_offsets[1]:
+                self.skipTest("EST5EDT and JST-9 produced the same local offset; host-zone contrast was not exercised")
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], expected)
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
+
+    def test_video_naive_quicktime_and_mtime_taken_at_values_remain_unchanged(self):
+        quicktime_metadata = {"format": {"tags": {
+            "com.apple.quicktime.creationdate": "2024-01-02T12:30:45+03:00",
+        }}}
+        naive_metadata = {"format": {"tags": {"creation_time": "2024-01-02T12:30:45"}}}
+        quicktime_taken_at = _video_taken_at(quicktime_metadata, Path("quicktime.mov"))
+        naive_taken_at = _video_taken_at(naive_metadata, Path("naive.mp4"))
+        quicktime_candidate = _video_metadata_time_candidate(quicktime_metadata)
+        naive_candidate = _video_metadata_time_candidate(naive_metadata)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            mtime_path = Path(temporary) / "mtime.mp4"
+            mtime_path.write_bytes(b"synthetic video")
+            fixed_mtime = datetime.fromisoformat("2024-01-02T03:04:05+00:00").timestamp()
+            os.utime(mtime_path, (fixed_mtime, fixed_mtime))
+            mtime_taken_at = _video_taken_at({}, mtime_path)
+            mtime_candidate = _VideoTimeCandidate(
+                datetime.fromisoformat(mtime_taken_at), "file_mtime", "file_mtime_host_local",
+            )
+
+        records = [
+            {"photo_id": "quicktime", "media_type": "video", "taken_at": quicktime_taken_at},
+            {"photo_id": "naive", "media_type": "video", "taken_at": naive_taken_at},
+            {"photo_id": "mtime", "media_type": "video", "taken_at": mtime_taken_at},
+        ]
+        _apply_video_time_postpass(records, {
+            "quicktime": quicktime_candidate,
+            "naive": naive_candidate,
+            "mtime": mtime_candidate,
+        })
+        self.assertEqual([record["taken_at"] for record in records], [
+            "2024-01-02T12:30:45", "2024-01-02T12:30:45", mtime_taken_at,
+        ])
+        self.assertEqual([record["taken_at_provenance"]["resolution"] for record in records], [
+            "quicktime_wallclock_naive", "naive_unconverted", "file_mtime_host_local",
+        ])
+
+    def test_video_without_time_candidate_is_left_untouched(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            (source / "legacy.mp4").parent.mkdir(parents=True, exist_ok=True)
+            (source / "legacy.mp4").write_bytes(b"synthetic legacy mock video")
+            old_probe_shape = {
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": False, "taken_at": "2024-01-02T10:00:00",
+            }
+            with (
+                patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+                patch("photo_inventory.project_scan._probe_video", return_value=old_probe_shape),
+                patch("photo_inventory.project_scan._write_video_preview", return_value=("ready", None)),
+            ):
+                manifest = scan_project(
+                    source, "legacy-candidate", project_dir=project, gallery_state_path=root / "gallery.json",
+                )
+            record = manifest["photos"][0]
+            self.assertEqual(record["taken_at"], "2024-01-02T10:00:00")
+            self.assertNotIn("taken_at_provenance", record)
+            self.assertFalse(any(key.startswith("_") for key in record))
+
+    def test_preserved_missing_photo_is_not_used_as_video_offset_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, project = root / "source", root / "project"
+            (source / "clip.mp4").parent.mkdir(parents=True, exist_ok=True)
+            (source / "clip.mp4").write_bytes(b"synthetic video")
+            preserved_photo = {
+                "photo_id": "abcdef123456", "media_type": "photo", "relative_path": "missing.jpg",
+                "taken_at": "2026-06-01T11:00:00+01:00", "legacy_marker": "preserve exactly",
+            }
+            candidate = _VideoTimeCandidate(
+                datetime.fromisoformat("2026-06-01T10:00:00Z"), "creation_time", "aware_creation_time",
+            )
+            probe_result = {
+                "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                "has_audio": False, "taken_at": "2026-06-01T10:00:00",
+                "_time_candidate": candidate,
+            }
+            with (
+                patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+                patch("photo_inventory.project_scan._probe_video", return_value=probe_result),
+                patch("photo_inventory.project_scan._write_video_preview", return_value=("ready", None)),
+            ):
+                manifest = scan_project(
+                    source, "preserved-evidence", project_dir=project,
+                    gallery_state_path=root / "gallery.json",
+                    existing_manifest={"photos": [preserved_photo]},
+                    preserve_missing_ids={preserved_photo["photo_id"]},
+                )
+            video = next(record for record in manifest["photos"] if record.get("media_type") == "video")
+            preserved = next(record for record in manifest["photos"] if record.get("photo_id") == preserved_photo["photo_id"])
+            self.assertEqual(video["taken_at"], "2026-06-01T10:00:00+00:00")
+            self.assertEqual(video["taken_at_provenance"]["resolution"], "utc_fallback")
+            self.assertEqual(preserved, preserved_photo)
 
     def test_place_label_rejects_coordinates_and_absolute_paths(self):
         from photo_inventory.project_scan import _safe_place_label
@@ -1362,7 +1783,7 @@ class AiPipelineTests(unittest.TestCase):
         moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
         self.assertEqual(moments["vision_photo_ids"], expected_ids)
 
-    def test_mixed_describe_uses_homogeneous_chronological_batches_and_keeps_manifest_file_order(self):
+    def test_mixed_describe_keeps_chronology_and_excludes_provenance_from_gemini(self):
         photo_ids = self.write_project(12)
         source = self.root / "mixed-source"
         source.mkdir()
@@ -1386,6 +1807,11 @@ class AiPipelineTests(unittest.TestCase):
                 "relative_path": relative_path,
                 "media_type": "video",
                 "taken_at": f"2026-06-01T10:{minute:02d}:00+00:00",
+                "taken_at_provenance": {
+                    "source": "creation_time", "raw_value": "SYNTHETIC_RAW_PROVENANCE_NOT_FOR_GEMINI",
+                    "resolution": "window_photo_offset", "applied_offset": "+00:00",
+                    "evidence_photo_id": photo_ids[0],
+                },
                 "duration_s": 12.0,
                 "has_audio": True,
             })
@@ -1460,6 +1886,7 @@ class AiPipelineTests(unittest.TestCase):
             actual_alias_batches.append(aliases)
             self.assertEqual(aliases, [f"D{index:02d}" for index in range(1, len(expected_batch) + 1)])
             self.assertTrue(all("photo_id" not in item for item in metadata))
+            self.assertTrue(all("taken_at_provenance" not in item for item in metadata))
             media_types = {item.get("media_type", "photo") for item in metadata}
             self.assertEqual(len(media_types), 1)
             is_video = media_types == {"video"}
@@ -1474,6 +1901,8 @@ class AiPipelineTests(unittest.TestCase):
                 repr(call.get("config")),
                 *(part.text for part in call["contents"] if isinstance(getattr(part, "text", None), str)),
             ])
+            self.assertNotIn("window_photo_offset", request_text)
+            self.assertNotIn("SYNTHETIC_RAW_PROVENANCE_NOT_FOR_GEMINI", request_text)
             for photo_id in all_ids:
                 self.assertNotIn(photo_id, request_text, "raw manifest IDs must not be sent in headers, metadata, or labels")
             for index, (item, expected_id) in enumerate(zip(metadata, expected_batch)):
@@ -3041,8 +3470,13 @@ class AiPipelineTests(unittest.TestCase):
         with self.assertRaises(AiError):
             load_ai_config(unsafe_config)
 
-    def test_api_metadata_never_contains_path_or_gps_values(self):
+    def test_api_metadata_excludes_taken_at_provenance_path_and_gps(self):
         item = _photo("000000000001")
+        item["taken_at_provenance"] = {
+            "source": "creation_time", "raw_value": "SYNTHETIC_RAW_PROVENANCE_NOT_FOR_API",
+            "resolution": "window_photo_offset", "applied_offset": "+01:00",
+            "evidence_photo_id": "synthetic-evidence",
+        }
         item["folder_tags"] = ["Oman", r"C:\Photos", "23.1, 56.2"]
         item["place_label"] = r"C:\Photos\Oman"
         filtered = api_metadata(item)
@@ -3050,6 +3484,8 @@ class AiPipelineTests(unittest.TestCase):
         with_tags = api_metadata(item, use_folder_tags=True)
         self.assertEqual(with_tags["folder_tags"], ["Oman"])
         self.assertIsNone(filtered["place_label"])
+        self.assertNotIn("taken_at_provenance", filtered)
+        self.assertNotIn("SYNTHETIC_RAW_PROVENANCE_NOT_FOR_API", json.dumps(filtered))
         self.assertNotIn("gps", filtered)
         self.assertNotIn("relative_path", filtered)
         self.assertNotIn("preview_path", filtered)

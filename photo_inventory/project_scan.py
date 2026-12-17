@@ -9,7 +9,9 @@ import re
 import shutil
 import subprocess
 import tempfile
-from datetime import datetime, timezone
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -429,6 +431,169 @@ def _parse_ratio(value: Any) -> float | None:
     return result if math.isfinite(result) and result > 0 else None
 
 
+VIDEO_PHOTO_OFFSET_WINDOW_SECONDS = 12 * 60 * 60
+
+
+@dataclass(frozen=True)
+class _VideoTimeCandidate:
+    value: datetime
+    source: str
+    resolution: str
+    raw_value: str | None = None
+
+
+def _video_metadata_time_candidate(metadata: dict[str, Any]) -> _VideoTimeCandidate | None:
+    """Extract a timestamp candidate from ffprobe metadata without using host state."""
+    tags = metadata.get("format", {}).get("tags", {}) if isinstance(metadata.get("format"), dict) else {}
+    tags = {str(key).casefold(): value for key, value in tags.items()} if isinstance(tags, dict) else {}
+
+    quicktime = tags.get("com.apple.quicktime.creationdate")
+    if isinstance(quicktime, str) and quicktime.strip():
+        try:
+            parsed = datetime.fromisoformat(quicktime.strip().replace("Z", "+00:00"))
+            return _VideoTimeCandidate(
+                value=parsed.replace(tzinfo=None),
+                source="com.apple.quicktime.creationdate",
+                resolution="quicktime_wallclock_naive",
+                raw_value=quicktime,
+            )
+        except ValueError:
+            pass
+
+    creation = tags.get("creation_time")
+    if isinstance(creation, str) and creation.strip():
+        normalized = creation.strip()
+        if normalized.endswith(("Z", "z")):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return _VideoTimeCandidate(parsed, "creation_time", "naive_unconverted", creation)
+        if parsed.utcoffset() is not None:
+            return _VideoTimeCandidate(parsed, "creation_time", "aware_creation_time", creation)
+    return None
+
+
+def _format_utc_offset(offset: timedelta) -> str:
+    seconds = int(offset.total_seconds())
+    sign = "+" if seconds >= 0 else "-"
+    hours, remainder = divmod(abs(seconds), 60 * 60)
+    minutes, seconds = divmod(remainder, 60)
+    value = f"{sign}{hours:02d}:{minutes:02d}"
+    return f"{value}:{seconds:02d}" if seconds else value
+
+
+def _resolve_aware_video_time(
+    candidate: _VideoTimeCandidate,
+    photo_records: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any]]:
+    """Resolve an aware creation_time offset from aware photo records only."""
+    if candidate.value.tzinfo is None or candidate.value.utcoffset() is None:
+        raise ValueError("Aware video time candidate expected.")
+
+    candidate_instant = candidate.value.astimezone(timezone.utc)
+    evidence: list[tuple[datetime, timedelta, str, str | None]] = []
+    for record in photo_records:
+        if record.get("media_type") != "photo":
+            continue
+        taken_at = record.get("taken_at")
+        if not isinstance(taken_at, str) or not taken_at.strip():
+            continue
+        try:
+            parsed = datetime.fromisoformat(taken_at)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            continue
+        try:
+            offset = parsed.utcoffset()
+            if offset is None:
+                continue
+            instant = parsed.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            continue
+        photo_id = record.get("photo_id")
+        evidence.append((instant, offset, _format_utc_offset(offset), photo_id if isinstance(photo_id, str) else None))
+
+    nearby = [
+        (abs((instant - candidate_instant).total_seconds()), instant, offset, offset_text, photo_id)
+        for instant, offset, offset_text, photo_id in evidence
+        if abs((instant - candidate_instant).total_seconds()) <= VIDEO_PHOTO_OFFSET_WINDOW_SECONDS
+    ]
+    if nearby:
+        frequencies = Counter(offset_text for _distance, _instant, _offset, offset_text, _photo_id in nearby)
+        largest_count = max(frequencies.values())
+        modal_offsets = [offset_text for offset_text, count in frequencies.items() if count == largest_count]
+        nearest_distance = {
+            offset_text: min(
+                distance for distance, _instant, _offset, label, _photo_id in nearby if label == offset_text
+            )
+            for offset_text in modal_offsets
+        }
+        winning_offset_text = min(modal_offsets, key=lambda label: (nearest_distance[label], label))
+        winning_photos = [item for item in nearby if item[3] == winning_offset_text]
+        _distance, _instant, applied_offset, _offset_text, evidence_photo_id = min(
+            winning_photos,
+            key=lambda item: (item[0], item[4] or ""),
+        )
+        resolution = "window_photo_offset"
+    elif evidence:
+        frequencies = Counter(offset_text for _instant, _offset, offset_text, _photo_id in evidence)
+        largest_count = max(frequencies.values())
+        modal_offsets = [offset_text for offset_text, count in frequencies.items() if count == largest_count]
+        earliest_instant = {
+            offset_text: min(instant for instant, _offset, label, _photo_id in evidence if label == offset_text)
+            for offset_text in modal_offsets
+        }
+        winning_offset_text = min(modal_offsets, key=lambda label: (earliest_instant[label], label))
+        winning_photos = [item for item in evidence if item[2] == winning_offset_text]
+        _evidence_instant, applied_offset, _offset_text, evidence_photo_id = min(
+            winning_photos,
+            key=lambda item: (item[0], item[3] or ""),
+        )
+        resolution = "project_photo_offset"
+    else:
+        applied_offset = timedelta(0)
+        resolution = "utc_fallback"
+        evidence_photo_id = None
+
+    displayed = candidate.value.astimezone(timezone(applied_offset))
+    return displayed.isoformat(timespec="seconds"), {
+        "source": "creation_time",
+        "raw_value": candidate.raw_value,
+        "resolution": resolution,
+        "applied_offset": _format_utc_offset(applied_offset),
+        "evidence_photo_id": evidence_photo_id,
+    }
+
+
+def _apply_video_time_postpass(
+    records: list[dict[str, Any]],
+    candidates_by_photo_id: dict[str, _VideoTimeCandidate],
+) -> None:
+    """Attach provenance and resolve aware video candidates before moments are built."""
+    photo_records = [record for record in records if record.get("media_type") == "photo"]
+    for record in records:
+        if record.get("media_type") != "video":
+            continue
+        candidate = candidates_by_photo_id.get(record.get("photo_id"))
+        if not isinstance(candidate, _VideoTimeCandidate):
+            continue
+        if candidate.resolution == "aware_creation_time":
+            record["taken_at"], provenance = _resolve_aware_video_time(candidate, photo_records)
+        else:
+            provenance = {
+                "source": candidate.source,
+                "raw_value": candidate.raw_value,
+                "resolution": candidate.resolution,
+                "applied_offset": None,
+                "evidence_photo_id": None,
+            }
+        record["taken_at_provenance"] = provenance
+
+
 def _video_taken_at(metadata: dict[str, Any], path: Path) -> str:
     tags = metadata.get("format", {}).get("tags", {}) if isinstance(metadata.get("format"), dict) else {}
     tags = {str(key).casefold(): value for key, value in tags.items()} if isinstance(tags, dict) else {}
@@ -496,10 +661,22 @@ def _probe_video(path: Path, ffprobe: str) -> dict[str, Any]:
     if degrees in {90, 270}:
         width, height = height, width
     fps = _parse_ratio(video.get("avg_frame_rate")) or _parse_ratio(video.get("r_frame_rate")) or 0.0
+    # Keep this legacy call intact: for aware creation_time its host-local result
+    # is temporary and the scan post-pass replaces it. The metadata candidate
+    # below retains the aware instant without consulting the host timezone.
+    taken_at = _video_taken_at(document, path)
+    time_candidate = _video_metadata_time_candidate(document)
+    if time_candidate is None:
+        time_candidate = _VideoTimeCandidate(
+            datetime.fromisoformat(taken_at),
+            "file_mtime",
+            "file_mtime_host_local",
+        )
     return {
         "duration_s": duration, "width": width, "height": height, "fps": fps,
         "has_audio": any(isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams),
-        "taken_at": _video_taken_at(document, path),
+        "taken_at": taken_at,
+        "_time_candidate": time_candidate,
     }
 
 
@@ -637,6 +814,7 @@ def scan_project(
     place_labels, gallery_warning = _read_gallery_place_labels(fallback_path)
 
     records: list[dict[str, Any]] = []
+    video_time_candidates: dict[str, _VideoTimeCandidate] = {}
     seen_ids: dict[str, tuple[str, str]] = {}
     duplicate_paths: list[tuple[str, str, str]] = []
     for path_index, path in enumerate(paths, start=1):
@@ -713,6 +891,10 @@ def scan_project(
                 "preview_path": preview_relative, "preview_status": preview_status, "preview_error": preview_error,
             }
         records.append(record)
+        if is_video:
+            candidate = metadata.get("_time_candidate")
+            if isinstance(candidate, _VideoTimeCandidate):
+                video_time_candidates[photo_id] = candidate
         if progress_callback is not None:
             progress_callback(path_index, len(paths), f"Skanowanie i podglądy: {path_index}/{len(paths)} elementów.")
 
@@ -722,6 +904,8 @@ def scan_project(
             f"Wykryto {len(duplicate_paths)} identycznych kopii. Ten potok zakłada brak duplikatów, "
             f"bo photo_id opiera się na treści pliku: {details}. Manifest nie został zmieniony."
         )
+
+    _apply_video_time_postpass(records, video_time_candidates)
 
     present_ids = {record["photo_id"] for record in records}
     for photo_id in sorted(preserve_missing_ids or set()):
