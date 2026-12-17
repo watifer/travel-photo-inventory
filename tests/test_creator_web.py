@@ -2186,6 +2186,11 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(video["taken_at"], "2026-06-01T11:00:00+01:00")
         self.assertEqual(video["taken_at_provenance"]["resolution"], "window_photo_offset")
         self.assertEqual(video["taken_at_provenance"]["applied_offset"], "+01:00")
+        self.assertEqual(video["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertFalse(any(
+            warning.startswith("Kontrola czasu klipów:")
+            for warning in manifest["warnings"]
+        ))
 
     def test_rescan_preserves_explicit_video_opt_out(self):
         old_video = self.root / "photos" / "day" / "old.mp4"

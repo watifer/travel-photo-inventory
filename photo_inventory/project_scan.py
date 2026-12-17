@@ -432,6 +432,8 @@ def _parse_ratio(value: Any) -> float | None:
 
 
 VIDEO_PHOTO_OFFSET_WINDOW_SECONDS = 12 * 60 * 60
+FILENAME_TIME_WARN_SECONDS = 1800
+_VIDEO_FILENAME_TIME_PATTERN = re.compile(r"^(\d{8})_(\d{6})", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -569,6 +571,49 @@ def _resolve_aware_video_time(
     }
 
 
+def _video_filename_wallclock(relative_path: Any) -> datetime | None:
+    if not isinstance(relative_path, str) or not relative_path.strip():
+        return None
+    basename = relative_path.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = Path(basename).stem
+    match = _VIDEO_FILENAME_TIME_PATTERN.match(stem)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(f"{match.group(1)}_{match.group(2)}", "%Y%m%d_%H%M%S")
+    except ValueError:
+        return None
+
+
+def _video_filename_time_check(record: dict[str, Any]) -> tuple[int | None, str]:
+    filename_time = _video_filename_wallclock(record.get("relative_path"))
+    taken_at = record.get("taken_at")
+    if filename_time is None or not isinstance(taken_at, str) or not taken_at.strip():
+        return None, "n/d"
+    try:
+        taken_time = datetime.fromisoformat(taken_at)
+    except ValueError:
+        return None, "n/d"
+    # Filenames carry a displayed wall clock, so compare clock fields rather
+    # than converting an aware taken_at to the host timezone or to UTC.
+    taken_wallclock = taken_time.replace(tzinfo=None)
+    delta_seconds = int((filename_time - taken_wallclock).total_seconds())
+    check = "warn" if abs(delta_seconds) > FILENAME_TIME_WARN_SECONDS else "ok"
+    return delta_seconds, check
+
+
+def _video_time_warning_summary(records: list[dict[str, Any]]) -> str | None:
+    provenanced_videos = [
+        record for record in records
+        if record.get("media_type") == "video" and isinstance(record.get("taken_at_provenance"), dict)
+    ]
+    warn_count = sum(record["taken_at_provenance"].get("filename_check") == "warn" for record in provenanced_videos)
+    utc_fallback_count = sum(record["taken_at_provenance"].get("resolution") == "utc_fallback" for record in provenanced_videos)
+    if warn_count == 0 and utc_fallback_count == 0:
+        return None
+    return f"Kontrola czasu klipów: warn={warn_count}, utc_fallback={utc_fallback_count} (próg warn: {FILENAME_TIME_WARN_SECONDS} s)."
+
+
 def _apply_video_time_postpass(
     records: list[dict[str, Any]],
     candidates_by_photo_id: dict[str, _VideoTimeCandidate],
@@ -591,6 +636,9 @@ def _apply_video_time_postpass(
                 "applied_offset": None,
                 "evidence_photo_id": None,
             }
+        filename_delta_s, filename_check = _video_filename_time_check(record)
+        provenance["filename_delta_s"] = filename_delta_s
+        provenance["filename_check"] = filename_check
         record["taken_at_provenance"] = provenance
 
 
@@ -906,6 +954,9 @@ def scan_project(
         )
 
     _apply_video_time_postpass(records, video_time_candidates)
+    time_warning = _video_time_warning_summary(records)
+    if time_warning is not None:
+        video_warnings.append(time_warning)
 
     present_ids = {record["photo_id"] for record in records}
     for photo_id in sorted(preserve_missing_ids or set()):

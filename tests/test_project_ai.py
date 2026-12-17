@@ -59,6 +59,8 @@ from photo_inventory.ai.pipeline import (
 from photo_inventory.project_scan import (
     MANIFEST_SCHEMA,
     MOMENTS_SCHEMA,
+    FILENAME_TIME_WARN_SECONDS,
+    _video_time_warning_summary,
     _VideoTimeCandidate,
     _apply_video_time_postpass,
     _probe_video,
@@ -255,6 +257,8 @@ class ProjectScanTests(unittest.TestCase):
                 "resolution": "quicktime_wallclock_naive",
                 "applied_offset": None,
                 "evidence_photo_id": None,
+                "filename_delta_s": None,
+                "filename_check": "n/d",
             })
             self.assertEqual((second["width"], second["height"]), (1080, 1920))
             self.assertFalse(second["has_audio"])
@@ -265,6 +269,8 @@ class ProjectScanTests(unittest.TestCase):
                 "resolution": "utc_fallback",
                 "applied_offset": "+00:00",
                 "evidence_photo_id": None,
+                "filename_delta_s": None,
+                "filename_check": "n/d",
             })
             self.assertEqual(set(second), {
                 "photo_id", "media_type", "relative_path", "folder_tags", "taken_at",
@@ -601,9 +607,9 @@ class ProjectScanTests(unittest.TestCase):
             )
 
         records = [
-            {"photo_id": "quicktime", "media_type": "video", "taken_at": quicktime_taken_at},
-            {"photo_id": "naive", "media_type": "video", "taken_at": naive_taken_at},
-            {"photo_id": "mtime", "media_type": "video", "taken_at": mtime_taken_at},
+            {"photo_id": "quicktime", "media_type": "video", "relative_path": "quicktime.mov", "taken_at": quicktime_taken_at},
+            {"photo_id": "naive", "media_type": "video", "relative_path": "naive.mp4", "taken_at": naive_taken_at},
+            {"photo_id": "mtime", "media_type": "video", "relative_path": "mtime.mp4", "taken_at": mtime_taken_at},
         ]
         _apply_video_time_postpass(records, {
             "quicktime": quicktime_candidate,
@@ -616,6 +622,86 @@ class ProjectScanTests(unittest.TestCase):
         self.assertEqual([record["taken_at_provenance"]["resolution"] for record in records], [
             "quicktime_wallclock_naive", "naive_unconverted", "file_mtime_host_local",
         ])
+        self.assertEqual([record["taken_at_provenance"]["filename_delta_s"] for record in records], [None, None, None])
+        self.assertEqual([record["taken_at_provenance"]["filename_check"] for record in records], ["n/d", "n/d", "n/d"])
+
+    def test_video_filename_check_uses_structured_prefix_and_preserves_naive_behavior(self):
+        self.assertEqual(FILENAME_TIME_WARN_SECONDS, 1800)
+        quicktime = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00"),
+            "com.apple.quicktime.creationdate", "quicktime_wallclock_naive",
+        )
+        aware = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00Z"), "creation_time", "aware_creation_time",
+        )
+        naive = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00"), "creation_time", "naive_unconverted",
+        )
+        mtime = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00"), "file_mtime", "file_mtime_host_local",
+        )
+        records = [
+            {"photo_id": "ok", "media_type": "video", "relative_path": "20260601_103000.mp4",
+             "taken_at": "2026-06-01T10:00:00"},
+            {"photo_id": "warn", "media_type": "video", "relative_path": "20260601_110001.mp4",
+             "taken_at": "2026-06-01T10:00:00"},
+            {"photo_id": "n-d", "media_type": "video", "relative_path": "prefix_20260601_100000.mp4",
+             "taken_at": "2026-06-01T10:00:00"},
+            {"photo_id": "legacy-naive", "media_type": "video", "relative_path": "20260601_100100.mp4",
+             "taken_at": "2026-06-01T10:00:00"},
+        ]
+        _apply_video_time_postpass(records, {
+            "ok": quicktime, "warn": aware, "n-d": mtime, "legacy-naive": naive,
+        })
+        by_id = {record["photo_id"]: record for record in records}
+        self.assertEqual(by_id["ok"]["taken_at_provenance"]["filename_delta_s"], 1800)
+        self.assertEqual(by_id["ok"]["taken_at_provenance"]["filename_check"], "ok")
+        self.assertEqual(by_id["warn"]["taken_at"], "2026-06-01T10:00:00+00:00")
+        self.assertEqual(by_id["warn"]["taken_at_provenance"]["filename_delta_s"], 3601)
+        self.assertEqual(by_id["warn"]["taken_at_provenance"]["filename_check"], "warn")
+        self.assertIsNone(by_id["n-d"]["taken_at_provenance"]["filename_delta_s"])
+        self.assertEqual(by_id["n-d"]["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertEqual(by_id["legacy-naive"]["taken_at"], "2026-06-01T10:00:00")
+        self.assertEqual(by_id["legacy-naive"]["taken_at_provenance"]["resolution"], "naive_unconverted")
+        self.assertEqual(by_id["legacy-naive"]["taken_at_provenance"]["filename_delta_s"], 60)
+        self.assertEqual(by_id["legacy-naive"]["taken_at_provenance"]["filename_check"], "ok")
+
+    def test_video_filename_invalid_calendar_datetime_is_not_a_match(self):
+        candidate = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00"), "creation_time", "naive_unconverted",
+        )
+        record = {
+            "photo_id": "invalid-date", "media_type": "video",
+            "relative_path": "20261340_250000.mp4",
+            "taken_at": "2026-06-01T10:00:00",
+        }
+        _apply_video_time_postpass([record], {"invalid-date": candidate})
+        self.assertIsNone(record["taken_at_provenance"]["filename_delta_s"])
+        self.assertEqual(record["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertIsNone(_video_time_warning_summary([record]), "invalid dates are not counted as filename warnings")
+
+    def test_video_provenance_has_exactly_seven_keys_after_filename_check(self):
+        raw_value = "2026-06-01T10:00:00Z"
+        candidate = _video_metadata_time_candidate({"format": {"tags": {"creation_time": raw_value}}})
+        photo = {
+            "photo_id": "photo-evidence", "media_type": "photo", "relative_path": "evidence.jpg",
+            "taken_at": "2026-06-01T11:00:00+01:00",
+        }
+        video = {
+            "photo_id": "video-schema", "media_type": "video", "relative_path": "20260601_100000.mp4",
+            "taken_at": "temporary host-local value",
+        }
+        _apply_video_time_postpass([photo, video], {video["photo_id"]: candidate})
+        provenance = video["taken_at_provenance"]
+        self.assertEqual(set(provenance), {
+            "source", "raw_value", "resolution", "applied_offset", "evidence_photo_id",
+            "filename_delta_s", "filename_check",
+        })
+        self.assertEqual(provenance, {
+            "source": "creation_time", "raw_value": raw_value, "resolution": "window_photo_offset",
+            "applied_offset": "+01:00", "evidence_photo_id": "photo-evidence",
+            "filename_delta_s": -3600, "filename_check": "warn",
+        })
 
     def test_video_without_time_candidate_is_left_untouched(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -674,6 +760,74 @@ class ProjectScanTests(unittest.TestCase):
             self.assertEqual(video["taken_at"], "2026-06-01T10:00:00+00:00")
             self.assertEqual(video["taken_at_provenance"]["resolution"], "utc_fallback")
             self.assertEqual(preserved, preserved_photo)
+
+    def test_scan_video_timestamp_warning_summary_is_conditional_and_counts_warn_and_fallback(self):
+        candidate = _VideoTimeCandidate(
+            datetime.fromisoformat("2026-06-01T10:00:00Z"), "creation_time", "aware_creation_time",
+        )
+
+        def scan_fixture(root: Path, label: str, *, filename: str, with_photo: bool):
+            source, project = root / f"source-{label}", root / f"project-{label}"
+            video_path = source / "day" / filename
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            video_path.write_bytes(b"synthetic video bytes")
+            if with_photo:
+                _write_jpeg(source / "day" / "offset.jpg")
+
+            def inspect_photo(path, *_args):
+                has_offset = path.name == "offset.jpg"
+                return {
+                    "dimensions": {"width_px": 80, "height_px": 50},
+                    "exif_orientation": 1,
+                    "orientation": "landscape",
+                    "exif_datetime": {
+                        "value": "2026:06:01 11:00:00" if has_offset else None,
+                        "timezone": "+01:00" if has_offset else None,
+                    },
+                    "gps": {"status": "brak"},
+                    "read_status": "ok",
+                    "read_error": None,
+                }
+
+            with (
+                patch("photo_inventory.project_scan.shutil.which", side_effect=lambda name: f"/mock/{name}"),
+                patch("photo_inventory.project_scan.core._inspect_photo", side_effect=inspect_photo),
+                patch("photo_inventory.project_scan._probe_video", return_value={
+                    "duration_s": 4.0, "width": 640, "height": 360, "fps": 30.0,
+                    "has_audio": False, "taken_at": "2026-06-01T10:00:00",
+                    "_time_candidate": candidate,
+                }),
+                patch("photo_inventory.project_scan._write_video_preview", return_value=("ready", None)),
+            ):
+                return scan_project(
+                    source, f"warning-{label}", project_dir=project,
+                    gallery_state_path=root / f"gallery-{label}.json",
+                )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            clean = scan_fixture(root, "clean", filename="clip.mp4", with_photo=True)
+            warned = scan_fixture(root, "warn", filename="20260601_120001.mp4", with_photo=True)
+            fallback = scan_fixture(root, "fallback", filename="random.mp4", with_photo=False)
+
+        timestamp_warning = lambda manifest: [
+            warning for warning in manifest["warnings"]
+            if warning.startswith("Kontrola czasu klipów:")
+        ]
+        clean_video = next(item for item in clean["photos"] if item.get("media_type") == "video")
+        warned_video = next(item for item in warned["photos"] if item.get("media_type") == "video")
+        fallback_video = next(item for item in fallback["photos"] if item.get("media_type") == "video")
+        self.assertEqual(clean_video["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertEqual(timestamp_warning(clean), [])
+        self.assertEqual(warned_video["taken_at_provenance"]["filename_delta_s"], 3601)
+        self.assertEqual(warned_video["taken_at_provenance"]["filename_check"], "warn")
+        self.assertEqual(timestamp_warning(warned), [
+            "Kontrola czasu klipów: warn=1, utc_fallback=0 (próg warn: 1800 s).",
+        ])
+        self.assertEqual(fallback_video["taken_at_provenance"]["filename_check"], "n/d")
+        self.assertEqual(timestamp_warning(fallback), [
+            "Kontrola czasu klipów: warn=0, utc_fallback=1 (próg warn: 1800 s).",
+        ])
 
     def test_place_label_rejects_coordinates_and_absolute_paths(self):
         from photo_inventory.project_scan import _safe_place_label
@@ -1811,6 +1965,7 @@ class AiPipelineTests(unittest.TestCase):
                     "source": "creation_time", "raw_value": "SYNTHETIC_RAW_PROVENANCE_NOT_FOR_GEMINI",
                     "resolution": "window_photo_offset", "applied_offset": "+00:00",
                     "evidence_photo_id": photo_ids[0],
+                    "filename_delta_s": 900, "filename_check": "ok",
                 },
                 "duration_s": 12.0,
                 "has_audio": True,
@@ -1902,7 +2057,9 @@ class AiPipelineTests(unittest.TestCase):
                 *(part.text for part in call["contents"] if isinstance(getattr(part, "text", None), str)),
             ])
             self.assertNotIn("window_photo_offset", request_text)
+            self.assertNotIn("filename_delta_s", request_text)
             self.assertNotIn("SYNTHETIC_RAW_PROVENANCE_NOT_FOR_GEMINI", request_text)
+            self.assertNotIn("filename_check", request_text)
             for photo_id in all_ids:
                 self.assertNotIn(photo_id, request_text, "raw manifest IDs must not be sent in headers, metadata, or labels")
             for index, (item, expected_id) in enumerate(zip(metadata, expected_batch)):
@@ -3476,6 +3633,7 @@ class AiPipelineTests(unittest.TestCase):
             "source": "creation_time", "raw_value": "SYNTHETIC_RAW_PROVENANCE_NOT_FOR_API",
             "resolution": "window_photo_offset", "applied_offset": "+01:00",
             "evidence_photo_id": "synthetic-evidence",
+            "filename_delta_s": -1900, "filename_check": "warn",
         }
         item["folder_tags"] = ["Oman", r"C:\Photos", "23.1, 56.2"]
         item["place_label"] = r"C:\Photos\Oman"
