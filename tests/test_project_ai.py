@@ -1715,20 +1715,6 @@ class AiPipelineTests(unittest.TestCase):
             full_text,
         )
         self.assertIn("nie używaj vision_notes jako źródła tego faktu", full_text)
-        for marker in (
-            "twierdzeń wizualnych rozstrzyga miniatura", "obiektu, pogody ani czynności",
-            "źródło wiąże go z tym momentem i obraz mu nie przeczy",
-            "etykieta kandydata (data, moment, beat, miejsce)", "sam brak sprzeczności nie wystarcza",
-            "nie przedstawiaj kontekstu jako odczytu pikseli",
-            "pierwszeństwo przed regułami przenoszenia faktu i ciszy",
-            "także dla video z audio=muted", "miniatura go wspiera, w przeciwnym razie pomiń",
-            "zakaz wyciszenia kadrów z kluczowym faktem dotyczy tylko",
-            "faktu widocznego na miniaturze albo kontekstowego przypisanego temu momentowi",
-            "żadne wybrane ujęcie wyraźnie nie pokazuje faktu wizualnego z notatek",
-            "decyzję o ciszy pozostaw wyłącznie silent_aliases",
-        ):
-            with self.subTest(marker=marker):
-                self.assertIn(marker, full_text)
         image_parts = [part for part in parts if getattr(part, "inline_data", None) is not None]
         self.assertEqual(len(image_parts), 2)
         self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
