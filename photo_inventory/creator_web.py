@@ -1023,7 +1023,7 @@ class CreatorApp:
         *,
         exclude_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Return burst alternatives and locally ranked semantic matches or query results."""
+        """Return same-moment cards plus chronological or query-ranked alternatives."""
         if query is not None and (not isinstance(query, str) or len(query) > 200):
             raise ValueError("Hasło wyszukiwania może mieć maksymalnie 200 znaków.")
         query = query.strip() if isinstance(query, str) else ""
@@ -1038,19 +1038,27 @@ class CreatorApp:
         vision_config: dict[str, Any] = {}
         index_available = False
         try:
-            from .vision_index import (
-                create_embedder, embedding_map, load_cached_embedding_index,
-                load_vision_config, model_status,
-            )
-            status = model_status(self.config_path, repository_root=self.repo_root)
-            if status["ready"]:
-                index = load_cached_embedding_index(project_id, folder / "embeddings.npz", model_id=status["model_id"])
-                embeddings = embedding_map(index)
-                index_available = bool(embeddings)
-                if query:
+            from .vision_index import load_vision_config
+            vision_config = load_vision_config(self.config_path)
+            if query:
+                from .vision_index import (
+                    create_embedder, embedding_map, load_cached_embedding_index,
+                    model_status,
+                )
+                status = model_status(self.config_path, repository_root=self.repo_root)
+                if status["ready"]:
+                    index = load_cached_embedding_index(
+                        project_id, folder / "embeddings.npz", model_id=status["model_id"],
+                    )
+                    embeddings = embedding_map(index)
+                    index_available = bool(embeddings)
                     embedder = create_embedder(self.config_path, repository_root=self.repo_root)
                     query_embedding = embedder.encode_text([query])[0]
-            vision_config = load_vision_config(self.config_path)
+            else:
+                # Show the index action accurately without opening or decoding
+                # embeddings.npz; chronological recommendations need no ONNX data.
+                embedding_path = folder / "embeddings.npz"
+                index_available = embedding_path.is_file() and not embedding_path.is_symlink()
         except (ImportError, OSError, ValueError, RuntimeError):
             embeddings = {}
             query_embedding = None
@@ -1062,10 +1070,10 @@ class CreatorApp:
             exclude_ids=excluded,
             max_per_burst=(vision_config.get("text_max_per_burst_alternatives", 2) if query else 1),
         )
-        if query and query_embedding is not None and embeddings:
+        if not query:
+            result["matching_mode"] = "Kolejność czasowa (czas i GPS)"
+        elif query_embedding is not None and embeddings:
             result["matching_mode"] = "ONNX · tekst→obraz"
-        elif not query and photo_id in embeddings:
-            result["matching_mode"] = "ONNX · obraz↔obraz"
         else:
             result["matching_mode"] = "Lokalny fallback leksykalny"
         result["index_available"] = index_available

@@ -176,16 +176,17 @@ class HybridSearchTests(unittest.TestCase):
         self.assertEqual([card["match_source"] for card in cards], ["onnx", "lexical"])
         self.assertEqual([card["similarity"] for card in cards], [0.113, 0.060])
 
-    def test_image_to_image_still_uses_one_best_card_per_burst(self):
+    def test_empty_query_uses_chronology_and_does_not_run_image_matching_or_burst_cap(self):
         candidates = {
-            "000000000061": {"score": 0.90},
-            "000000000062": {"score": 0.95},
+            "000000000061": {"score": 0.90, "note": "Wielbłąd na pustyni."},
+            "000000000062": {"score": 0.95, "note": "Wielbłąd na pustyni."},
         }
         result = self.rank(
             candidates, query="", bursts=[["000000000061", "000000000062"]],
-            max_per_burst=3,
+            max_per_burst=1,
         )["similar"]
-        self.assertEqual([c["photo_id"] for c in result], ["000000000062"])
+        self.assertEqual([card["photo_id"] for card in result], ["000000000061", "000000000062"])
+        self.assertTrue(all("similarity" not in card and "match_source" not in card for card in result))
 
 
 if __name__ == "__main__":

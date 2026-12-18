@@ -424,7 +424,7 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(result_ids, set(extra_ids), "Text alternatives now allow two representatives from a burst")
         self.assertFalse(set(self.ids) & result_ids)
 
-    def test_visual_alternatives_ignore_filename_tags_and_use_default_point_seventy_seven_threshold(self):
+    def test_empty_query_sorts_candidates_without_image_or_lexical_matching(self):
         ids = ["111111111111", "222222222222", "333333333333", "444444444444"]
         by_id = {
             ids[0]: {"photo_id": ids[0], "relative_path": "base.jpg"},
@@ -436,38 +436,18 @@ class CreatorWebTests(unittest.TestCase):
             {"photo_id": ids[0], "vision_notes": "Samochód i kierownica, auto na drodze."},
             *[{"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids[1:]],
         ]})
-        cos_a, cos_b, cos_low = 0.94, 0.96, 0.76
-        result = rank_alternatives(
-            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
-            embeddings={
-                ids[0]: [1.0, 0.0],
-                ids[1]: [cos_a, (1 - cos_a**2) ** 0.5],
-                ids[2]: [cos_b, (1 - cos_b**2) ** 0.5],
-                ids[3]: [cos_low, (1 - cos_low**2) ** 0.5],
-            },
-        )
+        with (
+            patch("photo_inventory.creator_alternatives.image_features", side_effect=AssertionError("image matching ran")),
+            patch("photo_inventory.creator_alternatives._lexical_strength", side_effect=AssertionError("lexical matching ran")),
+        ):
+            result = rank_alternatives(
+                self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
+                embeddings={ids[0]: [1.0, 0.0], ids[1]: [0.99, 0.01], ids[2]: [0.90, 0.10], ids[3]: [0.76, 0.24]},
+                query_embedding=[1.0, 0.0],
+            )
         cards = result["similar"]
-        self.assertEqual([card["photo_id"] for card in cards], [ids[2], ids[1]])
-        self.assertAlmostEqual(cards[0]["similarity"], cos_b, places=3)
-        self.assertAlmostEqual(cards[1]["similarity"], cos_a, places=3)
-        self.assertNotEqual([card["similarity"] for card in cards], [1.0, 1.0])
-
-    def test_image_mode_adaptive_cutoff_removes_low_background_similarity(self):
-        ids = ["111111111111", "222222222222", "333333333333"]
-        by_id = {photo_id: {"photo_id": photo_id, "relative_path": f"{photo_id}.jpg"} for photo_id in ids}
-        self.write_json("vision_notes.json", {"photos": [
-            {"photo_id": photo_id, "vision_notes": "orchid violin satellite"} for photo_id in ids
-        ]})
-
-        def vector(similarity):
-            return [similarity, (1 - similarity**2) ** 0.5]
-
-        result = rank_alternatives(
-            self.project_id, ids[0], self.project, by_id, {"episodes": []}, "",
-            embeddings={ids[0]: vector(1.0), ids[1]: vector(0.918), ids[2]: vector(0.847)},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], [ids[1]])
-        self.assertAlmostEqual(result["similar"][0]["similarity"], 0.918, places=3)
+        self.assertEqual([card["photo_id"] for card in cards], [ids[3], ids[1], ids[2]])
+        self.assertTrue(all("similarity" not in card for card in cards))
 
     def test_onnx_text_query_adaptive_cutoff_keeps_dense_themes_and_rejects_weak_or_empty(self):
         ids = [f"{number:012d}" for number in range(1, 8)]
@@ -522,15 +502,16 @@ class CreatorWebTests(unittest.TestCase):
             video_id: {"photo_id": video_id, "relative_path": "street.mp4", "media_type": "video", "duration_s": 73.4, "has_audio": True},
         }
         result = rank_alternatives(
-            self.project_id, photo_id, self.project, by_id, {"episodes": []}, "",
+            self.project_id, photo_id, self.project, by_id, {"episodes": []}, "ulica",
             embeddings={photo_id: [1.0, 0.0], video_id: [0.99, 0.1]},
+            query_embedding=[1.0, 0.0],
         )
         self.assertEqual(len(result["similar"]), 1)
         card = result["similar"][0]
         self.assertEqual((card["media_type"], card["duration_s"], card["has_audio"]), ("video", 73.4, True))
         self.assertTrue(card["thumb_url"].endswith(video_id))
 
-    def test_vision_index_cli_accepts_project_id_and_matching_modes_are_precise(self):
+    def test_vision_index_cli_and_alternative_matching_modes_are_precise(self):
         output = io.StringIO()
         with patch("photo_inventory.vision_index.build_project_index", return_value={"indexed_count": 2}) as build:
             with redirect_stdout(output):
@@ -538,25 +519,40 @@ class CreatorWebTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(build.call_args.args[0], project_dir_for("cli-test-project"))
 
+        embedding_path = self.project / "embeddings.npz"
+        self.assertFalse(embedding_path.exists())
+        with (
+            patch("photo_inventory.vision_index.model_status") as model_status,
+            patch("photo_inventory.vision_index.load_cached_embedding_index") as load_index,
+            patch("photo_inventory.vision_index.create_embedder") as create_embedder,
+        ):
+            chronological = self.app.alternatives(self.project_id, self.ids[0])
+            whitespace = self.app.alternatives(self.project_id, self.ids[0], query="   ")
+        self.assertEqual(chronological["matching_mode"], "Kolejność czasowa (czas i GPS)")
+        self.assertEqual(whitespace["matching_mode"], "Kolejność czasowa (czas i GPS)")
+        self.assertFalse(chronological["index_available"])
+        model_status.assert_not_called()
+        load_index.assert_not_called()
+        create_embedder.assert_not_called()
+
         fake_index = {"photo_ids": self.ids, "vectors": [[1.0, 0.0], [0.9, 0.1]]}
         fake_embedder = Mock()
         fake_embedder.encode_text.return_value = [[1.0, 0.0]]
         with (
             patch("photo_inventory.vision_index.model_status", return_value={"ready": True, "model_id": "siglip-test"}),
-            patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=fake_index),
+            patch("photo_inventory.vision_index.load_cached_embedding_index", return_value=fake_index) as load_index,
             patch("photo_inventory.vision_index.create_embedder", return_value=fake_embedder),
         ):
-            image_mode = self.app.alternatives(self.project_id, self.ids[0])
             text_mode = self.app.alternatives(self.project_id, self.ids[0], query="szukanie")
-        self.assertEqual(image_mode["matching_mode"], "ONNX · obraz↔obraz")
         self.assertEqual(text_mode["matching_mode"], "ONNX · tekst→obraz")
-        self.assertTrue(image_mode["index_available"])
         self.assertTrue(text_mode["index_available"])
+        load_index.assert_called_once()
+        fake_embedder.encode_text.assert_called_once_with(["szukanie"])
 
     def test_ascii_query_stemming_uses_transliterated_suffixes(self):
         self.assertEqual(query_terms("zamków"), ["zamk"])
 
-    def test_alternatives_require_explicit_description_and_limit_to_one_per_burst(self):
+    def test_empty_query_returns_all_remaining_candidates_without_vision_filter_or_burst_cap(self):
         extra_ids = ["000000000003", "000000000004", "000000000005"]
         manifest = self.app._manifest(self.project)
         for index, photo_id in enumerate(extra_ids, start=3):
@@ -581,45 +577,10 @@ class CreatorWebTests(unittest.TestCase):
         response = json.loads(body)
         self.assertEqual([photo["photo_id"] for photo in response["photos"]], [self.ids[1]])
         similar_ids = [photo["photo_id"] for photo in response["similar_photos"]]
-        self.assertIn(extra_ids[0], similar_ids)
-        self.assertNotIn(extra_ids[1], similar_ids, "An inherited burst description must not make an undescribed sibling eligible")
+        self.assertEqual(similar_ids, extra_ids)
         self.assertNotIn(self.ids[0], similar_ids)
         self.assertNotIn(self.ids[1], similar_ids)
-        self.assertNotIn(extra_ids[2], similar_ids)
-        self.assertEqual(response["similar_photos"], sorted(response["similar_photos"], key=lambda photo: -photo["similarity"]))
-
-    def test_alternatives_filter_people_and_car_interiors_and_ignore_generic_photo_words(self):
-        extra_ids = [f"{number:012d}" for number in range(3, 8)]
-        manifest = self.app._manifest(self.project)
-        for index, photo_id in enumerate(extra_ids, start=3):
-            Image.new("RGB", (50, 30), (index * 20, 110, 140)).save(self.project / "previews" / f"{photo_id}.jpg")
-            manifest["photos"].append({"photo_id": photo_id, "relative_path": f"day{index}/frame.jpg", "preview_path": f"previews/{photo_id}.jpg", "taken_at": None})
-        self.write_json("manifest.json", manifest)
-        self.write_json("moments.json", {"episodes": [
-            {"moment_id": "coast", "photo_ids": [self.ids[0]], "bursts": [{"burst_id": "coast-base", "photo_ids": [self.ids[0]]}]},
-            {"moment_id": "related", "photo_ids": extra_ids, "bursts": [{"burst_id": "related-burst", "photo_ids": extra_ids}]},
-        ]})
-        self.write_json("vision_notes.json", {"photos": [
-            {"photo_id": self.ids[0], "vision_notes": "Widok morza, fale i skalisty brzeg; krajobraz z niebem i chmurami."},
-            {"photo_id": extra_ids[0], "vision_notes": "Portret kobiety na tle morza, fale i brzeg; widoczny kadr krajobrazu."},
-            {"photo_id": extra_ids[1], "vision_notes": "Selfie pary na tle oceanu, fale i skalisty brzeg; widok zdjęcia."},
-            {"photo_id": extra_ids[2], "vision_notes": "Wnętrze samochodu, szyby i siedzenia; widok morza oraz fal za oknem."},
-            {"photo_id": extra_ids[3], "vision_notes": "Morze, fale i skalisty brzeg pod niebem z chmurami."},
-            {"photo_id": extra_ids[4], "vision_notes": "Morze i fale, widoczny kadr z chmurami oraz niebem."},
-        ]})
-        response = self.app.alternatives(self.project_id, self.ids[0])
-        similar_ids = [card["photo_id"] for card in response["similar"]]
-        self.assertEqual(similar_ids, [extra_ids[3]], "People/selfie and car interior should be filtered; only one described frame per burst is allowed")
-
-        # A car-interior base must not be matched to a landscape merely because
-        # a window view mentions the same sea vocabulary.
-        self.write_json("vision_notes.json", {"photos": [
-            {"photo_id": self.ids[0], "vision_notes": "Wnętrze auta: kokpit, kierownica, siedzenia i lusterko."},
-            {"photo_id": extra_ids[0], "vision_notes": "Krajobraz morza, fale i klify pod niebem z chmurami."},
-            {"photo_id": extra_ids[1], "vision_notes": "Wnętrze samochodu, kokpit i siedzenia obok kierownicy."},
-        ]})
-        response = self.app.alternatives(self.project_id, self.ids[0])
-        self.assertEqual([card["photo_id"] for card in response["similar"]], [extra_ids[1]])
+        self.assertTrue(all("similarity" not in photo for photo in response["similar_photos"]))
 
     def test_ai_video_preference_persists_and_legacy_default_is_derived_once(self):
         state_path = self.project / "creator_state.json"
@@ -820,7 +781,9 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Ten sam moment", html)
         self.assertIn("Podobny temat / kadr", html)
         self.assertIn("alt-search", html)
-        self.assertIn("Opcjonalnie wpisz słowo lub hasło", html)
+        self.assertIn("Wpisz słowo lub hasło, aby wyszukać wizualnie", html)
+        self.assertIn("puste pole sortuje po czasie", html)
+        self.assertIn("Najbliższe czasowo / wyniki wyszukiwania (żółta ramka)", html)
         self.assertIn("Wyczyść", html)
         self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
         self.assertIn("Odśwież indeks ONNX", html)
@@ -828,7 +791,14 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('mediaFilter==="photo"?"&media_type=photo":""', compact(compact_script(html)))
         self.assertIn("Pokaż też już użyte", html)
         self.assertIn("Szukaj po treści zdjęcia", html)
-        self.assertIn("ONNX · podobieństwo obraz→obraz", html)
+        script = compact_script(html)
+        compact_js = compact(script)
+        self.assertIn('searchButton.onclick=()=>runSearch(input.value)', compact_js)
+        self.assertIn('input.onkeydown=(event)=>{if(event.key==="Enter")', compact_js)
+        self.assertIn('clearButton.onclick=()=>{input.value="";saveDraft(input.dataset.draftKey,"");runSearch("");', compact_js)
+        self.assertIn('value.trim()?"?query="+encodeURIComponent(value.trim()):""', compact_js)
+        self.assertIn('results.replaceChildren()', compact_js)
+        self.assertNotIn("obraz↔obraz", html)
         self.assertIn("Wystąpili", html)
         self.assertIn("Film realizowany był w", html)
         self.assertIn("Muzyka", html)

@@ -3539,10 +3539,10 @@
         input.dataset.draftKey = `alternative-search-${index}`;
         input.value = restoreDraft(input.dataset.draftKey);
         input.placeholder =
-          "Słowo lub hasło, np. wielbłąd, plaża, kawa, różowe auto";
+          "Wpisz słowo lub hasło, np. wielbłąd, plaża, kawa, różowe auto";
         input.setAttribute(
           "aria-label",
-          "Szukaj podobnych zdjęć po słowie lub haśle",
+          "Wyszukaj wizualnie zdjęcia po słowie lub haśle; puste pole sortuje po czasie",
         );
         const buttons = document.createElement("div");
         buttons.className = "alt-search-buttons";
@@ -3557,7 +3557,7 @@
         const hint = document.createElement("div");
         hint.className = "muted alt-search-hint";
         hint.textContent =
-          "Opcjonalnie wpisz słowo lub hasło (np. wielbłąd, plaża, kawa, różowe auto) — zostaw puste dla dopasowania automatycznego";
+          "Wpisz słowo lub hasło, aby wyszukać wizualnie — puste pole sortuje po czasie";
         buttons.append(searchButton, clearButton);
         search.append(input, buttons, hint);
         heading.append(search);
@@ -3572,7 +3572,7 @@
             empty.className = "muted";
             empty.textContent = input.value.trim()
               ? "Nie znaleziono zdjęć pasujących do hasła."
-              : "Brak podobnych kadrów na podstawie lokalnych opisów.";
+              : "Brak pozostałych zdjęć do pokazania.";
             results.append(empty);
             return;
           }
@@ -3586,6 +3586,10 @@
         const runSearch = async (value) => {
           searchButton.disabled = true;
           clearButton.disabled = true;
+          results.replaceChildren();
+          hint.textContent = value.trim()
+            ? "Wyszukiwanie wizualne po haśle…"
+            : "Odświeżam kolejność czasową…";
           try {
             const endpoint =
               "/api/project/" +
@@ -3598,10 +3602,10 @@
             const response = await api(
               withExcludedPhotos(endpoint + suffix, getExcludeIds(), allowUsed), null, "GET",
             );
-            hint.textContent = response.matching_mode === "ONNX · tekst→obraz"
-              ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
-              : response.matching_mode === "ONNX · obraz↔obraz"
-                ? "ONNX · podobieństwo obraz→obraz"
+            hint.textContent = response.matching_mode === "Kolejność czasowa (czas i GPS)"
+              ? "Najbliższe czasowo · kolejność według czasu i GPS"
+              : response.matching_mode === "ONNX · tekst→obraz"
+                ? "ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)"
                 : "Lokalny fallback leksykalny · opisy, nazwy plików i tagi";
             renderResults(response.similar_photos || []);
           } catch (error) {
@@ -3658,7 +3662,7 @@
           const legend = document.createElement("div");
           legend.className = "alt-legend";
           legend.innerHTML =
-            '<span><i class="legend-dot same"></i> Ten sam moment</span><span><i class="legend-dot similar"></i> Podobieństwo obraz→obraz (żółta ramka)</span>';
+            '<span><i class="legend-dot same"></i> Ten sam moment</span><span><i class="legend-dot similar"></i> Najbliższe czasowo / wyniki wyszukiwania (żółta ramka)</span>';
           const modeLabel = document.createElement("div");
           modeLabel.className = "muted";
           modeLabel.textContent = r.matching_mode || "Lokalny fallback leksykalny";
