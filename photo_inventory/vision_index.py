@@ -41,7 +41,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "same_moment_window_minutes": 60,
     "same_moment_geo_radius_m": 3000.0,
     "same_moment_max_results": 36,
-    "similar_geo_boost_weight": 0.025,
 }
 
 
@@ -120,7 +119,6 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
         ("text_top_margin", 0.045),
         ("lexical_bonus", 0.06),
         ("category_mismatch_penalty", 0.12),
-        ("similar_geo_boost_weight", 0.025),
     ):
         value = values.get(key)
         try:

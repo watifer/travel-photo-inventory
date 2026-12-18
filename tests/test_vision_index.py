@@ -89,7 +89,7 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["same_moment_window_minutes"], 60)
             self.assertEqual(result["same_moment_geo_radius_m"], 3000.0)
             self.assertEqual(result["same_moment_max_results"], 36)
-            self.assertEqual(result["similar_geo_boost_weight"], 0.025)
+            self.assertNotIn("similar_geo_boost_weight", result)
 
     def test_same_moment_and_geo_config_values_are_cast_and_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -98,8 +98,7 @@ class VisionIndexOfflineTests(unittest.TestCase):
                 "vision_index:\n"
                 "  same_moment_window_minutes: 120\n"
                 "  same_moment_geo_radius_m: 1250\n"
-                "  same_moment_max_results: 48\n"
-                "  similar_geo_boost_weight: 0.4\n",
+                "  same_moment_max_results: 48\n",
                 encoding="utf-8",
             )
             result = vision_index.load_vision_config(config)
@@ -107,7 +106,6 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["same_moment_geo_radius_m"], 1250.0)
             self.assertIsInstance(result["same_moment_geo_radius_m"], float)
             self.assertEqual(result["same_moment_max_results"], 48)
-            self.assertEqual(result["similar_geo_boost_weight"], 0.4)
 
             invalid_values = (
                 ("same_moment_window_minutes", "4", 60),
@@ -122,10 +120,6 @@ class VisionIndexOfflineTests(unittest.TestCase):
                 ("same_moment_max_results", "201", 36),
                 ("same_moment_max_results", "2.0", 36),
                 ("same_moment_max_results", "false", 36),
-                ("similar_geo_boost_weight", "-0.01", 0.025),
-                ("similar_geo_boost_weight", "1.01", 0.025),
-                ("similar_geo_boost_weight", ".nan", 0.025),
-                ("similar_geo_boost_weight", "true", 0.025),
             )
             for key, value, expected in invalid_values:
                 with self.subTest(key=key, value=value):

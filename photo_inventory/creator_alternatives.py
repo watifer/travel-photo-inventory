@@ -253,7 +253,8 @@ def rank_alternatives(
     media_type: str = "all",
     max_per_burst: int | None = None,
 ) -> dict[str, Any]:
-    """Return local moment alternatives, semantic matches, or query results."""
+    """Return same-moment cards plus chronological recommendations or query matches."""
+    query = query.strip() if isinstance(query, str) else ""
     config = vision_config or {}
     if media_type not in {"all", "photo", "video"}:
         raise ValueError("media_type musi mieć wartość all, photo albo video.")
@@ -265,15 +266,11 @@ def rank_alternatives(
             candidate_id: photo for candidate_id, photo in by_id.items()
             if ("video" if photo.get("media_type") == "video" else "photo") == media_type
         }
-    image_min = float(config.get("image_min_similarity", 0.77))
-    image_margin = float(config.get("image_top_margin", 0.065))
     text_min = float(config.get("text_min_similarity", 0.088))
     text_margin = float(config.get("text_top_margin", 0.045))
-    category_penalty = float(config.get("category_mismatch_penalty", 0.12))
     same_window_minutes = _validated_config_int(config, "same_moment_window_minutes", 60, 5, 360)
     same_geo_radius_m = _validated_config_float(config, "same_moment_geo_radius_m", 3000.0, 100.0, 50000.0)
     same_max_results = _validated_config_int(config, "same_moment_max_results", 36, 1, 200)
-    geo_boost_weight = _validated_config_float(config, "similar_geo_boost_weight", 0.025, 0.0, 1.0)
     max_per_burst = max(1, int(max_per_burst or 1))
     exclude_set = set(exclude_ids or ())
     base_taken_at = _parse_taken_at(base_photo.get("taken_at")) if isinstance(base_photo, dict) else None
@@ -351,6 +348,56 @@ def rank_alternatives(
         timed_candidates.sort()
         same_ids = [candidate[3] for candidate in timed_candidates[:same_max_results]]
 
+    # The empty-search yellow panel is chronological, not a visual similarity
+    # pass. Block only the cards shown in the green panel so distant and
+    # same-moment overflow candidates remain available here.
+    blocked = set(same_ids) | {photo_id} | exclude_set
+    result_limit = max(1, min(24, int(result_limit)))
+    if not query:
+        def chronological_key(candidate_id: str) -> tuple[Any, ...]:
+            candidate = by_id[candidate_id]
+            relative_path = candidate.get("relative_path")
+            path_key = (relative_path if isinstance(relative_path, str) else str(relative_path or "")).casefold()
+            candidate_taken_at = _parse_taken_at(candidate.get("taken_at"))
+
+            if base_taken_at is None:
+                if candidate_taken_at is not None:
+                    return (0, candidate_taken_at.isoformat().casefold(), path_key, candidate_id)
+                return (1, path_key, candidate_id)
+
+            if candidate_taken_at is None:
+                return (1, path_key, candidate_id)
+            base_is_aware = base_taken_at.utcoffset() is not None
+            candidate_is_aware = candidate_taken_at.utcoffset() is not None
+            if base_is_aware == candidate_is_aware:
+                try:
+                    delta_s = abs((candidate_taken_at - base_taken_at).total_seconds())
+                except (TypeError, ValueError, OverflowError):
+                    delta_s = None
+                if delta_s is not None:
+                    distance_m = candidate_distance(candidate_id)
+                    return (
+                        0, 0, delta_s, distance_m is None,
+                        distance_m if distance_m is not None else math.inf,
+                        candidate_id,
+                    )
+
+            # Valid but timezone-incompatible timestamps have no comparable
+            # delta; keep them after comparable dates and sort them stably.
+            return (0, 1, candidate_taken_at.isoformat().casefold(), path_key, candidate_id)
+
+        chronological_ids = sorted(
+            (candidate_id for candidate_id in by_id if candidate_id not in blocked),
+            key=chronological_key,
+        )
+        return {
+            "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
+            "similar": [
+                _photo_card(project_id, by_id[candidate_id])
+                for candidate_id in chronological_ids[:result_limit]
+            ],
+        }
+
     notes_by_id: dict[str, str] = {}
     notes_path = folder / "vision_notes.json"
     if notes_path.is_file() and not notes_path.is_symlink():
@@ -383,12 +430,6 @@ def rank_alternatives(
                     notes_by_id.setdefault(pid, representative_note)
 
 
-    base_words, base_motifs, base_has_people, base_inside_car = image_features(notes_by_id.get(photo_id, ""))
-    source_features = base_words | base_motifs
-    # Only displayed same-moment cards are blocked; distant and over-limit
-    # candidates remain available to similar ranking and text search.
-    blocked = set(same_ids) | {photo_id} | exclude_set
-    result_limit = max(1, min(24, int(result_limit)))
     burst_for_photo: dict[str, str] = {}
     for episode_index, episode in enumerate(moments.get("episodes", [])):
         if not isinstance(episode, dict):
@@ -497,81 +538,4 @@ def rank_alternatives(
             "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
             "similar": query_cards,
         }
-
-    # Similar matches must have an actual Vision description. Inherited
-    # burst context helps score an unselected base photo, but must not turn
-    # every unlabelled frame in another burst into a duplicate suggestion.
-    lexical_candidates: list[tuple[float, str]] = []
-    strong_motifs = {"sea", "beach", "sunset", "cliff", "camel", "cattle", "trees", "coconut", "coffee_terrace", "vehicle", "mountain", "desert", "fog", "cave", "gate"}
-    if source_features:
-        for candidate_id, note in notes_by_id.items():
-            if candidate_id in blocked or candidate_id not in explicit_notes:
-                continue
-            candidate_words, candidate_motifs, candidate_has_people, candidate_inside_car = image_features(note)
-            if not base_has_people and not base_inside_car and (candidate_has_people or candidate_inside_car):
-                continue
-            if base_inside_car and not candidate_inside_car:
-                continue
-            shared_motifs = base_motifs & candidate_motifs
-            shared_words = base_words & candidate_words
-            matched_features = len(shared_motifs) + len(shared_words)
-            if matched_features < 2 and not (shared_motifs & strong_motifs):
-                continue
-            candidate_features = candidate_words | candidate_motifs
-            score = (2.0 * len(shared_motifs) + len(shared_words)) / math.sqrt(len(source_features) * len(candidate_features))
-            lexical_candidates.append((score, candidate_id))
-
-    base_vector = (embeddings or {}).get(photo_id)
-    vector_candidates: list[tuple[float, str]] = []
-    if base_vector is not None:
-        base_categories = image_features(notes_by_id.get(photo_id, ""))[1]
-        for candidate_id, candidate_vector in (embeddings or {}).items():
-            if candidate_id in blocked or candidate_id not in by_id:
-                continue
-            try:
-                if len(base_vector) != len(candidate_vector):
-                    continue
-                similarity = float(sum(float(a) * float(b) for a, b in zip(base_vector, candidate_vector)))
-            except (TypeError, ValueError, OverflowError):
-                continue
-            # Category hints are derived only from visual descriptions, never
-            # from arbitrary folder tags or source filenames.
-            candidate_categories = image_features(notes_by_id.get(candidate_id, ""))[1]
-            mismatch = bool(base_categories and candidate_categories and base_categories.isdisjoint(candidate_categories))
-            visual_score = similarity - (category_penalty if mismatch else 0.0)
-            if visual_score < image_min:
-                continue
-            vector_candidates.append((visual_score, candidate_id))
-
-    scored = list(vector_candidates if base_vector is not None else lexical_candidates)
-    if base_vector is not None and scored:
-        best_visual_score = max(score for score, _candidate_id in scored)
-        image_cutoff = max(image_min, best_visual_score - image_margin)
-        # GEO affects ordering only: qualification and the adaptive ONNX cutoff
-        # are both computed from the original visual scores.
-        scored = [item for item in scored if item[0] >= image_cutoff]
-
-    def geo_bonus(candidate_id: str) -> float:
-        distance_m = candidate_distance(candidate_id)
-        if distance_m is None or distance_m > same_geo_radius_m:
-            return 0.0
-        return geo_boost_weight * (1.0 - distance_m / same_geo_radius_m)
-
-    scored.sort(key=lambda item: (-(item[0] + geo_bonus(item[1])), -item[0], item[1]))
-    similar = []
-    seen_bursts: set[str] = set()
-    for score, candidate_id in scored:
-        burst_key = burst_for_photo.get(candidate_id, f"single:{candidate_id}")
-        if burst_key in seen_bursts:
-            continue
-        seen_bursts.add(burst_key)
-        card = _photo_card(project_id, by_id[candidate_id])
-        card["similarity"] = round(score, 3)
-        similar.append(card)
-        if len(similar) >= result_limit:
-            break
-    return {
-        "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
-        "similar": similar,
-    }
 

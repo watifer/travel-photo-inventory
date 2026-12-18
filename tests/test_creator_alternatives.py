@@ -298,126 +298,111 @@ class MomentAndGeoRankingTests(unittest.TestCase):
                 result = self.rank(photos)
                 self.assertEqual([card["photo_id"] for card in result["same_moment"]], ["000000000002"])
 
-    def test_missing_gps_on_either_side_yields_zero_similar_bonus(self):
-        def vector(score):
-            return [score, math.sqrt(1.0 - score * score)]
-
-        missing_base = {
-            self.base_id: self._photo(self.base_id),
-            "000000000002": self._photo("000000000002", gps=self._gps(0, 0)),
-            "000000000003": self._photo("000000000003", gps=self._gps(0, 0.02)),
-        }
-        result = self.rank(
-            missing_base,
-            notes={photo_id: "Wielbłąd na pustyni." for photo_id in missing_base},
-            embeddings={
-                self.base_id: [1.0, 0.0],
-                "000000000002": vector(0.90),
-                "000000000003": vector(0.92),
-            },
-            vision_config={"category_mismatch_penalty": 0.0},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], ["000000000003", "000000000002"])
-        self.assertEqual([card["similarity"] for card in result["similar"]], [0.92, 0.9])
-
-        missing_candidate = {
-            self.base_id: self._photo(self.base_id, gps=self._gps(0, 0)),
-            "000000000004": self._photo("000000000004"),
-            "000000000005": self._photo("000000000005", gps=self._gps(0, 0)),
-        }
-        result = self.rank(
-            missing_candidate,
-            notes={photo_id: "Wielbłąd na pustyni." for photo_id in missing_candidate},
-            embeddings={
-                self.base_id: [1.0, 0.0],
-                "000000000004": vector(0.94),
-                "000000000005": vector(0.90),
-            },
-            vision_config={"category_mismatch_penalty": 0.0},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], ["000000000004", "000000000005"])
-        self.assertEqual([card["similarity"] for card in result["similar"]], [0.94, 0.9])
-
-    def test_geo_bonus_reorders_similar_without_changing_reported_similarity(self):
-        near_id, farther_id = "000000000002", "000000000003"
+    def test_empty_query_sorts_overflow_and_far_frames_by_time_then_gps(self):
+        near_id = "000000000002"
+        overflow_a, overflow_b = "000000000003", "000000000004"
+        beyond_radius, missing_gps = "000000000005", "000000000006"
+        later_id, outside_window, undated_id = "000000000007", "000000000008", "000000000009"
         photos = {
-            self.base_id: self._photo(self.base_id, gps=self._gps(0, 0)),
-            near_id: self._photo(near_id, gps=self._gps(0, 0)),
-            farther_id: self._photo(farther_id, gps=self._gps(0, 0.025)),
+            self.base_id: self._photo(
+                self.base_id, taken_at="2025-01-01T12:00:00Z", gps=self._gps(0, 0),
+            ),
+            near_id: self._photo(
+                near_id, taken_at="2025-01-01T12:01:00Z", gps=self._gps(0, 0.001),
+            ),
+            overflow_a: self._photo(
+                overflow_a, taken_at="2025-01-01T12:02:00Z", gps=self._gps(0, 0.01),
+            ),
+            overflow_b: self._photo(
+                overflow_b, taken_at="2025-01-01T12:02:00Z", gps=self._gps(0, 0.01),
+            ),
+            beyond_radius: self._photo(
+                beyond_radius, taken_at="2025-01-01T12:02:00Z", gps=self._gps(0, 0.04),
+            ),
+            missing_gps: self._photo(missing_gps, taken_at="2025-01-01T12:02:00Z"),
+            later_id: self._photo(
+                later_id, taken_at="2025-01-01T12:03:00Z", gps=self._gps(0, 0.005),
+            ),
+            outside_window: self._photo(
+                outside_window, taken_at="2025-01-01T14:00:00Z", gps=self._gps(0, 0.001),
+            ),
+            undated_id: self._photo(undated_id, gps=self._gps(0, 0.001)),
         }
-
-        def vector(score):
-            return [score, math.sqrt(1.0 - score * score)]
-
-        result = self.rank(
-            photos,
-            notes={photo_id: "Wielbłąd na pustyni." for photo_id in photos},
-            embeddings={self.base_id: [1.0, 0.0], near_id: vector(0.90), farther_id: vector(0.92)},
-            vision_config={"category_mismatch_penalty": 0.0},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], [near_id, farther_id])
-        self.assertEqual([card["similarity"] for card in result["similar"]], [0.9, 0.92])
-
-    def test_geo_bonus_orders_lexical_fallback_without_changing_similarity(self):
-        farther_id, near_id = "000000000002", "000000000003"
-        photos = {
-            self.base_id: self._photo(self.base_id, gps=self._gps(0, 0)),
-            farther_id: self._photo(farther_id, gps=self._gps(0, 0.02)),
-            near_id: self._photo(near_id, gps=self._gps(0, 0)),
-        }
-        result = self.rank(
-            photos,
-            notes={photo_id: "Wielbłąd na pustyni." for photo_id in photos},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], [near_id, farther_id])
-        self.assertEqual([card["similarity"] for card in result["similar"]], [2.0, 2.0])
-
-    def test_geo_bonus_does_not_reorder_text_query_results(self):
-        far_id, near_id = "000000000002", "000000000003"
-        photos = {
-            self.base_id: self._photo(self.base_id, gps=self._gps(0, 0)),
-            far_id: self._photo(far_id, gps=self._gps(0, 0.04)),
-            near_id: self._photo(near_id, gps=self._gps(0, 0)),
-        }
-        result = self.rank(
-            photos, query="camel",
-            notes={photo_id: "Wielbłąd na pustyni." for photo_id in photos},
-            vision_config={"similar_geo_boost_weight": 1.0},
-        )
-        self.assertEqual([card["photo_id"] for card in result["similar"]], [far_id, near_id])
-
-    def test_geo_bonus_does_not_lower_image_threshold_or_adaptive_cutoff(self):
-        near_id, best_id, below_cutoff_id = "000000000002", "000000000003", "000000000004"
-        photos = {
-            self.base_id: self._photo(self.base_id, gps=self._gps(0, 0)),
-            near_id: self._photo(near_id, gps=self._gps(0, 0)),
-            best_id: self._photo(best_id, gps=self._gps(0, 0.02)),
-            below_cutoff_id: self._photo(below_cutoff_id, gps=self._gps(0, 0)),
-        }
-
-        def vector(score):
-            return [score, math.sqrt(1.0 - score * score)]
-
+        photos[undated_id]["relative_path"] = "aaa-undated.jpg"
+        moments = {"episodes": [{"moment_id": "burst", "bursts": [{
+            "burst_id": "all-frames", "photo_ids": list(photos),
+        }]}]}
         notes = {photo_id: "Wielbłąd na pustyni." for photo_id in photos}
-        below_min = self.rank(
-            {self.base_id: photos[self.base_id], near_id: photos[near_id]},
-            notes={self.base_id: notes[self.base_id], near_id: notes[near_id]},
-            embeddings={self.base_id: [1.0, 0.0], near_id: vector(0.76)},
-            vision_config={"image_min_similarity": 0.77, "category_mismatch_penalty": 0.0},
-        )
-        self.assertEqual(below_min["similar"], [])
+        embeddings = {photo_id: [1.0, 0.0] for photo_id in photos}
 
-        below_adaptive_cutoff = self.rank(
-            photos,
-            notes=notes,
-            embeddings={
-                self.base_id: [1.0, 0.0], best_id: vector(0.95),
-                below_cutoff_id: vector(0.88),
-            },
-            vision_config={"image_min_similarity": 0.77, "image_top_margin": 0.065, "category_mismatch_penalty": 0.0},
+        with (
+            patch("photo_inventory.creator_alternatives.image_features", side_effect=AssertionError("visual matching ran")),
+            patch("photo_inventory.creator_alternatives._lexical_strength", side_effect=AssertionError("lexical matching ran")),
+        ):
+            result = self.rank(
+                photos,
+                moments=moments,
+                notes=notes,
+                embeddings=embeddings,
+                query_embedding=[1.0, 0.0],
+                max_per_burst=1,
+                vision_config={"same_moment_max_results": 1},
+            )
+
+        self.assertEqual([card["photo_id"] for card in result["same_moment"]], [near_id])
+        similar = result["similar"]
+        self.assertEqual(
+            [card["photo_id"] for card in similar],
+            [overflow_a, overflow_b, beyond_radius, missing_gps, later_id, outside_window, undated_id],
         )
-        self.assertEqual([card["photo_id"] for card in below_adaptive_cutoff["similar"]], [best_id])
-        self.assertEqual(below_adaptive_cutoff["similar"][0]["similarity"], 0.95)
+        self.assertTrue(all("similarity" not in card for card in similar))
+
+    def test_whitespace_query_is_identical_to_empty_query(self):
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2025-01-01T12:00:00Z"),
+            "000000000002": self._photo("000000000002", taken_at="2025-01-01T12:01:00Z"),
+            "000000000003": self._photo("000000000003", taken_at="2025-01-01T14:00:00Z"),
+        }
+        empty = self.rank(photos, query="")
+        whitespace = self.rank(photos, query="   ")
+        self.assertEqual(whitespace, empty)
+
+    def test_empty_query_respects_result_limit_without_burst_deduplication(self):
+        candidate_ids = [f"00000000000{number}" for number in range(2, 7)]
+        photos = {self.base_id: self._photo(self.base_id)}
+        photos.update({
+            photo_id: self._photo(photo_id)
+            for photo_id in candidate_ids
+        })
+        for photo_id, name in zip(candidate_ids, ("Z.jpg", "a.jpg", "B.jpg", "c.jpg", "D.jpg")):
+            photos[photo_id]["relative_path"] = name
+        moments = {"episodes": [{"moment_id": "other-burst", "bursts": [{
+            "burst_id": "all-candidates", "photo_ids": candidate_ids,
+        }]}]}
+        result = self.rank(
+            photos, moments=moments, result_limit=3, max_per_burst=1,
+        )
+        self.assertEqual(
+            [card["photo_id"] for card in result["similar"]],
+            [candidate_ids[1], candidate_ids[2], candidate_ids[3]],
+        )
+
+    def test_missing_base_time_orders_candidate_times_then_paths_deterministically(self):
+        dated_later, dated_earlier, undated = "000000000002", "000000000003", "000000000004"
+        photos = {
+            self.base_id: self._photo(self.base_id),
+            dated_later: self._photo(dated_later, taken_at="2025-01-01T13:00:00Z"),
+            dated_earlier: self._photo(dated_earlier, taken_at="2025-01-01T12:00:00Z"),
+            undated: self._photo(undated),
+        }
+        photos[dated_later]["relative_path"] = "a-later.jpg"
+        photos[dated_earlier]["relative_path"] = "z-earlier.jpg"
+        photos[undated]["relative_path"] = "0-undated.jpg"
+        result = self.rank(photos)
+        self.assertEqual(
+            [card["photo_id"] for card in result["similar"]],
+            [dated_earlier, dated_later, undated],
+        )
 
 
 if __name__ == "__main__":
