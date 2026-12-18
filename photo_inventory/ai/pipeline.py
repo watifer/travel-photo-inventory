@@ -1023,7 +1023,6 @@ def run_describe(
                     selected_video_count += 1
                 selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
                 selection_photos.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
-    _set_vision_selection(moments, selection_photos, folder)
     photo_batches, video_batches = _print_describe_plan(
         project_id=slug,
         config=config,
@@ -1045,6 +1044,7 @@ def run_describe(
             "audit_summary": None,
             "type_marker_warning_ids": [],
         }
+    _set_vision_selection(moments, selection_photos, folder)
     if not pending:
         notes_for_save.update(completed)
         _atomic_write_json(notes_path, _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags))

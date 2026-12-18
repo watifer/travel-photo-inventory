@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -47,6 +48,7 @@ from photo_inventory.ai.pipeline import (
     _concept_history,
     _generate_config,
     _merge_visual_review_items,
+    _story_photo_pool,
     _storyboard_visual_review_contents,
     _validate_concepts,
     _validate_storyboard,
@@ -59,6 +61,7 @@ from photo_inventory.ai.pipeline import (
 from photo_inventory.project_scan import (
     MANIFEST_SCHEMA,
     MOMENTS_SCHEMA,
+    build_moments,
     FILENAME_TIME_WARN_SECONDS,
     _video_time_warning_summary,
     _VideoTimeCandidate,
@@ -103,6 +106,14 @@ def _write_jpeg(path: Path, *, size: tuple[int, int] = (40, 20), orientation: in
         exif[274] = orientation
     image.save(path, format="JPEG", exif=exif)
     image.close()
+
+
+def _project_file_hashes(project_dir: Path) -> dict[str, str]:
+    return {
+        path.relative_to(project_dir).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(project_dir.rglob("*"))
+        if path.is_file()
+    }
 
 
 def _photo(photo_id: str, *, index: int = 1) -> dict:
@@ -1331,6 +1342,208 @@ class AiPipelineTests(unittest.TestCase):
         self.assertNotIn("latitude_decimal_degrees", output.getvalue())
         self.assertIn("Obraz D01:", output.getvalue())
         self.assertNotIn('"photo_id":', output.getvalue())
+
+    def test_describe_dry_run_leaves_every_project_file_unchanged_and_keeps_plan(self):
+        def write_synthetic_project(project_dir: Path, *, photo_count: int, video_count: int = 0):
+            preview_dir = project_dir / "previews"
+            preview_dir.mkdir(parents=True)
+            records = []
+            photo_ids = []
+            for index in range(photo_count):
+                photo_id = f"{index + 1:012x}"
+                photo_ids.append(photo_id)
+                _write_jpeg(preview_dir / f"{photo_id}.jpg", size=(80, 40))
+                records.append(_photo(photo_id, index=index + 1))
+            for index in range(video_count):
+                video_id = f"{0xabc0 + index:012x}"
+                _write_jpeg(preview_dir / f"{video_id}.jpg", size=(80, 40))
+                records.append({
+                    **_photo(video_id, index=photo_count + index + 1),
+                    "relative_path": f"clips/clip-{index}.mp4",
+                    "media_type": "video",
+                    "duration_s": 8.0 + index,
+                    "has_audio": False,
+                })
+            project_dir.mkdir(parents=True, exist_ok=True)
+            (project_dir / "manifest.json").write_text(json.dumps({
+                "schema_version": MANIFEST_SCHEMA,
+                "project_id": "test-project",
+                "source_root": str(project_dir / "source"),
+                "photos": records,
+            }), encoding="utf-8")
+            return photo_ids
+
+        cases = (
+            ("default", 4, 0, {}, 4, 0, 1, 0),
+            ("video-budget", 4, 4, {"max_vision_photos": 3, "include_videos": True}, 2, 1, 1, 1),
+            ("explicit-photo-ids", 4, 0, {"photo_ids": "first-two"}, 2, 0, 1, 0),
+        )
+        for name, photo_count, video_count, options, expected_photos, expected_videos, expected_photo_batches, expected_video_batches in cases:
+            with self.subTest(case=name):
+                project_dir = self.root / f"dry-run-{name}"
+                photo_ids = write_synthetic_project(
+                    project_dir, photo_count=photo_count, video_count=video_count,
+                )
+                run_options = dict(options)
+                if run_options.get("photo_ids") == "first-two":
+                    run_options["photo_ids"] = photo_ids[:2]
+                expected_pending = expected_photos + expected_videos
+                expected_result = {
+                    "dry_run": True,
+                    "model": "mock-model",
+                    "pending_count": expected_pending,
+                    "batches": expected_photo_batches + expected_video_batches,
+                    "photo_batches": expected_photo_batches,
+                    "video_batches": expected_video_batches,
+                    "audit_summary": None,
+                    "type_marker_warning_ids": [],
+                }
+                before = _project_file_hashes(project_dir)
+                output = io.StringIO()
+                result = run_describe(
+                    "test-project", config_path=self.config, project_dir=project_dir,
+                    stream=output, **run_options,
+                )
+                after = _project_file_hashes(project_dir)
+                self.assertEqual(after, before, "dry-run must not add or alter any project file")
+                self.assertEqual(result, expected_result)
+                plan = output.getvalue()
+                self.assertIn("TRYB DRY-RUN", plan)
+                self.assertIn(
+                    f"Do opisania: {expected_photos} zdjęć i {expected_videos} klipów; 0 już zapisanych i pominiętych.",
+                    plan,
+                )
+                self.assertIn(
+                    f"Partie: {expected_photo_batches + expected_video_batches} "
+                    f"(zdjęcia {expected_photo_batches} + klipy {expected_video_batches}, "
+                    "rozmiar każdej partii maks. 10).",
+                    plan,
+                )
+
+    def test_describe_dry_run_keeps_run_concepts_on_the_preexisting_pool(self):
+        photo_ids = self.write_project(8, with_vision_notes=True)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        moments = build_moments(manifest["photos"])
+        prior_pool = photo_ids[:2]
+        moments["vision_photo_ids"] = prior_pool
+        (self.project / "moments.json").write_text(json.dumps(moments), encoding="utf-8")
+        without_dry_run = self.root / "without-dry-run"
+        shutil.copytree(self.project, without_dry_run)
+
+        dry = run_describe(
+            "test-project", config_path=self.config, project_dir=self.project,
+            max_vision_photos=3, stream=io.StringIO(),
+        )
+        after_pool = [photo["photo_id"] for photo in _story_photo_pool(self.project, manifest["photos"])]
+        control_pool = [photo["photo_id"] for photo in _story_photo_pool(without_dry_run, manifest["photos"])]
+        after_concepts = run_concepts(
+            "test-project", config_path=self.config, facts_path=self.facts,
+            project_dir=self.project, execute=False, stream=io.StringIO(),
+        )
+        control_concepts = run_concepts(
+            "test-project", config_path=self.config, facts_path=self.facts,
+            project_dir=without_dry_run, execute=False, stream=io.StringIO(),
+        )
+
+        self.assertEqual(dry["pending_count"], 0, "the selected candidates already have synthetic notes")
+        self.assertEqual(control_pool, prior_pool)
+        self.assertEqual(after_pool, control_pool)
+        self.assertEqual(after_concepts["photo_count"], control_concepts["photo_count"])
+        self.assertEqual(control_concepts["photo_count"], len(prior_pool))
+
+    def test_dry_run_then_execute_matches_execute_only_for_pool_alternatives_and_notes(self):
+        photo_ids = self.write_project(8)
+        execute_only = self.root / "execute-only"
+        shutil.copytree(self.project, execute_only)
+        requested_ids = [photo_ids[-1]]
+
+        def fixed_response(kwargs, _call):
+            aliases = [
+                json.loads(part.text.removeprefix("PHOTO_METADATA "))["alias"]
+                for part in kwargs["contents"]
+                if isinstance(getattr(part, "text", None), str) and part.text.startswith("PHOTO_METADATA ")
+            ]
+            return SimpleNamespace(text=json.dumps({
+                "photos": [
+                    {"alias": alias, "vision_notes": "W kadrze widać jasną fasadę, przechodniów oraz autobus."}
+                    for alias in aliases
+                ]
+            }))
+
+        dry = run_describe(
+            "test-project", config_path=self.config, project_dir=self.project,
+            max_vision_photos=3, stream=io.StringIO(),
+        )
+        self.assertEqual(dry["pending_count"], 3)
+
+        results = []
+        for project_dir in (self.project, execute_only):
+            with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+                "photo_inventory.vision_index.model_status", return_value={"ready": False},
+            ), patch(
+                "photo_inventory.candidates._technical_photo_score",
+                side_effect=lambda path: float(int(path.stem, 16)),
+            ):
+                results.append(run_describe(
+                    "test-project", config_path=self.config, project_dir=project_dir,
+                    max_vision_photos=3, photo_ids=requested_ids, execute=True,
+                    client=FakeClient(fixed_response), sleep=lambda _delay: None, stream=io.StringIO(),
+                ))
+
+        snapshots = []
+        for project_dir in (self.project, execute_only):
+            moments = json.loads((project_dir / "moments.json").read_text(encoding="utf-8"))
+            notes = json.loads((project_dir / "vision_notes.json").read_text(encoding="utf-8"))
+            snapshots.append((
+                moments["vision_photo_ids"],
+                [episode["alternatives"] for episode in moments["episodes"]],
+                notes,
+            ))
+        self.assertTrue(all(result["completed_count"] == 1 for result in results))
+        self.assertEqual(snapshots[0][0], snapshots[1][0], "vision_photo_ids differ after a dry-run prefix")
+        self.assertEqual(snapshots[0][1], snapshots[1][1], "alternatives differ after a dry-run prefix")
+        self.assertEqual(snapshots[0][2], snapshots[1][2], "vision_notes.json differs after a dry-run prefix")
+
+    def test_execute_persists_vision_pool_before_first_api_failure(self):
+        self.write_project(8)
+        manifest = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
+        photos = manifest["photos"]
+        expected = select_vision_candidates(
+            photos, build_moments(photos), max_photos=3, preview_root=self.project / "previews",
+        )
+        expected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
+        expected_ids = [photo["photo_id"] for photo in expected]
+
+        def fail_first_batch(_kwargs, _call):
+            raise FakeHttpError(400)
+
+        fake = FakeClient(fail_first_batch)
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.vision_index.model_status", return_value={"ready": False},
+        ):
+            with self.assertRaises(AiError):
+                run_describe(
+                    "test-project", config_path=self.config, project_dir=self.project,
+                    max_vision_photos=3, execute=True, client=fake,
+                    sleep=lambda _delay: None, stream=io.StringIO(),
+                )
+        saved = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["vision_photo_ids"], expected_ids)
+        self.assertEqual(len(fake.models.calls), 1)
+
+    def test_execute_persists_pool_even_when_no_media_is_pending(self):
+        photo_ids = self.write_project(8, with_vision_notes=True)
+        fake = FakeClient(lambda _kwargs, _call: self.fail("completed media must not call the fake client"))
+        with patch("photo_inventory.vision_index.model_status", return_value={"ready": False}):
+            result = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                max_vision_photos=0, execute=True, client=fake, stream=io.StringIO(),
+            )
+        moments = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["completed_count"], 8)
+        self.assertEqual(result["api_calls"], 0)
+        self.assertEqual(moments["vision_photo_ids"], photo_ids)
+        self.assertEqual(fake.models.calls, [])
 
     def test_describe_audits_saved_notes_and_returns_lightweight_summary(self):
         self.write_project(2)
@@ -4012,15 +4225,32 @@ class AiPipelineTests(unittest.TestCase):
                                         "media_type": "video", "duration_s": 10 + index, "has_audio": False,
                                         "taken_at": f"2026-04-0{index + 1}T12:00:00+00:00"})
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = _project_file_hashes(self.project)
+        limited_output = io.StringIO()
         limited = run_describe("test-project", config_path=self.config, project_dir=self.project,
-                               max_vision_photos=3, include_videos=True, stream=io.StringIO())
+                               max_vision_photos=3, include_videos=True, stream=limited_output)
         self.assertEqual(limited["pending_count"], 3)
-        chosen = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))["vision_photo_ids"]
-        self.assertEqual(len(chosen), 3)
-        self.assertEqual(chosen, sorted(chosen, key=lambda pid: ids.index(pid)))
+        self.assertIn("Do opisania: 0 zdjęć i 3 klipów", limited_output.getvalue())
+        self.assertEqual(_project_file_hashes(self.project), before)
         unlimited = run_describe("test-project", config_path=self.config, project_dir=self.project,
                                  max_vision_photos=0, include_videos=True, stream=io.StringIO())
         self.assertEqual(unlimited["pending_count"], 5)
+        self.assertEqual(_project_file_hashes(self.project), before)
+
+        fake = FakeClient(lambda kwargs, _call: self.describe_response(kwargs))
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"), patch(
+            "photo_inventory.vision_index.model_status", return_value={"ready": False},
+        ), patch("photo_inventory.ai.pipeline._video_contact_sheet_bytes", return_value=b"synthetic-contact-sheet"):
+            executed = run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                max_vision_photos=3, include_videos=True, execute=True, client=fake,
+                sleep=lambda _delay: None, stream=io.StringIO(),
+            )
+        self.assertEqual(executed["completed_count"], 3)
+        self.assertEqual(len(fake.models.calls), 1)
+        chosen = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))["vision_photo_ids"]
+        self.assertEqual(len(chosen), 3)
+        self.assertEqual(chosen, sorted(chosen, key=lambda pid: ids.index(pid)))
 
     def test_unavailable_video_without_project_thumbnail_is_skipped_not_uploaded(self):
         self.write_project(1)
