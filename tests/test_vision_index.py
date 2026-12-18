@@ -86,6 +86,52 @@ class VisionIndexOfflineTests(unittest.TestCase):
             self.assertEqual(result["text_max_per_burst_alternatives"], 2)
             self.assertEqual(result["text_query_template"], "zdjęcie przedstawiające {query}")
             self.assertEqual(result["lexical_bonus"], 0.06)
+            self.assertEqual(result["same_moment_window_minutes"], 60)
+            self.assertEqual(result["same_moment_geo_radius_m"], 3000.0)
+            self.assertEqual(result["same_moment_max_results"], 36)
+            self.assertEqual(result["similar_geo_boost_weight"], 0.025)
+
+    def test_same_moment_and_geo_config_values_are_cast_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "config.yaml"
+            config.write_text(
+                "vision_index:\n"
+                "  same_moment_window_minutes: 120\n"
+                "  same_moment_geo_radius_m: 1250\n"
+                "  same_moment_max_results: 48\n"
+                "  similar_geo_boost_weight: 0.4\n",
+                encoding="utf-8",
+            )
+            result = vision_index.load_vision_config(config)
+            self.assertEqual(result["same_moment_window_minutes"], 120)
+            self.assertEqual(result["same_moment_geo_radius_m"], 1250.0)
+            self.assertIsInstance(result["same_moment_geo_radius_m"], float)
+            self.assertEqual(result["same_moment_max_results"], 48)
+            self.assertEqual(result["similar_geo_boost_weight"], 0.4)
+
+            invalid_values = (
+                ("same_moment_window_minutes", "4", 60),
+                ("same_moment_window_minutes", "361", 60),
+                ("same_moment_window_minutes", "5.0", 60),
+                ("same_moment_window_minutes", "true", 60),
+                ("same_moment_geo_radius_m", "99", 3000.0),
+                ("same_moment_geo_radius_m", "50001", 3000.0),
+                ("same_moment_geo_radius_m", ".nan", 3000.0),
+                ("same_moment_geo_radius_m", "true", 3000.0),
+                ("same_moment_max_results", "0", 36),
+                ("same_moment_max_results", "201", 36),
+                ("same_moment_max_results", "2.0", 36),
+                ("same_moment_max_results", "false", 36),
+                ("similar_geo_boost_weight", "-0.01", 0.025),
+                ("similar_geo_boost_weight", "1.01", 0.025),
+                ("similar_geo_boost_weight", ".nan", 0.025),
+                ("similar_geo_boost_weight", "true", 0.025),
+            )
+            for key, value, expected in invalid_values:
+                with self.subTest(key=key, value=value):
+                    config.write_text(f"vision_index:\n  {key}: {value}\n", encoding="utf-8")
+                    result = vision_index.load_vision_config(config)
+                    self.assertEqual(result[key], expected)
 
     def test_text_max_per_burst_config_rejects_nonpositive_and_boolean_values(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

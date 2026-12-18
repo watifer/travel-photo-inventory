@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import re
@@ -37,6 +38,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "text_query_template": "zdjęcie przedstawiające {query}",
     "lexical_bonus": 0.06,
     "category_mismatch_penalty": 0.12,
+    "same_moment_window_minutes": 60,
+    "same_moment_geo_radius_m": 3000.0,
+    "same_moment_max_results": 36,
+    "similar_geo_boost_weight": 0.025,
 }
 
 
@@ -91,6 +96,22 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
         value = values.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
             values[key] = default
+    for key, default, minimum, maximum in (
+        ("same_moment_window_minutes", 60, 5, 360),
+        ("same_moment_max_results", 36, 1, 200),
+    ):
+        value = values.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+            values[key] = default
+    radius = values.get("same_moment_geo_radius_m")
+    try:
+        radius_number = float(radius) if not isinstance(radius, bool) and isinstance(radius, (int, float)) else math.nan
+    except (OverflowError, TypeError, ValueError):
+        radius_number = math.nan
+    if not math.isfinite(radius_number) or not 100.0 <= radius_number <= 50000.0:
+        values["same_moment_geo_radius_m"] = 3000.0
+    else:
+        values["same_moment_geo_radius_m"] = radius_number
     for key, default in (
         ("duplicate_threshold", 0.94),
         ("image_min_similarity", 0.77),
@@ -99,12 +120,17 @@ def load_vision_config(config_path: str | os.PathLike[str] | None = None) -> dic
         ("text_top_margin", 0.045),
         ("lexical_bonus", 0.06),
         ("category_mismatch_penalty", 0.12),
+        ("similar_geo_boost_weight", 0.025),
     ):
         value = values.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0:
+        try:
+            number = float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else math.nan
+        except (OverflowError, TypeError, ValueError):
+            number = math.nan
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
             values[key] = default
         else:
-            values[key] = float(value)
+            values[key] = number
     for key, default in (
         ("text_max_per_burst_gallery", 3),
         ("text_max_per_burst_alternatives", 2),
