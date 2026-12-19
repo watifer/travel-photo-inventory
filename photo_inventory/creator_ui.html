@@ -1266,10 +1266,7 @@
                 <div class="grid">
                   <div class="field">
                     <label for="voiceId">Głos</label>
-                    <select id="voiceId">
-                      <option value="marek">Marek (głęboki, dokumentalny)</option>
-                      <option value="piotr">Piotr (ciepły, narracyjny)</option>
-                    </select>
+                    <select id="voiceId"></select>
                   </div>
                   <div class="field">
                     <label for="voiceSpeed">Tempo</label>
@@ -1463,7 +1460,7 @@
     </div>
     <script>
       const TOKEN = __TOKEN__;
-      const creatorDefaults = { landscapeFit: "fill", tailMarginS: 1.5 };
+      const creatorDefaults = { landscapeFit: "fill", tailMarginS: 1.5, voiceId: "" };
       let creatorDefaultsReady = Promise.resolve(),
         landscapeFitTouched = false,
         project = null,
@@ -1479,6 +1476,7 @@
         conceptAnswerMap = {},
         previousConceptId = null,
         voicePreviewDataUrl = null,
+        ttsVoiceChoices = [],
         pendingDeleteProject = null,
         activeProjectJobPollStop = null,
         activeJobPollStops = new Set(),
@@ -2147,7 +2145,12 @@
           normalizeMusicVolume(s.music_volume ?? 0.4),
         );
         $("narrationMode").value = s.narration_mode || "subtitles";
-        $("voiceId").value = s.voice_id || "marek";
+        if (Array.isArray(ttsVoiceChoices) && ttsVoiceChoices.length)
+          populateVoiceChoices(ttsVoiceChoices, s.voice_id);
+        else if (s.voice_id && [...$("voiceId").options].some((option) => option.value === s.voice_id))
+          $("voiceId").value = s.voice_id;
+        if (!$("voiceId").value && $("voiceId").options.length)
+          $("voiceId").selectedIndex = 0;
         $("voiceSpeed").value = s.voice_speed || "normal";
         $("voiceoverOptions").classList.toggle(
           "hidden",
@@ -2188,6 +2191,8 @@
           const fixedSourceHint = "Folder źródłowy jest przypisany do tego projektu. Dodaj pliki do tego folderu i użyj przycisku ↻ Odśwież folder.";
           $("sourcePath").title = fixedSourceHint;
           $("pickSource").title = fixedSourceHint;
+          ttsVoiceChoices = Array.isArray(project.tts_voices) ? project.tts_voices : ttsVoiceChoices;
+          populateVoiceChoices(ttsVoiceChoices, project.state?.voice_id || project.default_voice_id);
           applyState(project.state || {});
           $("projectHeading").textContent = project.title;
           $("projectMeta").textContent =
@@ -2398,7 +2403,7 @@
         $("videoEncoder").value = "auto";
         $("musicVolume").value = "0.4";
         $("narrationMode").value = "subtitles";
-        $("voiceId").value = "marek";
+        populateVoiceChoices(ttsVoiceChoices, creatorDefaults.voiceId);
         $("voiceSpeed").value = "normal";
         $("voiceoverOptions").classList.add("hidden");
         document.querySelectorAll("#newForm details").forEach((details) => { details.open = false; });
@@ -2479,6 +2484,22 @@
         }
       }
       async function flushSave() { return saveState(); }
+      function populateVoiceChoices(voices, selectedId) {
+        const select = $("voiceId");
+        if (!select || !Array.isArray(voices)) return;
+        const entries = voices.filter((voice) => voice && voice.id);
+        if (!entries.length) return;
+        const wanted = selectedId || select.value || creatorDefaults.voiceId;
+        select.textContent = "";
+        entries.forEach((voice) => {
+          const option = document.createElement("option");
+          option.value = voice.id;
+          option.textContent = voice.label || voice.id;
+          select.appendChild(option);
+        });
+        const ids = entries.map((voice) => voice.id);
+        select.value = ids.includes(wanted) ? wanted : ids[0];
+      }
       function refreshVoiceoverMarginHelp() {
         const value = Number(creatorDefaults.tailMarginS);
         const formatted = (Number.isFinite(value) ? value : 1.5).toLocaleString("pl-PL", {
@@ -2497,6 +2518,9 @@
           }
           if (Number.isFinite(Number(settings.tts_tail_margin_s)))
             creatorDefaults.tailMarginS = Number(settings.tts_tail_margin_s);
+          if (typeof settings.tts_default_voice_id === "string")
+            creatorDefaults.voiceId = settings.tts_default_voice_id;
+          populateVoiceChoices(settings.tts_voices, project?.state?.voice_id);
         } catch {
           // Keep the documented fill and TTS defaults if local config is unreadable.
         }

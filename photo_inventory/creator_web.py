@@ -22,7 +22,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .ai.config import load_api_key, normalize_model_name
@@ -282,7 +282,17 @@ def _manifest_has_video(folder: Path) -> bool:
         return False
 
 
-def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -> dict[str, Any]:
+def _clean_state(
+    state: dict[str, Any],
+    *,
+    base: dict[str, Any] | None = None,
+    voice_ids: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    from .tts import VOICE_PRESETS, default_voice_id
+    allowed_voice_ids = list(dict.fromkeys(
+        voice_id for voice_id in (voice_ids or ()) if isinstance(voice_id, str)
+    )) or list(VOICE_PRESETS)
+    default_voice = default_voice_id(allowed_voice_ids)
     previous = dict(base or {})
     text_fields = {
         "project_name": 120, "title": 120, "source_dir": 2048, "music_path": 2048, "notes": 4000, "answers": 4000,
@@ -302,7 +312,6 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
         previous["project_name"] = previous.get("title", "")
     choices = {
         "narration_mode": {"subtitles", "voiceover"},
-        "voice_id": {"marek", "piotr"},
         "voice_speed": {"slow", "normal", "fast"},
         "pace": {"spokojne", "naturalne", "dynamiczne"},
         "ordering_mode": {"auto", "chronological", "thematic", "person"},
@@ -377,7 +386,12 @@ def _clean_state(state: dict[str, Any], *, base: dict[str, Any] | None = None) -
     previous.setdefault("landscape_fit", "fill")
     previous.setdefault("caption_style", "cinema")
     previous.setdefault("narration_mode", "subtitles")
-    previous.setdefault("voice_id", "marek")
+    if "voice_id" in state:
+        previous["voice_id"] = state["voice_id"]
+    if previous.get("voice_id") not in allowed_voice_ids:
+        # Compatibility: projects saved when only `marek`/`piotr` existed keep
+        # working and smoothly switch to the default voice of the current config.
+        previous["voice_id"] = default_voice
     previous.setdefault("voice_speed", "normal")
     previous.setdefault("video_encoder", "auto")
     previous.setdefault("narrator_mode", "auto")
@@ -435,6 +449,45 @@ class CreatorApp:
         except Exception:
             pass
         return "fill"
+
+    def _tts_config(self) -> Any | None:
+        """Active TTS config from config.yaml, or `None` when it is unusable."""
+        from .tts import load_tts_config
+        try:
+            return load_tts_config(self.config_path)
+        except (OSError, ValueError):
+            # `TTSError` is a `ValueError`; the Creator falls back to the bundled
+            # default voices so the UI and stored state stay usable.
+            return None
+
+    def _tts_voice_catalog(self) -> dict[str, dict[str, str]]:
+        from .tts import VOICE_PRESETS
+        config = self._tts_config()
+        voices = (config.voices if config is not None else None) or {}
+        return dict(voices) if voices else {key: dict(value) for key, value in VOICE_PRESETS.items()}
+
+    def _tts_voice_ids(self) -> list[str]:
+        return list(self._tts_voice_catalog())
+
+    def _tts_default_voice_id(self) -> str:
+        from .tts import default_voice_id
+        return default_voice_id(self._tts_voice_ids())
+
+    def _tts_voice_options(self, catalog: dict[str, dict[str, str]] | None = None) -> list[dict[str, str]]:
+        active = catalog if catalog is not None else self._tts_voice_catalog()
+        return [
+            {"id": voice_id, "label": entry.get("label") or voice_id}
+            for voice_id, entry in active.items()
+        ]
+
+    def _tts_voice_payload(self) -> dict[str, Any]:
+        """Dynamic voice list for the Creator UI, read once from config.yaml."""
+        from .tts import default_voice_id
+        catalog = self._tts_voice_catalog()
+        return {
+            "tts_voices": self._tts_voice_options(catalog),
+            "default_voice_id": default_voice_id(catalog),
+        }
 
     def _project_lock(self, project_id: str) -> threading.RLock:
         with self._jobs_lock:
@@ -554,11 +607,12 @@ class CreatorApp:
 
     def _state(self, folder: Path) -> dict[str, Any]:
         path = folder / "creator_state.json"
+        voice_ids = self._tts_voice_ids()
         default_state = {"landscape_fit": self._default_landscape_fit()}
         if path.is_symlink():
-            return _clean_state({}, base=default_state)
+            return _clean_state({}, base=default_state, voice_ids=voice_ids)
         if not path.is_file():
-            state = _clean_state({}, base=default_state)
+            state = _clean_state({}, base=default_state, voice_ids=voice_ids)
             if _manifest_has_video(folder):
                 state["ai_include_videos"] = True
             else:
@@ -578,14 +632,14 @@ class CreatorApp:
                     raw_state["subtitle"] = ""
                 if "ai_include_videos" not in raw_state and _manifest_has_video(folder):
                     raw_state["ai_include_videos"] = True
-                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state)})
-                state = _clean_state(raw_state, base=default_state)
+                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state, voice_ids=voice_ids)})
+                state = _clean_state(raw_state, base=default_state, voice_ids=voice_ids)
                 if "ai_include_videos" not in raw_state:
                     state.pop("ai_include_videos", None)
                 return state
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             pass
-        state = _clean_state({}, base=default_state)
+        state = _clean_state({}, base=default_state, voice_ids=voice_ids)
         if _manifest_has_video(folder):
             state["ai_include_videos"] = True
         else:
@@ -594,7 +648,7 @@ class CreatorApp:
 
     def _save_state(self, folder: Path, changes: dict[str, Any]) -> dict[str, Any]:
         base_state = self._state(folder)
-        state = _clean_state(changes, base=base_state)
+        state = _clean_state(changes, base=base_state, voice_ids=self._tts_voice_ids())
         if ("ai_include_videos" not in changes and "ai_include_videos" not in base_state
                 and not _manifest_has_video(folder)):
             state.pop("ai_include_videos", None)
@@ -689,7 +743,7 @@ class CreatorApp:
             "ken_burns_pan": motion_defaults[1],
             "music_volume": normalize_music_volume(state.get("music_volume", 0.4)),
             "narration_mode": state.get("narration_mode", "subtitles"),
-            "voice_id": state.get("voice_id", "marek"),
+            "voice_id": state.get("voice_id") or self._tts_default_voice_id(),
             "voice_speed": state.get("voice_speed", "normal"),
         }
         self._write_text_atomic(folder / "creator_render_config.yaml", dumper({"render": render_values}))
@@ -736,7 +790,9 @@ class CreatorApp:
         except Exception:
             return 0.38
 
-    def _summary(self, project_id: str, folder: Path) -> dict[str, Any]:
+    def _summary(
+        self, project_id: str, folder: Path, *, include_tts_voices: bool = True,
+    ) -> dict[str, Any]:
         manifest = self._manifest(folder)
         photos = manifest["photos"]
         moments = self._read_json(folder / "moments.json", "epizodów") if (folder / "moments.json").is_file() else {"episodes": []}
@@ -795,7 +851,9 @@ class CreatorApp:
                 scene.update(crop)
                 if scene.get("scene_type", "photo") != "photo" or scene.get("preserve_full_frame") is not True:
                     scene.pop("preserve_full_frame", None)
+        voices_payload = self._tts_voice_payload() if include_tts_voices else {}
         return {
+            **voices_payload,
             "project_id": project_id,
             "title": state.get("project_name") or project_id,
             "photo_count": len(photos),
@@ -828,7 +886,7 @@ class CreatorApp:
                     continue
                 slug = safe_project_id(folder.name)
                 resolved_folder = folder.resolve(strict=True)
-                summary = self._summary(slug, resolved_folder)
+                summary = self._summary(slug, resolved_folder, include_tts_voices=False)
                 manifest = self._manifest(resolved_folder)
                 state = summary.get("state") or {}
                 storyboard = summary.get("storyboard") or {}
@@ -1133,9 +1191,10 @@ class CreatorApp:
 
     def tts_preview(self, payload: dict[str, Any]) -> bytes:
         from .tts import prepare_tts_clip, preview_cache_dir
-        voice_id = payload.get("voice_id", "marek")
+        catalog = self._tts_voice_catalog()
+        voice_id = payload.get("voice_id") or self._tts_default_voice_id()
         speed = payload.get("voice_speed", payload.get("speed", "normal"))
-        if voice_id not in {"marek", "piotr"} or speed not in {"slow", "normal", "fast"}:
+        if not isinstance(voice_id, str) or voice_id not in catalog or speed not in {"slow", "normal", "fast"}:
             raise ValueError("Wybierz prawidłowy głos i tempo lektora.")
         clip = prepare_tts_clip(
             "Cześć, tak brzmi mój głos, gdy opowiadam historię z Twojej wyprawy.",
@@ -1663,6 +1722,7 @@ class CreatorApp:
         if (isinstance(tail_margin_s, bool) or not isinstance(tail_margin_s, (int, float))
                 or not math.isfinite(float(tail_margin_s)) or not 0 <= float(tail_margin_s) <= 60):
             tail_margin_s = 1.5
+        voice_payload = self._tts_voice_payload()
         return {
             "key": self._mask_key(),
             "model": normalize_model_name(model) if isinstance(model, str) else "",
@@ -1670,6 +1730,8 @@ class CreatorApp:
             "tts_model": tts_model.strip(),
             "tts_max_requests_per_minute": float(rpm),
             "tts_tail_margin_s": float(tail_margin_s),
+            "tts_voices": voice_payload["tts_voices"],
+            "tts_default_voice_id": voice_payload["default_voice_id"],
             "landscape_fit_default": landscape_fit_default,
             "use_folder_tags": use_folder_tags is True,
         }
@@ -1887,7 +1949,10 @@ class CreatorApp:
             initial["project_name"] = name.strip()
         initial["source_dir"] = str(source_path)
         initial["created_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-        state = _clean_state(initial, base={"landscape_fit": self._default_landscape_fit()})
+        state = _clean_state(
+            initial, base={"landscape_fit": self._default_landscape_fit()},
+            voice_ids=self._tts_voice_ids(),
+        )
         self._save_state(project_dir, state)
 
         def scan(update: Callable[[int, int, str], None]) -> dict[str, Any]:

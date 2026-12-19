@@ -605,15 +605,15 @@ class CreatorWebTests(unittest.TestCase):
 
     def test_narration_options_default_save_restore_and_write_into_project_render_config(self):
         state = self.app._state(self.project)
-        self.assertEqual((state["narration_mode"], state["voice_id"], state["voice_speed"]), ("subtitles", "marek", "normal"))
+        self.assertEqual((state["narration_mode"], state["voice_id"], state["voice_speed"]), ("subtitles", "bodi", "normal"))
         saved = self.app.save_project_state(self.project_id, {
-            "narration_mode": "voiceover", "voice_id": "piotr", "voice_speed": "fast",
+            "narration_mode": "voiceover", "voice_id": "mako", "voice_speed": "fast",
         })
-        self.assertEqual((saved["narration_mode"], saved["voice_id"], saved["voice_speed"]), ("voiceover", "piotr", "fast"))
+        self.assertEqual((saved["narration_mode"], saved["voice_id"], saved["voice_speed"]), ("voiceover", "mako", "fast"))
         self.app._write_project_render_files(self.project, saved)
         rendered = yaml.safe_load((self.project / "creator_render_config.yaml").read_text(encoding="utf-8"))
         self.assertEqual(rendered["render"]["narration_mode"], "voiceover")
-        self.assertEqual(rendered["render"]["voice_id"], "piotr")
+        self.assertEqual(rendered["render"]["voice_id"], "mako")
         self.assertEqual(rendered["render"]["voice_speed"], "fast")
         with self.assertRaises(ValueError):
             self.app.save_project_state(self.project_id, {"narration_mode": "voice-magic"})
@@ -624,7 +624,7 @@ class CreatorWebTests(unittest.TestCase):
         self.app.active_render_jobs.add("active-render-test")
         try:
             status, _content_type, body = self.request(
-                "/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"},
+                "/api/tts/preview", data={"voice_id": "mako", "voice_speed": "normal"},
             )
         finally:
             self.app.active_render_jobs.discard("active-render-test")
@@ -640,16 +640,85 @@ class CreatorWebTests(unittest.TestCase):
         backend = Mock()
         backend.generate_audio.return_value = (samples, "audio/L16;rate=24000")
         self.app.tts_backend = backend
-        status, content_type, body = self.request("/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"})
+        status, content_type, body = self.request("/api/tts/preview", data={"voice_id": "mako", "voice_speed": "normal"})
         self.assertEqual(status, 200)
         self.assertEqual(content_type, "audio/wav")
         with wave.open(io.BytesIO(body), "rb") as audio:
             self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (1, 2, 24000))
             self.assertGreater(audio.getnframes(), 0)
-        self.assertEqual(backend.generate_audio.call_args.kwargs["gemini_voice"], "Orus")
-        status_again, _content_type, _body = self.request("/api/tts/preview", data={"voice_id": "piotr", "voice_speed": "normal"})
+        self.assertEqual(backend.generate_audio.call_args.kwargs["gemini_voice"], "Mako")
+        self.assertIn("przymrużeniem oka", backend.generate_audio.call_args.kwargs["style_prompt"])
+        status_again, _content_type, _body = self.request("/api/tts/preview", data={"voice_id": "mako", "voice_speed": "normal"})
         self.assertEqual(status_again, 200)
         backend.generate_audio.assert_called_once()
+
+    def test_legacy_voice_id_from_saved_state_falls_back_to_configured_default(self):
+        state_path = self.project / "creator_state.json"
+        document = json.loads(state_path.read_text(encoding="utf-8"))
+        document["state"]["voice_id"] = "marek"
+        document["state"]["voice_speed"] = "fast"
+        state_path.write_text(json.dumps(document), encoding="utf-8")
+        state = self.app._state(self.project)
+        self.assertEqual(state["voice_id"], "bodi", "old marek/piotr ids migrate smoothly to the new default")
+        self.assertEqual(state["voice_speed"], "fast")
+        summary = self.app.project(self.project_id)
+        self.assertEqual(summary["default_voice_id"], "bodi")
+        self.assertEqual(
+            [voice["id"] for voice in summary["tts_voices"]], ["bodi", "cruz", "neno", "mako"],
+        )
+        self.assertEqual(summary["state"]["voice_id"], "bodi")
+        saved = self.app.save_project_state(self.project_id, {"notes": "Bez zmiany głosu."})
+        self.assertEqual(saved["voice_id"], "bodi")
+        self.assertEqual(
+            json.loads(state_path.read_text(encoding="utf-8"))["state"]["voice_id"], "bodi",
+            "saving persists the migrated voice id",
+        )
+
+    def test_custom_tts_voices_from_config_drive_state_validation_and_ui_payload(self):
+        self.app.config_path.write_text(
+            "tts:\n"
+            "  voices:\n"
+            "    moj_lektor:\n"
+            "      label: \"Mój Lektor (ciepły)\"\n"
+            "      gemini_voice: Kore\n"
+            "      style_prompt: \"Czytaj ciepło:\"\n"
+            "    drugi:\n"
+            "      label: \"Drugi (spokojny)\"\n"
+            "      gemini_voice: Fenrir\n",
+            encoding="utf-8",
+        )
+        state = self.app._state(self.project)
+        self.assertEqual(state["voice_id"], "moj_lektor", "the first configured voice is the default")
+        summary = self.app.project(self.project_id)
+        self.assertEqual(
+            summary["tts_voices"],
+            [
+                {"id": "moj_lektor", "label": "Mój Lektor (ciepły)"},
+                {"id": "drugi", "label": "Drugi (spokojny)"},
+            ],
+        )
+        self.assertEqual(summary["default_voice_id"], "moj_lektor")
+        self.assertEqual(self.app.settings()["tts_default_voice_id"], "moj_lektor")
+        saved = self.app.save_project_state(self.project_id, {"voice_id": "drugi"})
+        self.assertEqual(saved["voice_id"], "drugi")
+        fallback = self.app.save_project_state(self.project_id, {"voice_id": "marek"})
+        self.assertEqual(fallback["voice_id"], "moj_lektor", "unknown ids fall back instead of failing")
+
+    def test_tts_preview_accepts_only_voices_from_the_tts_config(self):
+        self.app.config_path.write_text(
+            "tts:\n  voices:\n    moj_lektor:\n      label: \"Mój\"\n      gemini_voice: Kore\n",
+            encoding="utf-8",
+        )
+        samples = (400).to_bytes(2, "little", signed=True) * 2400
+        backend = Mock()
+        backend.generate_audio.return_value = (samples, "audio/L16;rate=24000")
+        self.app.tts_backend = backend
+        status, content_type, body = self.request("/api/tts/preview", data={"voice_id": "moj_lektor"})
+        self.assertEqual((status, content_type), (200, "audio/wav"))
+        self.assertEqual(backend.generate_audio.call_args.kwargs["gemini_voice"], "Kore")
+        status, _content_type, body = self.request("/api/tts/preview", data={"voice_id": "piotr"})
+        self.assertEqual(status, 400)
+        self.assertIn("Wybierz prawidłowy głos", json.loads(body)["error"])
 
     def test_use_folder_tags_setting_is_opt_in_and_persisted_without_overwriting_other_config(self):
         status, _content_type, body = self.request("/api/settings")
@@ -806,8 +875,11 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Jeden utwór w linii", html)
         self.assertIn("Narracja na zdjęciach", html)
         self.assertIn("Głos lektora (zamiast napisów)", html)
-        self.assertIn("Marek (głęboki, dokumentalny)", html)
-        self.assertIn("Piotr (ciepły, narracyjny)", html)
+        self.assertIn('<select id="voiceId"></select>', html)
+        self.assertNotIn('value="marek"', html)
+        self.assertNotIn('value="piotr"', html)
+        self.assertIn("populateVoiceChoices(settings.tts_voices", compact_script(html))
+        self.assertIn("option.textContent = voice.label || voice.id", compact_script(html))
         self.assertIn("Trochę wolniej", html)
         self.assertIn("Trochę szybciej", html)
         self.assertIn("Odsłuchaj próbkę", html)
@@ -1123,7 +1195,7 @@ class CreatorWebTests(unittest.TestCase):
             "model: gemini-main\n"
             "vision_model: gemini-vision\n"
             "tts:\n  model: gemini-2.5-flash-preview-tts\n  max_requests_per_minute: 9\n"
-            "  max_gain_db: 14\n  voices:\n    marek:\n      gemini_voice: Charon\n",
+            "  max_gain_db: 14\n  voices:\n    marek:\n      label: \"Marek\"\n      gemini_voice: Charon\n",
             encoding="utf-8",
         )
         status, _content_type, body = self.request("/api/settings")

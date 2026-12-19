@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import wave
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -21,9 +22,30 @@ from .ai.config import load_api_key
 
 PROMPT_VERSION = "v2"
 DEFAULT_SAMPLE_RATE = 24_000
+DEFAULT_VOICE_ID = "bodi"
+VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$", flags=re.ASCII)
+GEMINI_VOICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$", flags=re.ASCII)
+MAX_STYLE_PROMPT_CHARS = 600
 VOICE_PRESETS = {
-    "marek": {"label": "Marek (głęboki, dokumentalny)", "gemini_voice": "Charon"},
-    "piotr": {"label": "Piotr (ciepły, narracyjny)", "gemini_voice": "Orus"},
+    "bodi": {
+        "label": "Bodi (głęboki, dokumentalny)",
+        "gemini_voice": "Bodi",
+        "style_prompt": (
+            "Czytaj po polsku spokojnym, naturalnym, niskim głosem narratora filmu "
+            "dokumentalnego, w równym tempie, bez patosu i reklamowej emfazy:"
+        ),
+    },
+    "cruz": {"label": "Cruz (głęboki, naturalny)", "gemini_voice": "Cruz", "style_prompt": ""},
+    "neno": {"label": "Neno (głęboki, aksamitny)", "gemini_voice": "Neno", "style_prompt": ""},
+    "mako": {
+        "label": "Mako (żartobliwy, lekki)",
+        "gemini_voice": "Mako",
+        "style_prompt": (
+            "Czytaj po polsku lekko, żartobliwie i z wyraźnym przymrużeniem oka, jak "
+            "błyskotliwy znajomy opowiadający zabawną anegdotę z wakacji — naturalnie, "
+            "bez krzyku i kabaretowej przesady:"
+        ),
+    },
 }
 SPEED_PRESETS = {
     "slow": {"label": "Trochę wolniej", "factor": 0.90},
@@ -92,6 +114,27 @@ class TTSConfig:
     retry_initial_delay_s: float = 0.5
     retry_max_delay_s: float = 4.0
 
+    def default_voice_id(self) -> str:
+        """Voice preselected in the Creator UI: `bodi` when available, else the first voice."""
+        return default_voice_id(self.voices)
+
+
+def normalize_style_prompt(style_prompt: Any) -> str:
+    """Collapse an optional Gemini intonation instruction to a single safe line."""
+    if style_prompt is None:
+        return ""
+    if not isinstance(style_prompt, str):
+        raise TTSError("Instrukcja intonacji lektora (`style_prompt`) musi być tekstem.")
+    return " ".join(style_prompt.strip().split())
+
+
+def default_voice_id(voices: Mapping[str, Any] | Iterable[str] | None = None) -> str:
+    """Return the preferred voice id from an active `tts.voices` mapping."""
+    keys = list(voices.keys()) if isinstance(voices, Mapping) else [key for key in (voices or ()) if isinstance(key, str)]
+    if DEFAULT_VOICE_ID in keys:
+        return DEFAULT_VOICE_ID
+    return keys[0] if keys else DEFAULT_VOICE_ID
+
 
 def _read_config_doc(config_path: str | os.PathLike[str] | None) -> dict[str, Any]:
     path = Path(config_path).expanduser() if config_path is not None else Path(__file__).resolve().parents[1] / "config.yaml"
@@ -113,16 +156,36 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
         raise TTSError("Sekcja `tts` w config.yaml musi być mapą ustawień.")
     voices: dict[str, dict[str, str]] = {}
     voice_raw = raw.get("voices", VOICE_PRESETS)
-    if not isinstance(voice_raw, dict):
-        raise TTSError("`tts.voices` musi być mapowaniem głosów.")
-    for key in ("marek", "piotr"):
-        entry = voice_raw.get(key, VOICE_PRESETS[key])
+    if not isinstance(voice_raw, dict) or not voice_raw:
+        raise TTSError("`tts.voices` musi być niepustym mapowaniem głosów.")
+    for key, entry in voice_raw.items():
+        if not isinstance(key, str) or not VOICE_ID_RE.fullmatch(key):
+            raise TTSError(
+                "Klucz głosu w `tts.voices` musi pasować do wzorca `[a-z0-9_-]` "
+                "(maksymalnie 32 znaki)."
+            )
         if not isinstance(entry, dict):
             raise TTSError(f"`tts.voices.{key}` musi zawierać etykietę i gemini_voice.")
-        label, gemini_voice = entry.get("label", VOICE_PRESETS[key]["label"]), entry.get("gemini_voice", VOICE_PRESETS[key]["gemini_voice"])
-        if not isinstance(label, str) or not label.strip() or not isinstance(gemini_voice, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", gemini_voice):
+        label, gemini_voice = entry.get("label"), entry.get("gemini_voice")
+        if (
+            not isinstance(label, str) or not label.strip()
+            or not isinstance(gemini_voice, str) or not GEMINI_VOICE_RE.fullmatch(gemini_voice)
+        ):
             raise TTSError(f"Nieprawidłowa konfiguracja głosu `tts.voices.{key}`.")
-        voices[key] = {"label": label.strip(), "gemini_voice": gemini_voice}
+        style_prompt = entry.get("style_prompt", "")
+        if not isinstance(style_prompt, str):
+            raise TTSError(f"`tts.voices.{key}.style_prompt` musi być tekstem (opcjonalna instrukcja intonacji).")
+        style_prompt = normalize_style_prompt(style_prompt)
+        if len(style_prompt) > MAX_STYLE_PROMPT_CHARS:
+            raise TTSError(
+                f"`tts.voices.{key}.style_prompt` jest zbyt długi "
+                f"(maksymalnie {MAX_STYLE_PROMPT_CHARS} znaków)."
+            )
+        voices[key] = {
+            "label": label.strip(),
+            "gemini_voice": gemini_voice,
+            "style_prompt": style_prompt,
+        }
     speeds: dict[str, dict[str, Any]] = {}
     speed_raw = raw.get("speeds", SPEED_PRESETS)
     if not isinstance(speed_raw, dict):
@@ -209,13 +272,31 @@ def normalize_text(text: str) -> str:
     return value
 
 
-def cache_key(model: str, gemini_voice: str, text: str, prompt_version: str = PROMPT_VERSION) -> str:
+def _tts_contents(text: str, style_prompt: str = "") -> str:
+    """Build the Gemini `contents` payload, prefixing an optional intonation hint."""
+    normalized = normalize_text(text)
+    style = normalize_style_prompt(style_prompt)
+    return f"{style}\n\n{normalized}" if style else normalized
+
+
+def cache_key(
+    model: str,
+    gemini_voice: str,
+    text: str,
+    prompt_version: str = PROMPT_VERSION,
+    style_prompt: str = "",
+) -> str:
     payload = {
         "model": model,
         "gemini_voice": gemini_voice,
         "text": normalize_text(text),
         "prompt_version": prompt_version,
     }
+    style = normalize_style_prompt(style_prompt)
+    if style:
+        # Only non-empty instructions extend the payload so existing caches for
+        # raw voices stay valid.
+        payload["style_prompt"] = style
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -271,7 +352,9 @@ class PreparedClip:
 
 
 class TTSBackend(Protocol):
-    def generate_audio(self, *, model: str, gemini_voice: str, text: str) -> tuple[bytes, str]: ...
+    def generate_audio(
+        self, *, model: str, gemini_voice: str, text: str, style_prompt: str = "",
+    ) -> tuple[bytes, str]: ...
 
 
 _locks_guard = threading.Lock()
@@ -287,7 +370,7 @@ def preflight_tts_clip(
     text: str,
     *,
     cache_dir: str | os.PathLike[str],
-    voice_id: str = "marek",
+    voice_id: str = DEFAULT_VOICE_ID,
     speed: str = "normal",
     config: TTSConfig | None = None,
     config_path: str | os.PathLike[str] | None = None,
@@ -303,7 +386,8 @@ def preflight_tts_clip(
         raise TTSError("Wybierz jedno z dostępnych temp lektora.")
     normalized = normalize_text(text)
     factor = float(speeds[speed]["factor"])
-    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized)
+    style_prompt = voices[voice_id].get("style_prompt", "")
+    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized, style_prompt=style_prompt)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     base_ok = _valid_wav(base)
@@ -516,7 +600,9 @@ class GeminiTTSBackend:
         except Exception as exc:
             raise TTSError(f"Nie można utworzyć klienta Gemini TTS ({type(exc).__name__}).") from exc
 
-    def generate_audio(self, *, model: str, gemini_voice: str, text: str) -> tuple[bytes, str]:
+    def generate_audio(
+        self, *, model: str, gemini_voice: str, text: str, style_prompt: str = "",
+    ) -> tuple[bytes, str]:
         try:
             from google.genai import types
         except ImportError as exc:
@@ -536,7 +622,7 @@ class GeminiTTSBackend:
         response = call_with_retry(
             lambda: self.client.models.generate_content(
                 model=model,
-                contents=normalize_text(text),
+                contents=_tts_contents(text, style_prompt),
                 config=generation_config,
             ),
             max_retries=self.max_retries,
@@ -568,7 +654,7 @@ def prepare_tts_clip(
     text: str,
     *,
     cache_dir: str | os.PathLike[str],
-    voice_id: str = "marek",
+    voice_id: str = DEFAULT_VOICE_ID,
     speed: str = "normal",
     config: TTSConfig | None = None,
     config_path: str | os.PathLike[str] | None = None,
@@ -584,7 +670,8 @@ def prepare_tts_clip(
     if voice_id not in voices or speed not in speeds:
         raise TTSError("Nieprawidłowy wybór głosu lub tempa lektora.")
     factor = float(speeds[speed]["factor"])
-    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized)
+    style_prompt = voices[voice_id].get("style_prompt", "")
+    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized, style_prompt=style_prompt)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     with _key_lock(f"{cache.resolve()}:{key}"):
@@ -621,7 +708,8 @@ def prepare_tts_clip(
                 (rate_limiter or _DEFAULT_TTS_RATE_LIMITER).wait(active.max_requests_per_minute)
             try:
                 audio_bytes, mime_type = active_backend.generate_audio(
-                    model=active.model, gemini_voice=voices[voice_id]["gemini_voice"], text=normalized,
+                    model=active.model, gemini_voice=voices[voice_id]["gemini_voice"],
+                    text=normalized, style_prompt=style_prompt,
                 )
             except TTSError:
                 raise

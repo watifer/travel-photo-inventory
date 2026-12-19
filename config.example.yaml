@@ -72,13 +72,25 @@ tts:
   model: gemini-2.5-flash-preview-tts
   max_requests_per_minute: 9.0 # 0 = wyłącz ograniczanie; Tier 1 zwykle 10 TTS RPM
   max_retries: 5
+  # Dowolna liczba głosów: klucz (a-z, 0-9, -, _; maks. 32 znaki) jest ID
+  # wybieranym w kreatorze i w `render.voice_id`, a `gemini_voice` to nazwa
+  # predefiniowanego głosu Gemini TTS. Opcjonalny `style_prompt` (maks. 600
+  # znaków) to instrukcja intonacji doklejana przed tekstem lektora.
   voices:
-    marek:
-      label: "Marek (głęboki, dokumentalny)"
-      gemini_voice: Charon
-    piotr:
-      label: "Piotr (ciepły, narracyjny)"
-      gemini_voice: Orus
+    bodi:
+      label: "Bodi (głęboki, dokumentalny)"
+      gemini_voice: Bodi
+      style_prompt: "Czytaj po polsku spokojnym, naturalnym, niskim głosem narratora filmu dokumentalnego, w równym tempie, bez patosu i reklamowej emfazy:"
+    cruz:
+      label: "Cruz (głęboki, naturalny)"
+      gemini_voice: Cruz
+    neno:
+      label: "Neno (głęboki, aksamitny)"
+      gemini_voice: Neno
+    mako:
+      label: "Mako (żartobliwy, lekki)"
+      gemini_voice: Mako
+      style_prompt: "Czytaj po polsku lekko, żartobliwie i z wyraźnym przymrużeniem oka, jak błyskotliwy znajomy opowiadający zabawną anegdotę z wakacji — naturalnie, bez krzyku i kabaretowej przesady:"
   speeds:
     slow: {label: "Trochę wolniej", factor: 0.90}
     normal: {label: "Normalna", factor: 1.00}
@@ -145,7 +157,7 @@ render:
   video_audio_peak_ceiling_dbfs: -1.5
   video_audio_min_active_rms_dbfs: -50.0
   narration_mode: subtitles # subtitles (domyślnie) albo voiceover
-  voice_id: marek # marek albo piotr
+  voice_id: bodi # dowolny klucz z tts.voices (domyślnie bodi)
   voice_speed: normal # slow, normal albo fast
   threads: 0 # 0 = automatyczny dobór liczby wątków; opcjonalnie ustaw konkretną wartość
   parallel_batches: 0 # 0 = automatycznie (do 3), albo wymuś 1–3 paczki jednocześnie

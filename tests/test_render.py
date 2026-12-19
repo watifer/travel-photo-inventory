@@ -1112,6 +1112,40 @@ class RendererTests(unittest.TestCase):
         self.assertTrue(result["dry_run"])
         synth.assert_not_called()
 
+    def test_render_voice_id_is_validated_against_configured_tts_voices(self):
+        defaults, _profiles, _config_dir = load_render_config(self.root / "missing.yaml")
+        self.assertEqual(defaults.voice_id, "bodi")
+        custom = self.root / "custom-voices.yaml"
+        custom.write_text(
+            "tts:\n  voices:\n    moj:\n      label: \"Mój\"\n      gemini_voice: Kore\n"
+            "    drugi:\n      label: \"Drugi\"\n      gemini_voice: Fenrir\n"
+            "render:\n  narration_mode: voiceover\n  voice_id: drugi\n",
+            encoding="utf-8",
+        )
+        config, _profiles, _config_dir = load_render_config(custom)
+        self.assertEqual(config.voice_id, "drugi")
+        implicit = self.root / "custom-voices-default.yaml"
+        implicit.write_text(
+            "tts:\n  voices:\n    moj:\n      label: \"Mój\"\n      gemini_voice: Kore\n"
+            "render:\n  narration_mode: voiceover\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            load_render_config(implicit)[0].voice_id, "moj",
+            "an omitted render.voice_id uses the first configured TTS voice",
+        )
+        legacy = self.root / "legacy-voice.yaml"
+        legacy.write_text("render:\n  narration_mode: voiceover\n  voice_id: marek\n", encoding="utf-8")
+        with self.assertRaisesRegex(RenderError, "tts.voices"):
+            load_render_config(legacy)
+        # The Creator writes project render files without a `tts` section, so the
+        # main config.yaml (passed as tts_config_path) defines the valid ids.
+        project_render = self.root / "project-render.yaml"
+        project_render.write_text("render:\n  narration_mode: voiceover\n  voice_id: moj\n", encoding="utf-8")
+        self.assertEqual(load_render_config(project_render, tts_config_path=custom)[0].voice_id, "moj")
+        with self.assertRaisesRegex(RenderError, "tts.voices"):
+            load_render_config(project_render)
+
     def test_voiceover_prepares_cached_audio_before_video_extends_frames_and_mixes_once(self):
         storyboard_path = self.project / "storyboard.json"
         storyboard = json.loads(storyboard_path.read_text(encoding="utf-8"))
@@ -1120,7 +1154,7 @@ class RendererTests(unittest.TestCase):
         storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
         config_path = self.root / "voiceover.yaml"
         config_path.write_text(
-            "render:\n  narration_mode: voiceover\n  voice_id: marek\n  voice_speed: normal\n"
+            "render:\n  narration_mode: voiceover\n  voice_id: bodi\n  voice_speed: normal\n"
             "  intro_duration_s: 1\n  transition_s: 0.2\n  outro_duration_s: 1\n"
             "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 25\n      preset: superfast\n      crf: 25\n      audio_bitrate: 96k\n",
             encoding="utf-8",
@@ -1128,8 +1162,8 @@ class RendererTests(unittest.TestCase):
         class SyntheticTTS:
             def __init__(self):
                 self.calls = []
-            def generate_audio(self, *, model, gemini_voice, text):
-                self.calls.append((model, gemini_voice, text))
+            def generate_audio(self, *, model, gemini_voice, text, style_prompt=""):
+                self.calls.append((model, gemini_voice, text, style_prompt))
                 return (1000).to_bytes(2, "little", signed=True) * (24000 * 2), "audio/L16;rate=24000"
         backend = SyntheticTTS()
         commands = []
@@ -1144,7 +1178,8 @@ class RendererTests(unittest.TestCase):
                 output_path=output, force=True, stream=log, tts_backend=backend,
             )
         self.assertEqual(len(backend.calls), 2)
-        self.assertEqual(backend.calls[0][1], "Charon")
+        self.assertEqual(backend.calls[0][1], "Bodi")
+        self.assertIn("narratora filmu dokumentalnego", backend.calls[0][3], "the Bodi style_prompt reaches Gemini")
         self.assertEqual(len(commands), 2, "Video encode then exactly one final audio mix")
         self.assertIn("-an", commands[0])
         self.assertIn("-filter_complex_script", commands[1])
@@ -1373,7 +1408,7 @@ class RendererTests(unittest.TestCase):
         storyboard_path.write_text(json.dumps(storyboard), encoding="utf-8")
         config_path = self.root / "voiceover.yaml"
         config_path.write_text(
-            "render:\n  narration_mode: voiceover\n  voice_id: marek\n  voice_speed: normal\n"
+            "render:\n  narration_mode: voiceover\n  voice_id: bodi\n  voice_speed: normal\n"
             "  intro_duration_s: 1\n  transition_s: 0.2\n  outro_duration_s: 1\n"
             "  profiles:\n    draft:\n      width: 320\n      height: 180\n      fps: 25\n      preset: superfast\n      crf: 25\n      audio_bitrate: 96k\n",
             encoding="utf-8",

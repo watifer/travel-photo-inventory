@@ -99,7 +99,7 @@ class RenderConfig:
     video_audio_peak_ceiling_dbfs: float = -1.5
     video_audio_min_active_rms_dbfs: float = -50.0
     narration_mode: str = "subtitles"
-    voice_id: str = "marek"
+    voice_id: str = "bodi"
     voice_speed: str = "normal"
     include_credits: bool = True
     threads: int = 0
@@ -331,7 +331,26 @@ def _load_profile(name: str, values: Any, defaults: tuple[int, int, int, str, in
     return RenderProfile(name, width, height, fps, preset, crf, audio_bitrate)
 
 
-def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[RenderConfig, dict[str, RenderProfile], Path]:
+def _tts_voice_catalog(
+    tts_config_path: str | os.PathLike[str] | None,
+) -> tuple[dict[str, dict[str, str]], str]:
+    """Voices available for `render.voice_id`, read from the active TTS config."""
+    from .tts import VOICE_PRESETS, default_voice_id, load_tts_config
+    try:
+        voices = load_tts_config(tts_config_path).voices or {}
+    except (OSError, ValueError):
+        # A broken `tts` section is reported by the TTS loader itself when a
+        # voiceover render actually needs it; plain renders keep working.
+        voices = {}
+    catalog = dict(voices) if voices else dict(VOICE_PRESETS)
+    return catalog, default_voice_id(catalog)
+
+
+def load_render_config(
+    path: str | os.PathLike[str] | None = None,
+    *,
+    tts_config_path: str | os.PathLike[str] | None = None,
+) -> tuple[RenderConfig, dict[str, RenderProfile], Path]:
     config_path = Path(path).expanduser() if path is not None else _repo_root() / "config.yaml"
     raw = _load_yaml(config_path, description=config_path.name) if config_path.is_file() else {}
     section = _mapping(raw.get("render", {}), "render")
@@ -398,12 +417,18 @@ def load_render_config(path: str | os.PathLike[str] | None = None) -> tuple[Rend
     video_audio_peak_ceiling_dbfs = _config_float(section, "video_audio_peak_ceiling_dbfs", -1.5, -12.0, -0.1)
     video_audio_min_active_rms_dbfs = _config_float(section, "video_audio_min_active_rms_dbfs", -50.0, -80.0, -20.0)
     narration_mode = _config_text(section, "narration_mode", "subtitles") or "subtitles"
-    voice_id = _config_text(section, "voice_id", "marek") or "marek"
+    available_voices, default_voice = _tts_voice_catalog(
+        tts_config_path if tts_config_path is not None else config_path
+    )
+    voice_id = _config_text(section, "voice_id", default_voice) or default_voice
     voice_speed = _config_text(section, "voice_speed", "normal") or "normal"
     if narration_mode not in {"subtitles", "voiceover"}:
         raise RenderError("render.narration_mode musi mieć wartość `subtitles` albo `voiceover`.")
-    if voice_id not in {"marek", "piotr"}:
-        raise RenderError("render.voice_id musi mieć wartość `marek` albo `piotr`.")
+    if voice_id not in available_voices:
+        raise RenderError(
+            "render.voice_id musi być jednym z głosów z `tts.voices` "
+            f"({', '.join(sorted(available_voices))})."
+        )
     if voice_speed not in {"slow", "normal", "fast"}:
         raise RenderError("render.voice_speed musi mieć wartość `slow`, `normal` albo `fast`.")
     threads = _config_int(section, "threads", 0, 0, 256)
@@ -1697,7 +1722,7 @@ def _print_plan(
     stream: TextIO,
     video_encoder: str = "libx264",
     narration_mode: str = "subtitles",
-    voice_label: str = "Marek (głęboki, dokumentalny)",
+    voice_label: str = "Bodi (głęboki, dokumentalny)",
     voice_speed_label: str = "Normalna",
     voice_clip_count: int = 0,
     voice_cached_count: int = 0,
@@ -2776,7 +2801,7 @@ def run_render(
     output_stream = stream or sys.stdout
     slug = _safe_project_id(project_id)
     ffmpeg, ffprobe = _require_binaries()
-    config, profiles, config_dir = load_render_config(config_path)
+    config, profiles, config_dir = load_render_config(config_path, tts_config_path=tts_config_path)
     if include_credits is not None and not isinstance(include_credits, bool):
         raise RenderError("include_credits musi mieć wartość logiczną.")
     if include_credits is not None:

@@ -22,6 +22,7 @@ from photo_inventory.tts import (
     cache_key,
     canonical_factor,
     decode_audio,
+    default_voice_id,
     is_spoken_scene,
     load_tts_config,
     normalize_text,
@@ -52,8 +53,8 @@ class FakeBackend:
         self.calls = []
         self.samples = samples or [0] * 1200 + [500] * 4800 + [0] * 1200
 
-    def generate_audio(self, *, model: str, gemini_voice: str, text: str):
-        self.calls.append((model, gemini_voice, text))
+    def generate_audio(self, *, model: str, gemini_voice: str, text: str, style_prompt: str = ""):
+        self.calls.append((model, gemini_voice, text, style_prompt))
         payload = b"".join(int(value).to_bytes(2, "little", signed=True) for value in self.samples)
         return payload, "audio/L16;rate=24000"
 
@@ -183,8 +184,19 @@ class TtsTests(unittest.TestCase):
     def test_tts_config_defaults_and_duck_validation(self):
         config = load_tts_config("/does/not/exist/config.yaml")
         self.assertEqual(config.model, "gemini-2.5-flash-preview-tts")
-        self.assertEqual(config.voices["marek"]["gemini_voice"], "Charon")
-        self.assertEqual(config.voices["piotr"]["gemini_voice"], "Orus")
+        self.assertEqual(
+            list(config.voices), ["bodi", "cruz", "neno", "mako"],
+            "the bundled default set is loaded dynamically from tts.voices",
+        )
+        self.assertEqual(config.voices["bodi"]["gemini_voice"], "Bodi")
+        self.assertEqual(config.voices["cruz"]["gemini_voice"], "Cruz")
+        self.assertEqual(config.voices["neno"]["gemini_voice"], "Neno")
+        self.assertEqual(config.voices["mako"]["gemini_voice"], "Mako")
+        self.assertIn("dokumentalnego", config.voices["bodi"]["style_prompt"])
+        self.assertEqual(config.voices["cruz"]["style_prompt"], "")
+        self.assertEqual(config.voices["neno"]["style_prompt"], "")
+        self.assertIn("przymrużeniem oka", config.voices["mako"]["style_prompt"])
+        self.assertEqual(config.default_voice_id(), "bodi")
         self.assertEqual(config.speeds["slow"]["factor"], 0.9)
         self.assertEqual(config.speeds["normal"]["factor"], 1.0)
         self.assertEqual(config.speeds["fast"]["factor"], 1.12)
@@ -269,12 +281,12 @@ class TtsTests(unittest.TestCase):
     def test_split_preflight_final_cache_requires_no_key_or_ffmpeg(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
-            key = cache_key("gemini-2.5-flash-preview-tts", "Charon", "Cześć.")
+            key = cache_key("gemini-2.5-flash-preview-tts", "Cruz", "Cześć.")
             base, _ = _cache_paths(folder, key, 1.0)
             _write_wav_atomic(base, [500] * 240, 24000)
             with patch("photo_inventory.tts.shutil.which", return_value=None):
                 check = preflight_tts_clip(
-                    "Cześć.", cache_dir=folder, config=TTSConfig(),
+                    "Cześć.", cache_dir=folder, voice_id="cruz", config=TTSConfig(),
                     api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("should not request key")),
                 )
             self.assertTrue(check.final_cached)
@@ -284,11 +296,11 @@ class TtsTests(unittest.TestCase):
     def test_split_preflight_base_cache_tempo_needs_ffmpeg_but_not_api(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
-            key = cache_key("gemini-2.5-flash-preview-tts", "Charon", "Cześć.")
+            key = cache_key("gemini-2.5-flash-preview-tts", "Cruz", "Cześć.")
             base, final = _cache_paths(folder, key, 0.9)
             _write_wav_atomic(base, [500] * 240, 24000)
             check = preflight_tts_clip(
-                "Cześć.", cache_dir=folder, speed="slow", ffmpeg_path="/mock/ffmpeg",
+                "Cześć.", cache_dir=folder, voice_id="cruz", speed="slow", ffmpeg_path="/mock/ffmpeg",
                 config=TTSConfig(),
                 api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("API key must not be checked")),
             )
@@ -340,6 +352,126 @@ class TtsTests(unittest.TestCase):
             self.assertIn("atempo=0.9", runner.call_args.args[0])
             self.assertTrue(_valid_wav(slowed.path))
             self.assertIn("_atempo_0.9.wav", slowed.path.name)
+
+    def test_load_tts_config_accepts_dynamic_voice_ids_and_optional_style_prompt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "custom.yaml"
+            path.write_text(
+                "tts:\n"
+                "  voices:\n"
+                "    moj_lektor:\n"
+                "      label: \"Mój Lektor (ciepły)\"\n"
+                "      gemini_voice: Kore\n"
+                "      style_prompt: \"  Czytaj bardzo   spokojnie.  \"\n"
+                "    raw-2:\n"
+                "      label: \"Surowy\"\n"
+                "      gemini_voice: Fenrir\n",
+                encoding="utf-8",
+            )
+            config = load_tts_config(path)
+        self.assertEqual(list(config.voices), ["moj_lektor", "raw-2"])
+        self.assertEqual(config.voices["moj_lektor"]["gemini_voice"], "Kore")
+        self.assertEqual(config.voices["moj_lektor"]["style_prompt"], "Czytaj bardzo spokojnie.")
+        self.assertEqual(config.voices["raw-2"]["style_prompt"], "")
+        self.assertEqual(config.default_voice_id(), "moj_lektor", "fallback is the first configured voice")
+
+    def test_load_tts_config_rejects_invalid_voice_entries(self):
+        cases = {
+            "empty voices": "tts:\n  voices: {}\n",
+            "bad key": "tts:\n  voices:\n    Marek!:\n      label: \"Marek\"\n      gemini_voice: Charon\n",
+            "missing label": "tts:\n  voices:\n    bodi:\n      gemini_voice: Bodi\n",
+            "blank label": "tts:\n  voices:\n    bodi:\n      label: \"  \"\n      gemini_voice: Bodi\n",
+            "bad gemini voice": "tts:\n  voices:\n    bodi:\n      label: \"Bodi\"\n      gemini_voice: \"Bodi Voice!\"\n",
+            "non-string style prompt": "tts:\n  voices:\n    bodi:\n      label: \"Bodi\"\n      gemini_voice: Bodi\n      style_prompt: 7\n",
+            "too long style prompt": (
+                "tts:\n  voices:\n    bodi:\n      label: \"Bodi\"\n      gemini_voice: Bodi\n"
+                f"      style_prompt: \"{'x' * 601}\"\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "broken.yaml"
+            for name, body in cases.items():
+                with self.subTest(name=name):
+                    path.write_text(body, encoding="utf-8")
+                    with self.assertRaises(TTSError):
+                        load_tts_config(path)
+
+    def test_default_voice_id_prefers_bodi_then_first_configured_voice(self):
+        self.assertEqual(default_voice_id(None), "bodi")
+        self.assertEqual(default_voice_id({"mako": {}, "bodi": {}}), "bodi")
+        self.assertEqual(default_voice_id({"cruz": {}, "neno": {}}), "cruz")
+        self.assertEqual(TTSConfig(voices={"mako": {"label": "M", "gemini_voice": "Mako", "style_prompt": ""}}).default_voice_id(), "mako")
+
+    def test_gemini_contents_prefix_style_prompt_only_when_present(self):
+        class RecordingModels:
+            def __init__(self):
+                self.requests = []
+            def generate_content(self, **kwargs):
+                self.requests.append(kwargs)
+                part = SimpleNamespace(
+                    inline_data=SimpleNamespace(data=bytes((1, 0)), mime_type="audio/L16;rate=24000")
+                )
+                return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+        models = RecordingModels()
+        backend = object.__new__(GeminiTTSBackend)
+        backend.client = SimpleNamespace(models=models)
+        backend.max_retries = 0
+        backend.retry_initial_delay_s = 0.01
+        backend.retry_max_delay_s = 0.1
+        backend.progress_callback = None
+        backend.rate_limiter = RequestRateLimiter(clock=lambda: 0.0, sleep=lambda _delay: None)
+        backend.max_requests_per_minute = 0
+        with patch("photo_inventory.tts.call_with_retry", side_effect=lambda operation, **_kwargs: operation()):
+            backend.generate_audio(
+                model="tts-test", gemini_voice="Bodi", text="  Cześć \n w drodze! ",
+                style_prompt="  Czytaj  spokojnie.  ",
+            )
+            backend.generate_audio(model="tts-test", gemini_voice="Cruz", text="  Cześć \n w drodze! ")
+        self.assertEqual(
+            models.requests[0]["contents"], "Czytaj spokojnie.\n\nCześć w drodze!",
+            "style_prompt is prepended before the normalized narration",
+        )
+        self.assertEqual(
+            models.requests[1]["contents"], "Cześć w drodze!",
+            "raw voices send exactly the normalized text",
+        )
+
+    def test_cache_key_changes_with_style_prompt_and_keeps_legacy_payload(self):
+        legacy = cache_key("tts-model", "Bodi", "Cześć podróżniku!")
+        self.assertEqual(legacy, cache_key("tts-model", "Bodi", "Cześć podróżniku!", style_prompt=""))
+        self.assertEqual(legacy, cache_key("tts-model", "Bodi", "Cześć podróżniku!", style_prompt="   "))
+        styled = cache_key("tts-model", "Bodi", "Cześć podróżniku!", style_prompt="Czytaj spokojnie:")
+        self.assertNotEqual(legacy, styled)
+        self.assertEqual(
+            styled,
+            cache_key("tts-model", "Bodi", " Cześć  podróżniku! ", style_prompt="  Czytaj   spokojnie:  "),
+        )
+        self.assertNotEqual(styled, cache_key("tts-model", "Bodi", "Cześć podróżniku!", style_prompt="Czytaj wesoło:"))
+
+    def test_prepare_tts_clip_forwards_style_prompt_and_regenerates_on_change(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            backend = FakeBackend()
+            config = TTSConfig(voices={
+                "bodi": {"label": "Bodi", "gemini_voice": "Bodi", "style_prompt": "Czytaj spokojnie:"},
+                "cruz": {"label": "Cruz", "gemini_voice": "Cruz", "style_prompt": ""},
+            })
+            first = prepare_tts_clip("Cześć.", cache_dir=folder, voice_id="bodi", backend=backend, config=config)
+            self.assertEqual(backend.calls[0][3], "Czytaj spokojnie:")
+            raw = prepare_tts_clip("Cześć.", cache_dir=folder, voice_id="cruz", backend=backend, config=config)
+            self.assertEqual(backend.calls[1][3], "")
+            self.assertTrue(raw.generated)
+            # The same voice id with a new instruction must not reuse the old WAV.
+            restyled = prepare_tts_clip(
+                "Cześć.", cache_dir=folder, voice_id="bodi", backend=backend,
+                config=TTSConfig(voices={
+                    "bodi": {"label": "Bodi", "gemini_voice": "Bodi", "style_prompt": "Czytaj wesoło:"},
+                }),
+            )
+            self.assertTrue(restyled.generated)
+            self.assertNotEqual(restyled.cache_key, first.cache_key)
+            self.assertNotEqual(restyled.path, first.path)
+
 
 
 if __name__ == "__main__":
