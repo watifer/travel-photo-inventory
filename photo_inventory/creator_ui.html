@@ -815,6 +815,71 @@
         text-align: center;
         color: var(--muted);
       }
+      .merge-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        gap: 16px;
+        margin: 12px 0;
+      }
+      .merge-list {
+        list-style: none;
+        margin: 8px 0;
+        padding: 0;
+      }
+      .merge-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .merge-row-text {
+        min-width: 0;
+      }
+      .merge-actions {
+        display: flex;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .merge-actions .btn {
+        padding: 5px 9px;
+        font-size: 0.85rem;
+      }
+      .merge-meta {
+        font-size: 0.9rem;
+      }
+      .merge-id {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        background: #eef3f2;
+        border-radius: 6px;
+        padding: 1px 6px;
+        color: var(--ink);
+      }
+      .merge-preview-subtitle {
+        font-weight: 400;
+        color: var(--muted);
+        font-size: 0.95rem;
+      }
+      .merge-preview-box {
+        max-width: 880px;
+      }
+      .merge-preview-box video {
+        display: block;
+        width: 100%;
+        max-height: 70vh;
+        margin-top: 12px;
+        background: #000;
+        border-radius: 10px;
+      }
+      .merge-warning {
+        margin: 10px 0;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid #e8c872;
+        background: #fff8dc;
+        color: var(--warn);
+      }
       @media (max-width: 620px) {
         header {
           position: static;
@@ -848,7 +913,7 @@
     <main>
       <div id="notice" class="notice hidden"></div>
       <div id="landing">
-        <section class="card">
+        <section class="card" id="recentCard">
           <div class="section-title">
             <div>
               <h2>Ostatnie projekty</h2>
@@ -856,11 +921,56 @@
                 Wróć do filmu dokładnie w miejscu, w którym skończyłeś.
               </div>
             </div>
-            <button class="btn large" id="newBtn">＋ Nowy film</button>
+            <div class="row">
+              <button class="btn secondary large" id="mergeBtn" type="button">Połącz filmy</button>
+              <button class="btn large" id="newBtn">＋ Nowy film</button>
+            </div>
           </div>
           <div id="recent" class="project-grid">
             <div class="empty">Wczytuję projekty…</div>
           </div>
+        </section>
+        <section class="card hidden" id="mergeView" aria-labelledby="mergeHeading">
+          <div class="section-title">
+            <div>
+              <h2 id="mergeHeading">Połącz kilka filmów</h2>
+              <div class="muted">
+                Łączy gotowe filmy bez ponownego kodowania i bez utraty jakości. Aby uniknąć podwójnych początków i zakończeń, wyrenderuj poszczególne części bez planszy startowej lub bez THE END w Kroku 3.
+              </div>
+            </div>
+            <button class="btn ghost" id="mergeClose" type="button">Zamknij</button>
+          </div>
+          <div class="merge-grid">
+            <div>
+              <h3>Dostępne filmy z projektów</h3>
+              <div id="mergeSources"></div>
+            </div>
+            <div>
+              <h3>Kolejka do połączenia</h3>
+              <ol id="mergeQueue" class="merge-list"></ol>
+              <div id="mergeQueueSummary" class="muted"></div>
+              <div id="mergeWarning" class="merge-warning hidden" role="status"></div>
+            </div>
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label for="mergeName">Nazwa wynikowego filmu</label>
+              <input id="mergeName" maxlength="80" placeholder="np. Oman-calosc" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn large" id="mergeStart" type="button" disabled>Połącz w jeden film MP4</button>
+          </div>
+          <div class="progress-track">
+            <div class="progress-bar" id="mergeBar"></div>
+          </div>
+          <div class="status" id="mergeStatus"></div>
+          <div class="row">
+            <button class="btn secondary hidden" id="mergeOpen" type="button">Otwórz film</button>
+            <a class="btn hidden" id="mergeDownload" download>Pobierz film na dysk</a>
+          </div>
+          <h3>Wcześniej połączone filmy</h3>
+          <div id="mergedList"></div>
         </section>
         <section class="card hidden" id="newForm">
           <div class="section-title">
@@ -1316,6 +1426,18 @@
         </section>
       </section>
     </main>
+    <div class="modal hidden" id="mergePreviewModal" role="dialog" aria-modal="true" aria-labelledby="mergePreviewTitle">
+      <div class="modal-box merge-preview-box">
+        <div class="modal-head">
+          <div>
+            <h2 id="mergePreviewTitle"></h2>
+            <div class="muted" id="mergePreviewMeta"></div>
+          </div>
+          <button class="btn ghost" id="mergePreviewClose" type="button" aria-label="Zamknij podgląd">×</button>
+        </div>
+        <video id="mergePreviewVideo" controls preload="metadata" playsinline></video>
+      </div>
+    </div>
     <div class="modal hidden" id="settingsModal">
       <div class="modal-box">
         <div class="modal-head">
@@ -2380,6 +2502,7 @@
         }, { unlockProjectOnFailure: true });
       }
       $("newBtn").onclick = async () => {
+        closeMergeView();
         await creatorDefaultsReady;
         clearProjectDraft(project?.project_id); project = null;
         allPhotos = [];
@@ -4365,6 +4488,344 @@
             "/open-video",
           { profile: selectedProfile },
         ).catch(humanError);
+      // ----- Połącz filmy: lossless concat of already-rendered MP4 parts -----
+      let mergeQueue = [];
+      let mergeSources = [];
+      let mergeItemSeq = 0;
+      let mergeBusy = false;
+      let mergeFfmpegAvailable = true;
+      function formatMinutes(seconds) {
+        const total = Math.max(0, Math.round(Number(seconds) || 0));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const secs = String(total % 60).padStart(2, "0");
+        return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
+      }
+      function mergeItemLabel(item) {
+        return [item.project_id || item.project_title, item.variant_label, item.resolution, item.duration_s != null ? formatMinutes(item.duration_s) : null]
+          .filter(Boolean)
+          .join(" · ");
+      }
+      function showMergeStatus(text, tone = "") {
+        const status = $("mergeStatus");
+        status.className = tone ? `status ${tone}` : "status";
+        status.textContent = text;
+      }
+      function closeMergeView() {
+        $("mergeView").classList.add("hidden");
+        $("recentCard").classList.remove("hidden");
+      }
+      function formatDateTime(iso) {
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return "";
+        const pad = (value) => String(value).padStart(2, "0");
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      }
+      function mergeMetaText(...parts) {
+        return parts.filter(Boolean).join(" · ");
+      }
+      // Second line of a merge row: "Tytuł: …" (only when it adds information), render date (bold), then extras.
+      function fillMergeMeta(meta, item, extras = []) {
+        const segments = [];
+        const subtitle = (item.project_title || "").trim();
+        if (subtitle && subtitle !== item.project_id) segments.push([document.createTextNode(`Tytuł: ${subtitle}`)]);
+        const rendered = formatDateTime(item.mtime);
+        if (rendered) {
+          const when = document.createElement("strong");
+          when.textContent = rendered;
+          segments.push([document.createTextNode("Wyrenderowano "), when]);
+        }
+        for (const extra of extras.filter(Boolean)) segments.push([document.createTextNode(extra)]);
+        meta.replaceChildren();
+        segments.forEach((nodes, index) => {
+          if (index > 0) meta.append(document.createTextNode(" · "));
+          meta.append(...nodes);
+        });
+      }
+      function renderMergeSources() {
+        const root = $("mergeSources");
+        root.replaceChildren();
+        if (!mergeSources.length) {
+          root.innerHTML = '<div class="empty">Nie ma jeszcze wyrenderowanych filmów. Wyrenderuj części w projektach (Krok 3 → „Generuj film MP4”), a potem wróć tutaj.</div>';
+          return;
+        }
+        for (const item of mergeSources) {
+          const row = document.createElement("div");
+          row.className = "merge-row";
+          const text = document.createElement("div");
+          text.className = "merge-row-text";
+          const title = document.createElement("div");
+          title.className = "project-title";
+          title.textContent = mergeItemLabel(item);
+          const meta = document.createElement("div");
+          meta.className = "muted merge-meta";
+          fillMergeMeta(meta, item, item.error
+            ? [`Nie można odczytać pliku: ${item.error}`]
+            : [`${item.size_mb} MB`, item.video_codec, item.fps ? `${item.fps} kl./s` : null, item.has_audio === false ? "bez dźwięku" : null]);
+          text.append(title, meta);
+          const actions = document.createElement("div");
+          actions.className = "merge-actions";
+          const preview = document.createElement("button");
+          preview.className = "btn ghost";
+          preview.type = "button";
+          preview.textContent = "Podgląd";
+          preview.setAttribute("aria-label", `Podgląd: ${mergeItemLabel(item)}`);
+          preview.disabled = Boolean(item.error);
+          preview.onclick = () => openMergePreview(item);
+          const add = document.createElement("button");
+          add.className = "btn secondary";
+          add.type = "button";
+          add.textContent = "+ Dodaj do kolejki";
+          add.disabled = Boolean(item.error) || !mergeFfmpegAvailable;
+          add.onclick = () => {
+            mergeQueue.push({ id: ++mergeItemSeq, item });
+            renderMergeQueue();
+          };
+          actions.append(preview, add);
+          row.append(text, actions);
+          root.append(row);
+        }
+      }
+      function moveMergeItem(index, delta) {
+        const target = index + delta;
+        if (target < 0 || target >= mergeQueue.length) return;
+        [mergeQueue[index], mergeQueue[target]] = [mergeQueue[target], mergeQueue[index]];
+        renderMergeQueue();
+      }
+      function mergeQueueWarning() {
+        const parts = mergeQueue.map((entry) => entry.item);
+        if (parts.length < 2) return "";
+        const distinct = (pick) => [...new Set(parts.map(pick).filter((value) => value !== null && value !== undefined))];
+        const problems = [];
+        const resolutions = distinct((p) => p.resolution);
+        if (resolutions.length > 1) problems.push(`różna rozdzielczość (${resolutions.join(", ")})`);
+        const codecs = distinct((p) => p.video_codec);
+        if (codecs.length > 1) problems.push(`różne kodeki wideo (${codecs.join(", ")})`);
+        const rates = distinct((p) => (p.fps ? p.fps.toFixed(2) : null));
+        if (rates.length > 1) problems.push(`różna liczba klatek (${rates.join(", ")} kl./s)`);
+        const audio = distinct((p) => p.has_audio);
+        if (audio.length > 1) problems.push("część filmów ma dźwięk, a część nie");
+        if (!problems.length) return "";
+        return `Uwaga: ${problems.join("; ")}. Połączenie bez ponownego kodowania się nie uda — wyrenderuj wszystkie części w tej samej jakości i tym samym koderze.`;
+      }
+      function updateMergeStartButton() {
+        const hasName = $("mergeName").value.trim().length > 0;
+        $("mergeStart").disabled = mergeBusy || mergeQueue.length < 2 || !hasName || !mergeFfmpegAvailable;
+      }
+      function renderMergeQueue() {
+        const list = $("mergeQueue");
+        list.replaceChildren();
+        mergeQueue.forEach((entry, index) => {
+          const li = document.createElement("li");
+          li.className = "merge-row";
+          const text = document.createElement("div");
+          text.className = "merge-row-text";
+          const title = document.createElement("div");
+          title.className = "project-title";
+          title.textContent = `${index + 1}. ${mergeItemLabel(entry.item)}`;
+          const meta = document.createElement("div");
+          meta.className = "muted merge-meta";
+          fillMergeMeta(meta, entry.item);
+          text.append(title, meta);
+          const actions = document.createElement("div");
+          actions.className = "merge-actions";
+          const make = (label, title, onclick, disabled = false) => {
+            const button = document.createElement("button");
+            button.className = "btn secondary";
+            button.type = "button";
+            button.textContent = label;
+            button.title = title;
+            button.setAttribute("aria-label", `${title}: ${index + 1}`);
+            button.disabled = disabled || mergeBusy;
+            button.onclick = onclick;
+            return button;
+          };
+          actions.append(
+            make("Podgląd", "Podgląd filmu", () => openMergePreview(entry.item)),
+            make("↑", "Przesuń wyżej", () => moveMergeItem(index, -1), index === 0),
+            make("↓", "Przesuń niżej", () => moveMergeItem(index, 1), index === mergeQueue.length - 1),
+            make("Usuń", "Usuń z kolejki", () => {
+              mergeQueue.splice(index, 1);
+              renderMergeQueue();
+            }),
+          );
+          li.append(text, actions);
+          list.append(li);
+        });
+        const total = mergeQueue.reduce((sum, entry) => sum + (Number(entry.item.duration_s) || 0), 0);
+        $("mergeQueueSummary").textContent = mergeQueue.length
+          ? `Łącznie: ${formatMinutes(total)} · ${mergeQueue.length} ${mergeQueue.length === 1 ? "część" : "części"}`
+          : "Kolejka jest pusta — dodaj co najmniej 2 filmy.";
+        const warning = mergeQueueWarning();
+        $("mergeWarning").textContent = warning;
+        $("mergeWarning").classList.toggle("hidden", !warning);
+        updateMergeStartButton();
+      }
+      function setMergeBusy(busy) {
+        mergeBusy = busy;
+        renderMergeQueue();
+        renderMergeSources();
+        updateMergeStartButton();
+      }
+      function renderMergedList(items) {
+        const root = $("mergedList");
+        root.replaceChildren();
+        if (!items.length) {
+          root.innerHTML = '<div class="empty">Nie połączono jeszcze żadnych filmów.</div>';
+          return;
+        }
+        for (const file of items) {
+          const row = document.createElement("div");
+          row.className = "merge-row";
+          const text = document.createElement("div");
+          text.className = "merge-row-text";
+          const title = document.createElement("div");
+          title.className = "project-title";
+          title.textContent = file.file_name;
+          const meta = document.createElement("div");
+          meta.className = "muted merge-meta";
+          const created = formatDateTime(file.mtime);
+          meta.textContent = mergeMetaText(
+            created ? `Utworzono ${created}` : null,
+            `${file.size_mb} MB`,
+            file.resolution,
+            file.duration_s != null ? formatMinutes(file.duration_s) : null,
+          );
+          text.append(title, meta);
+          const actions = document.createElement("div");
+          actions.className = "merge-actions";
+          const encoded = encodeURIComponent(file.file_name);
+          const open = document.createElement("button");
+          open.className = "btn secondary";
+          open.type = "button";
+          open.textContent = "Otwórz";
+          open.onclick = () => api(`/api/merge/files/${encoded}/open`, {}).catch((error) => showMergeStatus(error.message, "bad"));
+          const download = document.createElement("a");
+          download.className = "btn secondary";
+          download.href = `/api/merge/files/${encoded}/download`;
+          download.download = file.file_name;
+          download.textContent = "Pobierz";
+          const remove = document.createElement("button");
+          remove.className = "btn danger";
+          remove.type = "button";
+          remove.textContent = "Usuń";
+          remove.onclick = async () => {
+            if (!window.confirm(`Usunąć połączony film „${file.file_name}”? Tej operacji nie można cofnąć.`)) return;
+            try {
+              await api(`/api/merge/files/${encoded}/delete`, {});
+              showMergeStatus(`Usunięto ${file.file_name}.`, "good");
+              await loadMergeSources();
+            } catch (error) {
+              showMergeStatus(error.message, "bad");
+            }
+          };
+          actions.append(open, download, remove);
+          row.append(text, actions);
+          root.append(row);
+        }
+      }
+      async function loadMergeSources() {
+        const data = await api("/api/merge/sources", null, "GET");
+        mergeSources = Array.isArray(data.sources) ? data.sources : [];
+        mergeFfmpegAvailable = data.ffmpeg_available !== false;
+        renderMergeSources();
+        renderMergedList(Array.isArray(data.merged) ? data.merged : []);
+        renderMergeQueue();
+        if (Array.isArray(data.warnings) && data.warnings.length) showMergeStatus(data.warnings.join(" "), "bad");
+      }
+      function showMergeResult(result) {
+        const name = result.output_name;
+        const encoded = encodeURIComponent(name);
+        showMergeStatus(`Gotowe: ${name} · ${result.size_mb} MB · ${formatMinutes(result.duration_s)}`, "good");
+        const open = $("mergeOpen");
+        open.classList.remove("hidden");
+        open.onclick = () => api(`/api/merge/files/${encoded}/open`, {}).catch((error) => showMergeStatus(error.message, "bad"));
+        const download = $("mergeDownload");
+        download.href = `/api/merge/files/${encoded}/download`;
+        download.download = name;
+        download.classList.remove("hidden");
+      }
+      $("mergeBtn").onclick = async () => {
+        clearTransientMessages();
+        $("recentCard").classList.add("hidden");
+        $("newForm").classList.add("hidden");
+        $("mergeView").classList.remove("hidden");
+        showMergeStatus("");
+        try {
+          await loadMergeSources();
+        } catch (error) {
+          showMergeStatus(error.message, "bad");
+        }
+      };
+      $("mergeClose").onclick = closeMergeView;
+      $("mergeName").addEventListener("input", updateMergeStartButton);
+      $("mergeStart").onclick = async () => {
+        const name = $("mergeName").value.trim();
+        setMergeBusy(true);
+        $("mergeOpen").classList.add("hidden");
+        $("mergeDownload").classList.add("hidden");
+        $("mergeBar").style.width = "0%";
+        showMergeStatus("Sprawdzam zgodność części i łączę filmy…");
+        try {
+          const started = await api("/api/merge/start", {
+            sources: mergeQueue.map((entry) => ({ project_id: entry.item.project_id, variant: entry.item.variant })),
+            output_name: name,
+          });
+          pollJob(started.job_id, async (job) => {
+            $("mergeBar").style.width = `${job.progress || 0}%`;
+            if (job.status === "done") {
+              setMergeBusy(false);
+              mergeQueue = [];
+              renderMergeQueue();
+              showMergeResult(job.result || {});
+              await loadMergeSources().catch(() => {});
+            } else if (job.status === "error") {
+              setMergeBusy(false);
+              showMergeStatus(job.error || job.message || "Nie udało się połączyć filmów.", "bad");
+            } else {
+              showMergeStatus(job.message || "Łączę filmy…");
+            }
+          });
+        } catch (error) {
+          setMergeBusy(false);
+          showMergeStatus(error.message, "bad");
+        }
+      };
+      // ----- Podgląd filmu (read-only, Range-aware, released on close) -----
+      let mergePreviewKeyHandler = null;
+      function openMergePreview(item) {
+        const video = $("mergePreviewVideo");
+        const heading = $("mergePreviewTitle");
+        heading.replaceChildren(document.createTextNode(item.project_id));
+        const subtitle = (item.project_title || "").trim();
+        if (subtitle && subtitle !== item.project_id) {
+          const extra = document.createElement("span");
+          extra.className = "merge-preview-subtitle";
+          extra.textContent = ` · ${subtitle}`;
+          heading.append(extra);
+        }
+        $("mergePreviewMeta").textContent = mergeMetaText(item.variant_label, item.resolution);
+        video.src = `/api/merge/preview/${encodeURIComponent(item.project_id)}/${encodeURIComponent(item.variant)}`;
+        $("mergePreviewModal").classList.remove("hidden");
+        mergePreviewKeyHandler = (event) => {
+          if (event.key === "Escape") closeMergePreview();
+        };
+        document.addEventListener("keydown", mergePreviewKeyHandler);
+        $("mergePreviewClose").focus();
+      }
+      function closeMergePreview() {
+        const video = $("mergePreviewVideo");
+        video.pause();
+        video.removeAttribute("src");
+        video.load();  // drops the file handle so the MP4 can be moved or deleted (Windows)
+        $("mergePreviewModal").classList.add("hidden");
+        if (mergePreviewKeyHandler) document.removeEventListener("keydown", mergePreviewKeyHandler);
+        mergePreviewKeyHandler = null;
+      }
+      $("mergePreviewClose").onclick = closeMergePreview;
+      $("mergePreviewModal").addEventListener("click", (event) => {
+        if (event.target === $("mergePreviewModal")) closeMergePreview();
+      });
       $("homeBtn").onclick = async () => {
         clearTransientMessages();
         clearProjectDraft(project?.project_id);

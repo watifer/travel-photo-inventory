@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .ai.config import load_api_key, normalize_model_name
 from .ai.style_metrics import METRIC_NAMES
 from .core import _is_link_or_junction as _core_is_link_or_junction
+from . import merge as _merge
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
 from .render import crop_eligibility_and_bands
@@ -438,6 +439,7 @@ class CreatorApp:
         self.active_render_jobs: set[str] = set()
         self.project_mutation_locks: dict[str, threading.RLock] = {}
         self.last_rendered_outputs: dict[str, str] = {}
+        self._merge_probe_cache: dict[tuple[str, int, int], Any] = {}
         self.source_folder_opener = folder_opener or _open_folder_in_file_manager
 
     def _default_landscape_fit(self) -> str:
@@ -508,6 +510,7 @@ class CreatorApp:
             "concepts": "Trwa przygotowywanie pomysłów — poczekaj na zakończenie.",
             "storyboard": "Trwa układanie scenariusza — poczekaj na zakończenie.",
             "render": "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.",
+            "merge": "Trwa łączenie filmów — poczekaj na zakończenie.",
         }
         return messages.get(kind, "Trwa generowanie filmu — edycja będzie dostępna po zakończeniu.")
 
@@ -1815,6 +1818,9 @@ class CreatorApp:
 
     def _friendly_error(self, error: Exception) -> str:
         message = str(error)[:1200]
+        if isinstance(error, _merge.MergeError):
+            # Merge messages are already specific Polish text (names the mismatching parts).
+            return message
         folded = message.casefold()
         if "storyboard.json" in folded and "już istnieje" in folded:
             return "Scenariusz jest już zapisany. Potwierdź zastąpienie go nowym scenariuszem w Kreatorze."
@@ -1858,20 +1864,25 @@ class CreatorApp:
         project_id: str | None = None,
         job_type: str | None = None,
         completion_message: Callable[[Any], str] | None = None,
+        also_project_ids: Iterable[str] = (),
     ) -> str:
         job_id = secrets.token_urlsafe(15)
         project_lock = self._project_lock(project_id) if project_id else None
         if project_lock:
             project_lock.acquire()
+        # Extra projects are marked busy for the job's whole lifetime (e.g. merge sources),
+        # so a render or edit cannot change files that the job is still reading.
+        owned_ids = [pid for pid in dict.fromkeys([project_id, *also_project_ids]) if pid]
         try:
             with self._jobs_lock:
-                if project_id and project_id in self.active_project_jobs:
-                    raise ProjectBusyError(self._project_busy_message(project_id))
+                for pid in owned_ids:
+                    if pid in self.active_project_jobs:
+                        raise ProjectBusyError(self._project_busy_message(pid))
                 self.jobs[job_id] = {"job_id": job_id, "label": label, "status": "queued", "progress": 0, "message": "W kolejce…", "result": None, "created": time.time(), "kind": job_type}
                 if job_type == "render":
                     self.active_render_jobs.add(job_id)
-                if project_id:
-                    self.active_project_jobs[project_id] = job_id
+                for pid in owned_ids:
+                    self.active_project_jobs[pid] = job_id
         finally:
             if project_lock:
                 project_lock.release()
@@ -1911,8 +1922,9 @@ class CreatorApp:
             finally:
                 with self._jobs_lock:
                     self.active_render_jobs.discard(job_id)
-                    if project_id and self.active_project_jobs.get(project_id) == job_id:
-                        self.active_project_jobs.pop(project_id, None)
+                    for pid in owned_ids:
+                        if self.active_project_jobs.get(pid) == job_id:
+                            self.active_project_jobs.pop(pid, None)
 
         threading.Thread(target=worker, name=f"creator-{label[:20]}", daemon=True).start()
         return job_id
@@ -2227,6 +2239,228 @@ class CreatorApp:
             return {"path": chosen, "name": Path(chosen).name if chosen else ""}
         return self._start_job("Otwieram okno wyboru…", choose)
 
+    # ----- Lossless merge of rendered parts ("Połącz filmy") -----
+
+    MERGE_VARIANT_FILES = {"final": "output_final.mp4", "draft": "output_draft.mp4"}
+    MERGE_VARIANT_LABELS = {"final": "pełna jakość", "draft": "szybki"}
+
+    def _merged_root(self, *, create: bool) -> Path:
+        if _is_link_or_junction(self.data_root):
+            raise ValueError("Katalog danych nie może być linkiem symbolicznym.")
+        root = self.data_root / "merged_movies"
+        if _is_link_or_junction(root):
+            raise ValueError("Katalog połączonych filmów nie może być linkiem symbolicznym.")
+        if create:
+            root.mkdir(parents=True, exist_ok=True)
+        if root.exists() and not root.is_dir():
+            raise ValueError("Katalog połączonych filmów jest nieprawidłowy.")
+        return root
+
+    def _merge_probe(self, path: Path) -> Any:
+        """Return ffprobe metadata for a file, cached by (path, size, mtime)."""
+        stat = path.stat()
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        with self._jobs_lock:
+            cached = self._merge_probe_cache.get(key)
+        if cached is not None:
+            return cached
+        _ffmpeg, ffprobe = _merge.require_ffmpeg_binaries()
+        info = _merge.probe_video(path, ffprobe)
+        with self._jobs_lock:
+            if len(self._merge_probe_cache) > 256:
+                self._merge_probe_cache.clear()
+            self._merge_probe_cache[key] = info
+        return info
+
+    def _merge_project_title(self, slug: str, folder: Path) -> str:
+        try:
+            title = self._read_json(folder / "storyboard.json", "scenariusza").get("title")
+        except (ValueError, OSError, json.JSONDecodeError):
+            title = None
+        # Read only the saved name; the full _state() also loads the TTS voice catalog.
+        try:
+            state_name = self._read_json(folder / "creator_state.json", "stanu projektu").get("project_name")
+        except (ValueError, OSError, json.JSONDecodeError):
+            state_name = None
+        return str(title or state_name or slug)
+
+    def _merge_source(self, project_id: Any, variant: Any) -> dict[str, Any]:
+        if not isinstance(project_id, str) or not isinstance(variant, str) or variant not in self.MERGE_VARIANT_FILES:
+            raise ValueError("Nieprawidłowa pozycja w kolejce. Wybierz film z listy.")
+        slug = safe_project_id(project_id)
+        try:
+            folder = self._project_dir(slug)
+        except OSError as exc:
+            raise ValueError("Nie znaleziono projektu tego filmu.") from exc
+        path = folder / self.MERGE_VARIANT_FILES[variant]
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(
+                f"Projekt „{slug}” nie ma już wyrenderowanego filmu w jakości {self.MERGE_VARIANT_LABELS[variant]}. "
+                "Wyrenderuj go ponownie albo usuń z kolejki."
+            )
+        return {"project_id": slug, "variant": variant, "path": path, "title": self._merge_project_title(slug, folder)}
+
+    def merge_sources(self) -> dict[str, Any]:
+        ffmpeg_ok = True
+        try:
+            _merge.require_ffmpeg_binaries()
+        except _merge.MergeError:
+            ffmpeg_ok = False
+        sources: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        if self.project_root.is_dir() and not _is_link_or_junction(self.project_root):
+            for folder in self.project_root.iterdir():
+                try:
+                    if _is_link_or_junction(folder) or not folder.is_dir():
+                        continue
+                    slug = safe_project_id(folder.name)
+                except ValueError:
+                    continue
+                for variant, filename in self.MERGE_VARIANT_FILES.items():
+                    path = folder / filename
+                    if path.is_symlink() or not path.is_file():
+                        continue  # projects without a rendered MP4 are skipped silently
+                    stat = path.stat()
+                    item: dict[str, Any] = {
+                        "project_id": slug,
+                        "project_title": self._merge_project_title(slug, folder),
+                        "variant": variant,
+                        "variant_label": self.MERGE_VARIANT_LABELS[variant],
+                        "size_mb": round(stat.st_size / (1024 * 1024), 1),
+                        "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                        "resolution": None,
+                        "duration_s": None,
+                        "video_codec": None,
+                        "fps": None,
+                        "has_audio": None,
+                        "error": None,
+                    }
+                    if ffmpeg_ok:
+                        try:
+                            info = self._merge_probe(path)
+                            item.update({
+                                "resolution": f"{info.height}p",
+                                "width": info.width,
+                                "height": info.height,
+                                "duration_s": round(info.duration_s, 2),
+                                "video_codec": info.codec,
+                                "fps": round(info.fps, 3),
+                                "has_audio": info.audio is not None,
+                            })
+                        except (OSError, ValueError) as exc:
+                            item["error"] = str(exc)[:300]
+                    sort_key = (-stat.st_mtime_ns, slug, variant)
+                    sources.append((sort_key, item))
+        sources = [item for _key, item in sorted(sources, key=lambda pair: pair[0])]
+        if not ffmpeg_ok:
+            warnings.append("Nie znaleziono ffmpeg/ffprobe w PATH — nie można odczytać parametrów filmów ani je połączyć.")
+
+        merged: list[dict[str, Any]] = []
+        root = self._merged_root(create=False)
+        if root.is_dir():
+            for path in root.iterdir():
+                try:
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    filename = _merge.validate_merged_filename(path.name)
+                except ValueError:
+                    continue
+                stat = path.stat()
+                entry: dict[str, Any] = {
+                    "file_name": filename,
+                    "title": filename[:-4],
+                    "size_mb": round(stat.st_size / (1024 * 1024), 1),
+                    "mtime": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                    "resolution": None,
+                    "duration_s": None,
+                }
+                if ffmpeg_ok:
+                    try:
+                        info = self._merge_probe(path)
+                        entry["resolution"] = f"{info.height}p"
+                        entry["duration_s"] = round(info.duration_s, 2)
+                    except (OSError, ValueError):
+                        pass
+                merged.append(((-stat.st_mtime_ns, filename), entry))
+        merged = [entry for _key, entry in sorted(merged, key=lambda pair: pair[0])]
+        return {"sources": sources, "merged": merged, "ffmpeg_available": ffmpeg_ok, "warnings": warnings,
+                "variants": {key: label for key, label in self.MERGE_VARIANT_LABELS.items()}}
+
+    def start_merge(self, payload: dict[str, Any]) -> str:
+        raw_sources = payload.get("sources")
+        if not isinstance(raw_sources, list) or len(raw_sources) < _merge.MIN_PARTS:
+            raise ValueError("Dodaj co najmniej 2 filmy do kolejki.")
+        if len(raw_sources) > _merge.MAX_PARTS:
+            raise ValueError(f"Można połączyć najwyżej {_merge.MAX_PARTS} części naraz.")
+        sources = []
+        for item in raw_sources:
+            if not isinstance(item, dict):
+                raise ValueError("Nieprawidłowa pozycja w kolejce. Wybierz film z listy.")
+            sources.append(self._merge_source(item.get("project_id"), item.get("variant")))
+        stem = _merge.safe_output_stem(payload.get("output_name"))
+        target = self._merged_root(create=True) / f"{stem}.mp4"
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Plik `{target.name}` już istnieje. Wybierz inną nazwę lub usuń poprzedni.")
+        source_ids = [source["project_id"] for source in sources]
+
+        def do_merge(update):
+            total = len(sources)
+            parts = []
+            for index, source in enumerate(sources, start=1):
+                update(index - 1, total + 1, f"Sprawdzam część {index} z {total}…")
+                fresh = self._merge_source(source["project_id"], source["variant"])
+                info = _merge.probe_video(fresh["path"], _merge.require_ffmpeg_binaries()[1])
+                label = f"Część {index} ({fresh['project_id']} · {self.MERGE_VARIANT_LABELS[fresh['variant']]})"
+                parts.append((label, info))
+            update(total, total + 1, "Łączę filmy bez ponownego kodowania…")
+            ffmpeg, ffprobe = _merge.require_ffmpeg_binaries()
+            result = _merge.merge_videos(parts, target, ffmpeg=ffmpeg, ffprobe=ffprobe)
+            return {
+                "output_name": result.output_path.name,
+                "size_mb": round(result.size_bytes / (1024 * 1024), 1),
+                "duration_s": round(result.duration_s, 2),
+                "part_count": result.part_count,
+            }
+
+        return self._start_job(
+            "Łączę filmy bez ponownego kodowania…", do_merge,
+            job_type="merge", also_project_ids=source_ids,
+            completion_message=lambda res: f"Połączono {res['part_count']} części: {res['output_name']}.",
+        )
+
+    def merge_source_preview(self, project_id: Any, variant: Any) -> Path:
+        """Path of a rendered MP4 for the in-page preview (read-only; validated like merge sources)."""
+        return self._merge_source(project_id, variant)["path"]
+
+    def _merged_file(self, name: Any) -> Path:
+        filename = _merge.validate_merged_filename(name)
+        root = self._merged_root(create=False)
+        if not root.is_dir():
+            raise ValueError("Nie znaleziono połączonego filmu.")
+        path = root / filename
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("Nie znaleziono połączonego filmu.")
+        if path.resolve(strict=True).parent != root.resolve(strict=True):
+            raise ValueError("Nieprawidłowa ścieżka filmu.")
+        return path
+
+    def open_merged_video(self, name: Any) -> None:
+        resolved = self._merged_file(name).resolve(strict=True)
+        if sys.platform == "win32":
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(["xdg-open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def merged_download(self, name: Any) -> tuple[Path, str]:
+        path = self._merged_file(name)
+        return path, path.name
+
+    def delete_merged_video(self, name: Any) -> None:
+        path = self._merged_file(name)
+        path.unlink()
+
     def download_video(self, project_id: str, preferred_profile: str | None = None) -> tuple[Path, str]:
         if preferred_profile is not None and preferred_profile not in {"draft", "final"}:
             raise ValueError("Wybierz jedną z jakości filmu.")
@@ -2436,6 +2670,14 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 self.json_response(403, {"error": "Odśwież stronę Kreatora i spróbuj ponownie."})
                 return
             try:
+                if re.fullmatch(r"/api/merge/preview/[^/]+/[^/]+", path):
+                    parts = path.split("/")
+                    self.send_media_file(app.merge_source_preview(parts[4], parts[5]))
+                    return
+                if re.fullmatch(r"/api/merge/files/[^/]+/download", path):
+                    download_path, filename = app.merged_download(path.split("/")[4])
+                    _send_download_response(self, download_path, filename)
+                    return
                 if re.fullmatch(r"/api/projects/[^/]+/download", path):
                     project_id = path.split("/")[3]
                     profile_values = parse_qs(parsed.query).get("profile", ["draft"])
@@ -2445,6 +2687,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     return
                 if path == "/api/projects":
                     result = {"projects": app.list_projects()}
+                elif path == "/api/merge/sources":
+                    result = app.merge_sources()
                 elif path.startswith("/api/jobs/"):
                     result = app.job(path.rsplit("/", 1)[1])
                 elif path == "/api/settings":
@@ -2563,6 +2807,14 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = app.save_settings(data)
                 elif path == "/api/settings/models":
                     result = {"job_id": app.start_models_job()}
+                elif path == "/api/merge/start":
+                    result = {"job_id": app.start_merge(data)}
+                elif re.fullmatch(r"/api/merge/files/[^/]+/open", path):
+                    app.open_merged_video(path.split("/")[4])
+                    result = {"opened": True}
+                elif re.fullmatch(r"/api/merge/files/[^/]+/delete", path):
+                    app.delete_merged_video(path.split("/")[4])
+                    result = {"deleted": True}
                 elif path == "/api/vision/download":
                     result = {"job_id": app.start_vision_download()}
                 elif re.fullmatch(r"/api/project/[^/]+/rescan", path):
