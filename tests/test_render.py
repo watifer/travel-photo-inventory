@@ -3034,5 +3034,90 @@ class IntroOutroControlTests(unittest.TestCase):
         self.assertEqual(args.limit, 2)
 
 
+class VoiceoverParallelPreparationTests(unittest.TestCase):
+    """Parallel TTS preparation keeps clip-to-scene assignment, progress, counters and fail-fast intact."""
+
+    def scenes(self, count):
+        return [SimpleNamespace(scene_order=index, caption=f"Scena {index}") for index in range(1, count + 1)]
+
+    def run_helper(self, scenes, fake, *, workers, progress=None):
+        from photo_inventory.render import _prepare_voiceover_clips
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temporary, patch("photo_inventory.tts.prepare_tts_clip", side_effect=fake):
+            clips = _prepare_voiceover_clips(
+                scenes, tts_config=SimpleNamespace(max_workers=workers), cache_dir=Path(temporary),
+                voice_id="bodi", voice_speed="normal", backend=None, ffmpeg=None,
+                output_stream=output, progress_callback=progress,
+            )
+        return clips, output.getvalue()
+
+    def test_parallel_results_map_to_their_scenes_in_any_completion_order(self):
+        from photo_inventory.tts import PreparedClip, shared_rate_limiter
+        scenes = self.scenes(6)
+        seen_limiters = []
+        progress_events = []
+
+        def fake(text, **kwargs):
+            seen_limiters.append(kwargs.get("rate_limiter"))
+            index = int(text.split()[-1])
+            # Finish in reverse order so completion order differs from scene order.
+            time.sleep(0.02 * (7 - index))
+            return PreparedClip(Path(f"/clips/{index}.wav"), f"key-{index}", index % 2 == 0, index % 2 == 1, float(index), 24000)
+
+        clips, output = self.run_helper(scenes, fake, workers=4, progress=lambda done, total, message: progress_events.append((done, total, message)))
+        for scene in scenes:
+            self.assertEqual(clips[scene.scene_order].path, Path(f"/clips/{scene.scene_order}.wav"))
+        self.assertEqual(sorted(clips), [1, 2, 3, 4, 5, 6])
+        self.assertEqual(sum(item.cached for item in clips.values()), 3)
+        self.assertEqual(sum(item.generated for item in clips.values()), 3)
+        counted = [message for _done, _total, message in progress_events if message.startswith("Przygotowywanie lektora (")]
+        self.assertEqual(counted, [f"Przygotowywanie lektora ({n}/6)..." for n in range(1, 7)])
+        self.assertTrue(all(total == 6 for _done, total, _message in progress_events))
+        self.assertIn("Przygotowywanie lektora (6/6)...", output)
+        self.assertEqual({id(limiter) for limiter in seen_limiters}, {id(shared_rate_limiter())}, "all workers share one limiter")
+
+    def test_parallel_workers_really_run_at_the_same_time(self):
+        from photo_inventory.tts import PreparedClip
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake(text, **_kwargs):
+            barrier.wait()  # both first scenes must be in flight at once
+            return PreparedClip(Path(text), "k", False, True, 1.0, 24000)
+
+        clips, _output = self.run_helper(self.scenes(2), fake, workers=2)
+        self.assertEqual(sorted(clips), [1, 2])
+
+    def test_sequential_path_keeps_the_original_order_and_progress(self):
+        from photo_inventory.tts import PreparedClip
+        calls = []
+
+        def fake(text, **_kwargs):
+            calls.append(text)
+            return PreparedClip(Path(text), "k", True, False, 1.0, 24000)
+
+        clips, output = self.run_helper(self.scenes(3), fake, workers=1)
+        self.assertEqual(calls, ["Scena 1", "Scena 2", "Scena 3"])
+        self.assertEqual(sorted(clips), [1, 2, 3])
+        self.assertIn("Przygotowywanie lektora (1/3)...", output)
+        self.assertIn("Przygotowywanie lektora (3/3)...", output)
+
+    def test_first_failure_cancels_queued_scenes_and_propagates_cleanly(self):
+        from photo_inventory.tts import PreparedClip, TTSError
+        started = []
+        started_lock = threading.Lock()
+
+        def fake(text, **_kwargs):
+            with started_lock:
+                started.append(text)
+            if text == "Scena 2":
+                raise TTSError("Klucz odrzucony w klipie 2.")
+            time.sleep(0.3)
+            return PreparedClip(Path(text), "k", False, True, 1.0, 24000)
+
+        with self.assertRaisesRegex(TTSError, "Klucz odrzucony"):
+            self.run_helper(self.scenes(6), fake, workers=2)
+        self.assertLess(len(started), 6, "queued scenes after the failure must not be started")
+
+
 if __name__ == "__main__":
     unittest.main()

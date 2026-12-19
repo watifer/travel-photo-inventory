@@ -520,5 +520,113 @@ class TtsTests(unittest.TestCase):
 
 
 
+class TtsParallelLimiterTests(unittest.TestCase):
+    """Shared pacing, shared 429 cooldown, and max_workers validation for parallel voiceover."""
+
+    class FakeClock:
+        def __init__(self):
+            self.now = 0.0
+            self.sleeps = []
+
+        def clock(self):
+            return self.now
+
+        def sleep(self, delay):
+            self.sleeps.append(delay)
+            self.now += delay
+
+    def test_max_workers_defaults_to_one_and_accepts_one_to_eight(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.yaml"
+            path.write_text("tts:\n  voices:\n    bodi: {label: Bodi, gemini_voice: Bodi}\n", encoding="utf-8")
+            self.assertEqual(load_tts_config(path).max_workers, 1)
+            self.assertEqual(TTSConfig().max_workers, 1)
+            for value in (1, 4, 8):
+                path.write_text(f"tts:\n  max_workers: {value}\n", encoding="utf-8")
+                self.assertEqual(load_tts_config(path).max_workers, value)
+
+    def test_max_workers_rejects_out_of_range_bool_and_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.yaml"
+            for raw in ("0", "9", "true", "'4'", "2.5"):
+                path.write_text(f"tts:\n  max_workers: {raw}\n", encoding="utf-8")
+                with self.assertRaisesRegex(TTSError, "max_workers"):
+                    load_tts_config(path)
+
+    def test_backoff_moves_the_shared_start_for_every_thread(self):
+        fake = self.FakeClock()
+        limiter = RequestRateLimiter(clock=fake.clock, sleep=fake.sleep)
+        limiter.backoff(30.0)
+        limiter.wait(9.0)  # another worker thread asks for a slot
+        self.assertEqual(fake.sleeps, [30.0])
+
+    def test_backoff_never_shortens_a_longer_pause(self):
+        fake = self.FakeClock()
+        limiter = RequestRateLimiter(clock=fake.clock, sleep=fake.sleep)
+        limiter.backoff(30.0)
+        limiter.backoff(5.0)
+        limiter.wait(0)  # pacing disabled, but the 429 cooldown still applies
+        self.assertEqual(fake.sleeps, [30.0])
+
+    def test_backoff_rejects_invalid_delays(self):
+        limiter = RequestRateLimiter(clock=lambda: 0.0, sleep=lambda _delay: None)
+        for delay in (-1.0, float("nan"), True):
+            with self.assertRaises(ValueError):
+                limiter.backoff(delay)
+
+    def test_429_retry_backs_off_the_shared_limiter_and_waits_for_it(self):
+        class HttpFailure(Exception):
+            code = 429
+            response = SimpleNamespace(headers={})
+
+        class FakeModels:
+            calls = 0
+
+            def generate_content(self, **_kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    raise HttpFailure("rate limited")
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=bytes((1, 0)), mime_type="audio/L16;rate=24000"))
+                return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+
+        fake = self.FakeClock()
+        limiter = RequestRateLimiter(clock=fake.clock, sleep=fake.sleep)
+        backend = object.__new__(GeminiTTSBackend)
+        backend.client = SimpleNamespace(models=FakeModels())
+        backend.max_retries = 5
+        backend.retry_initial_delay_s = 0.25
+        backend.retry_max_delay_s = 4.0
+        backend.progress_callback = None
+        backend.rate_limiter = limiter
+        backend.max_requests_per_minute = 9.0
+
+        def retry_once(operation, **kwargs):
+            try:
+                return operation()
+            except HttpFailure:
+                kwargs["on_retry"](429, 1, 0.25)
+                return operation()
+
+        with patch("photo_inventory.tts.call_with_retry", side_effect=retry_once):
+            audio, _mime = backend.generate_audio(model="tts-test", gemini_voice="Bodi", text="Próbka")
+        self.assertEqual(audio, bytes((1, 0)))
+        self.assertEqual(backend.client.models.calls, 2)
+        # The retry waited exactly for the shared cooldown, not for a private 6.7 s pacing slot.
+        self.assertEqual(fake.sleeps, [0.25])
+
+    def test_cache_hit_does_not_call_the_rate_limiter(self):
+        limiter = Mock(spec=RequestRateLimiter)
+        backend = FakeBackend()
+        config = TTSConfig(max_requests_per_minute=9.0)
+        with tempfile.TemporaryDirectory() as temporary:
+            first = prepare_tts_clip("Zapisany klip", cache_dir=temporary, backend=backend, config=config, rate_limiter=limiter)
+            self.assertTrue(first.generated)
+            self.assertEqual(limiter.wait.call_count, 1)
+            cached = prepare_tts_clip("Zapisany klip", cache_dir=temporary, backend=backend, config=config, rate_limiter=limiter)
+        self.assertTrue(cached.cached)
+        self.assertEqual(limiter.wait.call_count, 1, "cache hits return without touching the shared schedule")
+        self.assertEqual(len(backend.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
