@@ -2387,12 +2387,14 @@ class CreatorMergeHttpTests(unittest.TestCase):
             (folder / name).write_bytes(b"fake-mp4-" + name.encode())
         return folder
 
-    def request(self, path, *, data=None, token=None, method=None):
+    def request(self, path, *, data=None, token=None, method=None, headers=None):
         body = json.dumps(data).encode() if data is not None else None
         request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
         if body is not None:
             request.add_header("Content-Type", "application/json")
         request.add_header("X-Creator-Token", self.token if token is None else token)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
         try:
             with urlopen(request, timeout=4) as response:
                 return response.status, dict(response.headers), response.read()
@@ -2590,6 +2592,97 @@ class CreatorMergeHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([item["file_name"] for item in data["merged"]], ["Oman-calosc.mp4"])
         self.assertEqual(data["merged"][0]["resolution"], "1080p")
+
+    @staticmethod
+    def header(headers, name):
+        lowered = {key.casefold(): value for key, value in headers.items()}
+        return lowered.get(name.casefold())
+
+    def test_sources_are_sorted_newest_first_with_deterministic_ties(self):
+        newest = 1_800_000_000
+        cz1_final = self.projects / "oman-cz1" / "output_final.mp4"
+        cz2_draft = self.projects / "oman-cz2" / "output_draft.mp4"
+        cz2_final = self.projects / "oman-cz2" / "output_final.mp4"
+        os.utime(cz1_final, (newest - 200, newest - 200))
+        os.utime(cz2_draft, (newest - 200, newest - 200))  # same mtime as cz1 -> tie
+        os.utime(cz2_final, (newest - 50, newest - 50))
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", side_effect=merge.MergeError("brak")):
+            _status, first = self.json_request("/api/merge/sources")
+            _status, second = self.json_request("/api/merge/sources")
+        order = [(item["project_id"], item["variant"]) for item in first["sources"]]
+        # Newest first; equal mtimes are ordered by project_id, then variant (ascending).
+        self.assertEqual(order, [("oman-cz2", "final"), ("oman-cz1", "final"), ("oman-cz2", "draft")])
+        self.assertEqual(order, [(item["project_id"], item["variant"]) for item in second["sources"]])
+        mtimes = [item["mtime"] for item in first["sources"]]
+        self.assertEqual(mtimes, sorted(mtimes, reverse=True))
+
+    def test_merged_files_are_sorted_newest_first(self):
+        self.merged.mkdir(parents=True)
+        base = 1_800_000_000
+        for name, when in [("a.mp4", base - 10), ("b.mp4", base), ("c.mp4", base - 10)]:
+            path = self.merged / name
+            path.write_bytes(b"merged")
+            os.utime(path, (when, when))
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", side_effect=merge.MergeError("brak")):
+            _status, data = self.json_request("/api/merge/sources")
+        self.assertEqual([item["file_name"] for item in data["merged"]], ["b.mp4", "a.mp4", "c.mp4"])
+        self.assertTrue(all(item["mtime"] for item in data["merged"]))
+
+    def test_preview_serves_full_file_and_range_requests(self):
+        content = bytes(range(256)) * 4  # 1024 bytes
+        (self.projects / "oman-cz1" / "output_final.mp4").write_bytes(content)
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, content)
+        self.assertEqual(self.header(headers, "Content-Type"), "video/mp4")
+        self.assertEqual(self.header(headers, "Accept-Ranges"), "bytes")
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=100-199"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, content[100:200])
+        self.assertEqual(self.header(headers, "Content-Range"), "bytes 100-199/1024")
+        self.assertEqual(self.header(headers, "Content-Length"), "100")
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=-10"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, content[-10:])
+
+        status, headers, _body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=5000-"})
+        self.assertEqual(status, 416)
+        self.assertEqual(self.header(headers, "Content-Range"), "bytes */1024")
+
+    def test_preview_rejects_invalid_ids_variants_and_traversal(self):
+        (self.projects / "oman-cz1" / "output_final.mp4").write_bytes(b"x" * 10)
+        cases = {
+            "nieznana jakość": "/api/merge/preview/oman-cz1/ultra",
+            "wariant jako ścieżka": "/api/merge/preview/oman-cz1/..",
+            "traversal w project_id": "/api/merge/preview/%2e%2e/final",
+            "znak niedozwolony w project_id": "/api/merge/preview/C%3Aevil/final",
+            "projekt bez MP4": "/api/merge/preview/bez-filmu/final",
+            "nieistniejący projekt": "/api/merge/preview/nie-ma-takiego/final",
+        }
+        for label, path in cases.items():
+            with self.subTest(label):
+                status, _headers, _body = self.request(path)
+                self.assertEqual(status, 400)
+        status, _headers, _body = self.request("/api/merge/preview/oman-cz1%2F..%2Foman-cz1/final")
+        self.assertIn(status, (400, 404))
+        status, _headers, _body = self.request("/api/merge/preview/oman-cz1/final", token="wrong")
+        self.assertEqual(status, 403)
+
+    def test_preview_refuses_symlinked_rendered_file(self):
+        outside = self.root / "outside.mp4"
+        outside.write_bytes(b"secret")
+        target = self.projects / "oman-cz2" / "output_draft.mp4"
+        target.unlink()
+        try:
+            target.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"System nie pozwala tworzyć symlinków: {exc}")
+        status, _headers, body = self.request("/api/merge/preview/oman-cz2/draft")
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"secret", body)
 
 
 if __name__ == "__main__":

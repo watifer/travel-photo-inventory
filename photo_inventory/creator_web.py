@@ -2349,8 +2349,9 @@ class CreatorApp:
                             })
                         except (OSError, ValueError) as exc:
                             item["error"] = str(exc)[:300]
-                    sources.append(item)
-        sources.sort(key=lambda item: (item["mtime"], item["project_id"]), reverse=True)
+                    sort_key = (-stat.st_mtime_ns, slug, variant)
+                    sources.append((sort_key, item))
+        sources = [item for _key, item in sorted(sources, key=lambda pair: pair[0])]
         if not ffmpeg_ok:
             warnings.append("Nie znaleziono ffmpeg/ffprobe w PATH — nie można odczytać parametrów filmów ani je połączyć.")
 
@@ -2380,8 +2381,8 @@ class CreatorApp:
                         entry["duration_s"] = round(info.duration_s, 2)
                     except (OSError, ValueError):
                         pass
-                merged.append(entry)
-        merged.sort(key=lambda item: item["mtime"], reverse=True)
+                merged.append(((-stat.st_mtime_ns, filename), entry))
+        merged = [entry for _key, entry in sorted(merged, key=lambda pair: pair[0])]
         return {"sources": sources, "merged": merged, "ffmpeg_available": ffmpeg_ok, "warnings": warnings,
                 "variants": {key: label for key, label in self.MERGE_VARIANT_LABELS.items()}}
 
@@ -2426,6 +2427,10 @@ class CreatorApp:
             job_type="merge", also_project_ids=source_ids,
             completion_message=lambda res: f"Połączono {res['part_count']} części: {res['output_name']}.",
         )
+
+    def merge_source_preview(self, project_id: Any, variant: Any) -> Path:
+        """Path of a rendered MP4 for the in-page preview (read-only; validated like merge sources)."""
+        return self._merge_source(project_id, variant)["path"]
 
     def _merged_file(self, name: Any) -> Path:
         filename = _merge.validate_merged_filename(name)
@@ -2665,6 +2670,10 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 self.json_response(403, {"error": "Odśwież stronę Kreatora i spróbuj ponownie."})
                 return
             try:
+                if re.fullmatch(r"/api/merge/preview/[^/]+/[^/]+", path):
+                    parts = path.split("/")
+                    self.send_media_file(app.merge_source_preview(parts[4], parts[5]))
+                    return
                 if re.fullmatch(r"/api/merge/files/[^/]+/download", path):
                     download_path, filename = app.merged_download(path.split("/")[4])
                     _send_download_response(self, download_path, filename)

@@ -846,6 +846,27 @@
         padding: 5px 9px;
         font-size: 0.85rem;
       }
+      .merge-meta {
+        font-size: 0.9rem;
+      }
+      .merge-id {
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        background: #eef3f2;
+        border-radius: 6px;
+        padding: 1px 6px;
+        color: var(--ink);
+      }
+      .merge-preview-box {
+        max-width: 880px;
+      }
+      .merge-preview-box video {
+        display: block;
+        width: 100%;
+        max-height: 70vh;
+        margin-top: 12px;
+        background: #000;
+        border-radius: 10px;
+      }
       .merge-warning {
         margin: 10px 0;
         padding: 10px 12px;
@@ -1400,6 +1421,18 @@
         </section>
       </section>
     </main>
+    <div class="modal hidden" id="mergePreviewModal" role="dialog" aria-modal="true" aria-labelledby="mergePreviewTitle">
+      <div class="modal-box merge-preview-box">
+        <div class="modal-head">
+          <div>
+            <h2 id="mergePreviewTitle"></h2>
+            <div class="muted" id="mergePreviewMeta"></div>
+          </div>
+          <button class="btn ghost" id="mergePreviewClose" type="button" aria-label="Zamknij podgląd">×</button>
+        </div>
+        <video id="mergePreviewVideo" controls preload="metadata" playsinline></video>
+      </div>
+    </div>
     <div class="modal hidden" id="settingsModal">
       <div class="modal-box">
         <div class="modal-head">
@@ -4477,6 +4510,15 @@
         $("mergeView").classList.add("hidden");
         $("recentCard").classList.remove("hidden");
       }
+      function formatDateTime(iso) {
+        const date = new Date(iso);
+        if (Number.isNaN(date.getTime())) return "";
+        const pad = (value) => String(value).padStart(2, "0");
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      }
+      function mergeMetaText(...parts) {
+        return parts.filter(Boolean).join(" · ");
+      }
       function renderMergeSources() {
         const root = $("mergeSources");
         root.replaceChildren();
@@ -4493,11 +4535,33 @@
           title.className = "project-title";
           title.textContent = mergeItemLabel(item);
           const meta = document.createElement("div");
-          meta.className = "muted";
-          meta.textContent = item.error
-            ? `Nie można odczytać pliku: ${item.error}`
-            : `${item.size_mb} MB · ${item.video_codec || ""} · ${item.fps ? `${item.fps} kl./s` : ""}${item.has_audio === false ? " · bez dźwięku" : ""}`;
+          meta.className = "muted merge-meta";
+          if (item.project_id && item.project_id !== item.project_title) {
+            const id = document.createElement("span");
+            id.className = "merge-id";
+            id.textContent = item.project_id;
+            meta.append(id);
+          }
+          const rendered = formatDateTime(item.mtime);
+          meta.append(document.createTextNode(item.error
+            ? mergeMetaText(`Nie można odczytać pliku: ${item.error}`)
+            : mergeMetaText(
+                rendered ? `Wyrenderowano ${rendered}` : null,
+                `${item.size_mb} MB`,
+                item.video_codec,
+                item.fps ? `${item.fps} kl./s` : null,
+                item.has_audio === false ? "bez dźwięku" : null,
+              )));
           text.append(title, meta);
+          const actions = document.createElement("div");
+          actions.className = "merge-actions";
+          const preview = document.createElement("button");
+          preview.className = "btn ghost";
+          preview.type = "button";
+          preview.textContent = "Podgląd";
+          preview.setAttribute("aria-label", `Podgląd: ${mergeItemLabel(item)}`);
+          preview.disabled = Boolean(item.error);
+          preview.onclick = () => openMergePreview(item);
           const add = document.createElement("button");
           add.className = "btn secondary";
           add.type = "button";
@@ -4507,7 +4571,8 @@
             mergeQueue.push({ id: ++mergeItemSeq, item });
             renderMergeQueue();
           };
-          row.append(text, add);
+          actions.append(preview, add);
+          row.append(text, actions);
           root.append(row);
         }
       }
@@ -4560,6 +4625,7 @@
             return button;
           };
           actions.append(
+            make("Podgląd", "Podgląd filmu", () => openMergePreview(entry.item)),
             make("↑", "Przesuń wyżej", () => moveMergeItem(index, -1), index === 0),
             make("↓", "Przesuń niżej", () => moveMergeItem(index, 1), index === mergeQueue.length - 1),
             make("Usuń", "Usuń z kolejki", () => {
@@ -4601,10 +4667,14 @@
           title.className = "project-title";
           title.textContent = file.file_name;
           const meta = document.createElement("div");
-          meta.className = "muted";
-          meta.textContent = [`${file.size_mb} MB`, file.resolution, file.duration_s != null ? formatMinutes(file.duration_s) : null]
-            .filter(Boolean)
-            .join(" · ");
+          meta.className = "muted merge-meta";
+          const created = formatDateTime(file.mtime);
+          meta.textContent = mergeMetaText(
+            created ? `Utworzono ${created}` : null,
+            `${file.size_mb} MB`,
+            file.resolution,
+            file.duration_s != null ? formatMinutes(file.duration_s) : null,
+          );
           text.append(title, meta);
           const actions = document.createElement("div");
           actions.className = "merge-actions";
@@ -4705,6 +4775,33 @@
           showMergeStatus(error.message, "bad");
         }
       };
+      // ----- Podgląd filmu (read-only, Range-aware, released on close) -----
+      let mergePreviewKeyHandler = null;
+      function openMergePreview(item) {
+        const video = $("mergePreviewVideo");
+        $("mergePreviewTitle").textContent = item.project_title || item.project_id;
+        $("mergePreviewMeta").textContent = mergeMetaText(item.project_id, item.variant_label, item.resolution);
+        video.src = `/api/merge/preview/${encodeURIComponent(item.project_id)}/${encodeURIComponent(item.variant)}`;
+        $("mergePreviewModal").classList.remove("hidden");
+        mergePreviewKeyHandler = (event) => {
+          if (event.key === "Escape") closeMergePreview();
+        };
+        document.addEventListener("keydown", mergePreviewKeyHandler);
+        $("mergePreviewClose").focus();
+      }
+      function closeMergePreview() {
+        const video = $("mergePreviewVideo");
+        video.pause();
+        video.removeAttribute("src");
+        video.load();  // drops the file handle so the MP4 can be moved or deleted (Windows)
+        $("mergePreviewModal").classList.add("hidden");
+        if (mergePreviewKeyHandler) document.removeEventListener("keydown", mergePreviewKeyHandler);
+        mergePreviewKeyHandler = null;
+      }
+      $("mergePreviewClose").onclick = closeMergePreview;
+      $("mergePreviewModal").addEventListener("click", (event) => {
+        if (event.target === $("mergePreviewModal")) closeMergePreview();
+      });
       $("homeBtn").onclick = async () => {
         clearTransientMessages();
         clearProjectDraft(project?.project_id);
