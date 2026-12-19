@@ -856,6 +856,11 @@
         padding: 1px 6px;
         color: var(--ink);
       }
+      .merge-preview-subtitle {
+        font-weight: 400;
+        color: var(--muted);
+        font-size: 0.95rem;
+      }
       .merge-preview-box {
         max-width: 880px;
       }
@@ -4497,7 +4502,7 @@
         return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
       }
       function mergeItemLabel(item) {
-        return [item.project_title || item.project_id, item.variant_label, item.resolution, item.duration_s != null ? formatMinutes(item.duration_s) : null]
+        return [item.project_id || item.project_title, item.variant_label, item.resolution, item.duration_s != null ? formatMinutes(item.duration_s) : null]
           .filter(Boolean)
           .join(" · ");
       }
@@ -4519,6 +4524,16 @@
       function mergeMetaText(...parts) {
         return parts.filter(Boolean).join(" · ");
       }
+      // Second line of a merge row: "Tytuł: …" (only when it adds information), render date, then extras.
+      function fillMergeMeta(meta, item, extras = []) {
+        const parts = [];
+        const subtitle = (item.project_title || "").trim();
+        if (subtitle && subtitle !== item.project_id) parts.push(`Tytuł: ${subtitle}`);
+        const rendered = formatDateTime(item.mtime);
+        if (rendered) parts.push(`Wyrenderowano ${rendered}`);
+        parts.push(...extras.filter(Boolean));
+        meta.replaceChildren(document.createTextNode(parts.join(" · ")));
+      }
       function renderMergeSources() {
         const root = $("mergeSources");
         root.replaceChildren();
@@ -4536,22 +4551,9 @@
           title.textContent = mergeItemLabel(item);
           const meta = document.createElement("div");
           meta.className = "muted merge-meta";
-          if (item.project_id && item.project_id !== item.project_title) {
-            const id = document.createElement("span");
-            id.className = "merge-id";
-            id.textContent = item.project_id;
-            meta.append(id);
-          }
-          const rendered = formatDateTime(item.mtime);
-          meta.append(document.createTextNode(item.error
-            ? mergeMetaText(`Nie można odczytać pliku: ${item.error}`)
-            : mergeMetaText(
-                rendered ? `Wyrenderowano ${rendered}` : null,
-                `${item.size_mb} MB`,
-                item.video_codec,
-                item.fps ? `${item.fps} kl./s` : null,
-                item.has_audio === false ? "bez dźwięku" : null,
-              )));
+          fillMergeMeta(meta, item, item.error
+            ? [`Nie można odczytać pliku: ${item.error}`]
+            : [`${item.size_mb} MB`, item.video_codec, item.fps ? `${item.fps} kl./s` : null, item.has_audio === false ? "bez dźwięku" : null]);
           text.append(title, meta);
           const actions = document.createElement("div");
           actions.className = "merge-actions";
@@ -4615,20 +4617,7 @@
           title.textContent = `${index + 1}. ${mergeItemLabel(entry.item)}`;
           const meta = document.createElement("div");
           meta.className = "muted merge-meta";
-          const item = entry.item;
-          const parts = [];
-          if (item.project_id && item.project_id !== item.project_title) {
-            const id = document.createElement("span");
-            id.className = "merge-id";
-            id.textContent = item.project_id;
-            parts.push(id);
-          }
-          const rendered = formatDateTime(item.mtime);
-          if (rendered) parts.push(document.createTextNode(`Wyrenderowano ${rendered}`));
-          parts.forEach((part, partIndex) => {
-            if (partIndex > 0) meta.append(document.createTextNode(" · "));
-            meta.append(part);
-          });
+          fillMergeMeta(meta, entry.item);
           text.append(title, meta);
           const actions = document.createElement("div");
           actions.className = "merge-actions";
@@ -4798,8 +4787,16 @@
       let mergePreviewKeyHandler = null;
       function openMergePreview(item) {
         const video = $("mergePreviewVideo");
-        $("mergePreviewTitle").textContent = item.project_title || item.project_id;
-        $("mergePreviewMeta").textContent = mergeMetaText(item.project_id, item.variant_label, item.resolution);
+        const heading = $("mergePreviewTitle");
+        heading.replaceChildren(document.createTextNode(item.project_id));
+        const subtitle = (item.project_title || "").trim();
+        if (subtitle && subtitle !== item.project_id) {
+          const extra = document.createElement("span");
+          extra.className = "merge-preview-subtitle";
+          extra.textContent = ` · ${subtitle}`;
+          heading.append(extra);
+        }
+        $("mergePreviewMeta").textContent = mergeMetaText(item.variant_label, item.resolution);
         video.src = `/api/merge/preview/${encodeURIComponent(item.project_id)}/${encodeURIComponent(item.variant)}`;
         $("mergePreviewModal").classList.remove("hidden");
         mergePreviewKeyHandler = (event) => {
