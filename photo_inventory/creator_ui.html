@@ -4524,15 +4524,23 @@
       function mergeMetaText(...parts) {
         return parts.filter(Boolean).join(" · ");
       }
-      // Second line of a merge row: "Tytuł: …" (only when it adds information), render date, then extras.
+      // Second line of a merge row: "Tytuł: …" (only when it adds information), render date (bold), then extras.
       function fillMergeMeta(meta, item, extras = []) {
-        const parts = [];
+        const segments = [];
         const subtitle = (item.project_title || "").trim();
-        if (subtitle && subtitle !== item.project_id) parts.push(`Tytuł: ${subtitle}`);
+        if (subtitle && subtitle !== item.project_id) segments.push([document.createTextNode(`Tytuł: ${subtitle}`)]);
         const rendered = formatDateTime(item.mtime);
-        if (rendered) parts.push(`Wyrenderowano ${rendered}`);
-        parts.push(...extras.filter(Boolean));
-        meta.replaceChildren(document.createTextNode(parts.join(" · ")));
+        if (rendered) {
+          const when = document.createElement("strong");
+          when.textContent = rendered;
+          segments.push([document.createTextNode("Wyrenderowano "), when]);
+        }
+        for (const extra of extras.filter(Boolean)) segments.push([document.createTextNode(extra)]);
+        meta.replaceChildren();
+        segments.forEach((nodes, index) => {
+          if (index > 0) meta.append(document.createTextNode(" · "));
+          meta.append(...nodes);
+        });
       }
       function renderMergeSources() {
         const root = $("mergeSources");
