@@ -2685,5 +2685,210 @@ class CreatorMergeHttpTests(unittest.TestCase):
         self.assertNotIn(b"secret", body)
 
 
+class CreatorDuplicateHttpTests(unittest.TestCase):
+    """Duplicating a project keeps its analysis and plan, drops render output, and stays safe."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.outside = self.root / "outside"
+        self.outside.mkdir()
+        self.app = CreatorApp(self.root)
+        self.projects = self.app.project_root
+        self.source = self.make_source_project("oman-cz1")
+        self.server = create_server(self.app, "127.0.0.1", 0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.token = self.server.creator_token
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def make_source_project(self, slug):
+        folder = self.projects / slug
+        (folder / "previews").mkdir(parents=True)
+        source_root = str(self.root / "photos")
+        (folder / "previews" / "000000000001.jpg").write_bytes(b"jpg-1")
+        (folder / "manifest.json").write_text(json.dumps({
+            "project_id": slug,
+            "source_root": source_root,
+            "photos": [{"photo_id": "000000000001", "relative_path": "day/0.jpg", "preview_path": "previews/000000000001.jpg"}],
+            "summary": {"photo_count": 1},
+        }), encoding="utf-8")
+        (folder / "moments.json").write_text(json.dumps({"episodes": [], "vision_photo_ids": ["000000000001"]}), encoding="utf-8")
+        (folder / "vision_notes.json").write_text(json.dumps({"photos": [{"photo_id": "000000000001", "vision_notes": "Góry."}]}), encoding="utf-8")
+        (folder / "story_concepts.json").write_text(json.dumps({"concepts": [{"working_title": "Góry"}]}), encoding="utf-8")
+        (folder / "storyboard.json").write_text(json.dumps({"title": "Góry", "scenes": [{"photo_id": "000000000001", "caption": "Szczyt", "duration_s": 4}]}), encoding="utf-8")
+        (folder / "embeddings.npz").write_bytes(b"npz-bytes")
+        (folder / "output_final.mp4").write_bytes(b"fake-final")
+        (folder / "output_draft.mp4").write_bytes(b"fake-draft")
+        (folder / ".creator_last_output").write_text("output_final.mp4", encoding="utf-8")
+        (folder / "tts_cache").mkdir()
+        (folder / "tts_cache" / "abc.wav").write_bytes(b"wav")
+        self.app._save_state(folder, {
+            "project_name": "Oman — część 1",
+            "title": "Oman",
+            "notes": "Byliśmy w górach.",
+            "created_at": "2020-01-01T00:00:00+00:00",
+            "source_dir": source_root,
+        })
+        return folder
+
+    def request(self, path, *, data=None, token=None, method=None):
+        body = json.dumps(data).encode() if data is not None else None
+        request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        request.add_header("X-Creator-Token", self.token if token is None else token)
+        try:
+            with urlopen(request, timeout=4) as response:
+                return response.status, json.loads(response.read() or b"{}")
+        except HTTPError as exc:
+            try:
+                return exc.code, json.loads(exc.read() or b"{}")
+            finally:
+                exc.close()
+
+    def duplicate(self, source_id, new_name, **kwargs):
+        return self.request(f"/api/projects/{source_id}/duplicate", data={"new_name": new_name}, **kwargs)
+
+    def test_duplicate_copies_analysis_and_skips_render_outputs(self):
+        status, body = self.duplicate("oman-cz1", "Oman cz2")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["project_id"], "Oman-cz2")
+        target = self.projects / "Oman-cz2"
+        for name in ("manifest.json", "moments.json", "vision_notes.json", "story_concepts.json", "storyboard.json", "embeddings.npz", "creator_state.json"):
+            self.assertTrue((target / name).is_file(), name)
+        self.assertEqual((target / "previews" / "000000000001.jpg").read_bytes(), b"jpg-1")
+        self.assertEqual(
+            json.loads((target / "storyboard.json").read_text(encoding="utf-8")),
+            json.loads((self.source / "storyboard.json").read_text(encoding="utf-8")),
+        )
+        self.assertFalse((target / "output_final.mp4").exists())
+        self.assertFalse((target / "output_draft.mp4").exists())
+        self.assertFalse((target / ".creator_last_output").exists())
+        self.assertFalse((target / "tts_cache").exists())
+
+    def test_duplicate_rewrites_project_id_and_keeps_source_root_and_source_intact(self):
+        before = (self.source / "manifest.json").read_text(encoding="utf-8")
+        status, _body = self.duplicate("oman-cz1", "Oman cz2")
+        self.assertEqual(status, 200)
+        target = self.projects / "Oman-cz2"
+        copied = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(copied["project_id"], "Oman-cz2")
+        self.assertEqual(copied["source_root"], str(self.root / "photos"))
+        self.assertEqual((self.source / "manifest.json").read_text(encoding="utf-8"), before)
+        state = self.app._state(target)
+        self.assertEqual(state["project_name"], "Oman cz2")
+        self.assertEqual(state["notes"], "Byliśmy w górach.")
+        self.assertEqual(state["source_dir"], str(self.root / "photos"))
+        self.assertNotEqual(state["created_at"], "2020-01-01T00:00:00+00:00")
+        self.assertEqual(self.app._state(self.source)["project_name"], "Oman — część 1")
+        self.assertEqual(self.app.list_projects()[0]["project_id"], "Oman-cz2")
+
+    def test_duplicate_is_not_listed_as_merge_source(self):
+        self.assertEqual(self.duplicate("oman-cz1", "Oman cz2")[0], 200)
+        status, body = self.request("/api/merge/sources", method="GET")
+        self.assertEqual(status, 200)
+        listed = {item["project_id"] for item in body["sources"]}
+        self.assertIn("oman-cz1", listed)
+        self.assertNotIn("Oman-cz2", listed)
+        self.assertEqual(body["merged"], [])
+
+    def test_default_name_uses_source_id_with_kopia_suffix(self):
+        status, body = self.request("/api/projects/oman-cz1/duplicate", data={})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["project_id"], "oman-cz1-kopia")
+
+    def test_name_collision_with_existing_project_is_rejected(self):
+        self.make_source_project("Oman-cz2")
+        status, body = self.duplicate("oman-cz1", "Oman cz2")
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"], "Projekt o tej nazwie już istnieje. Wybierz inną nazwę.")
+        status, body = self.duplicate("oman-cz1", "oman-cz1")
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"], "Projekt o tej nazwie już istnieje. Wybierz inną nazwę.")
+
+    def test_busy_source_project_is_refused_with_409(self):
+        with self.app._jobs_lock:
+            self.app.active_project_jobs["oman-cz1"] = "job-1"
+            self.app.jobs["job-1"] = {"kind": "render"}
+        try:
+            status, body = self.duplicate("oman-cz1", "Oman cz2")
+        finally:
+            with self.app._jobs_lock:
+                self.app.active_project_jobs.pop("oman-cz1", None)
+                self.app.jobs.pop("job-1", None)
+        self.assertEqual(status, 409)
+        self.assertIn("generowanie filmu", body["error"])
+        self.assertFalse((self.projects / "Oman-cz2").exists())
+
+    def test_missing_token_is_forbidden_and_creates_nothing(self):
+        status, _body = self.duplicate("oman-cz1", "Oman cz2", token="")
+        self.assertEqual(status, 403)
+        self.assertFalse((self.projects / "Oman-cz2").exists())
+
+    def test_path_traversal_in_source_or_target_is_rejected(self):
+        status, _body = self.request("/api/projects/..%2F..%2Foutside/duplicate", data={"new_name": "x"})
+        self.assertIn(status, (400, 404))
+        status, _body = self.request("/api/projects/%2e%2e/duplicate", data={"new_name": "x"})
+        self.assertEqual(status, 400)
+        for bad_name in ("../../outside/evil", "..\\evil", "a/b", "..", "../evil"):
+            status, body = self.duplicate("oman-cz1", bad_name)
+            self.assertEqual(status, 400, bad_name)
+        self.assertFalse((self.root / "evil").exists())
+        self.assertFalse((self.projects / "evil").exists())
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_symlinked_source_project_is_refused(self):
+        link = self.projects / "linked"
+        try:
+            os.symlink(self.source, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available on this platform")
+        status, body = self.duplicate("linked", "Kopia linku")
+        self.assertEqual(status, 400)
+        self.assertIn("linkiem symbolicznym", body["error"])
+        self.assertFalse((self.projects / "Kopia-linku").exists())
+
+    def test_symlinked_files_inside_source_are_not_copied(self):
+        outside_file = self.outside / "secret.npz"
+        outside_file.write_bytes(b"do-not-copy")
+        (self.source / "embeddings.npz").unlink()
+        try:
+            os.symlink(outside_file, self.source / "embeddings.npz")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not available on this platform")
+        status, _body = self.duplicate("oman-cz1", "Oman cz2")
+        self.assertEqual(status, 200)
+        target = self.projects / "Oman-cz2"
+        self.assertFalse((target / "embeddings.npz").exists())
+        self.assertFalse((target / "embeddings.npz").is_symlink())
+
+    def test_failed_copy_removes_partial_target(self):
+        def partial_then_fail(source, target, manifest, target_slug):
+            (target / "storyboard.json").write_text("{}", encoding="utf-8")
+            raise OSError("dysk pełny")
+
+        with patch.object(self.app, "_copy_project_files", side_effect=partial_then_fail):
+            status, body = self.duplicate("oman-cz1", "Oman cz2")
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"], "dysk pełny")
+        self.assertFalse((self.projects / "Oman-cz2").exists())
+        self.assertTrue((self.source / "storyboard.json").is_file())
+
+    def test_duplicate_button_and_modal_are_in_the_home_page(self):
+        request = Request(self.base + "/", headers={"X-Creator-Token": self.token})
+        with urlopen(request, timeout=4) as response:
+            page = response.read().decode("utf-8")
+        self.assertIn("duplicateProjectModal", page)
+        self.assertIn("Kopiuje skan zdjęć, analizę AI i ustawienia projektu — bez ponownego skanowania i bez wyrenderowanych plików MP4.", page)
+        self.assertIn("Utwórz kopię", page)
+
+
 if __name__ == "__main__":
     unittest.main()

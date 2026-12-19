@@ -285,6 +285,17 @@
         border-color: #d98787;
         background: #fff6f5;
       }
+      .project-card-duplicate {
+        padding: 5px 8px;
+        color: #2f5d4a;
+        border: 1px solid #c5d9cf;
+        background: #fff;
+        font-size: 0.8rem;
+      }
+      .project-card-duplicate:hover {
+        border-color: #7fa895;
+        background: #f3f9f6;
+      }
       .project-card-open {
         width: 100%;
         border: 0;
@@ -1539,6 +1550,25 @@
         </div>
       </div>
     </div>
+    <div class="modal hidden" id="duplicateProjectModal" role="dialog" aria-modal="true" aria-labelledby="duplicateProjectHeading">
+      <div class="modal-box">
+        <div class="modal-head">
+          <h2 id="duplicateProjectHeading">Duplikuj projekt</h2>
+          <button class="btn ghost" id="closeDuplicateProject" type="button" aria-label="Zamknij">×</button>
+        </div>
+        <p id="duplicateProjectSource" class="muted"></p>
+        <div class="field">
+          <label for="duplicateProjectName">Nazwa nowego projektu</label>
+          <input id="duplicateProjectName" maxlength="120" autocomplete="off" />
+        </div>
+        <p class="muted">Kopiuje skan zdjęć, analizę AI i ustawienia projektu — bez ponownego skanowania i bez wyrenderowanych plików MP4.</p>
+        <p id="duplicateProjectError" class="status bad" role="alert"></p>
+        <div class="row" style="justify-content: flex-end">
+          <button class="btn secondary" id="cancelDuplicateProject" type="button">Anuluj</button>
+          <button class="btn" id="confirmDuplicateProject" type="button">Utwórz kopię</button>
+        </div>
+      </div>
+    </div>
     <div class="toast hidden" id="toast"></div>
     <div
       class="modal hidden"
@@ -1614,6 +1644,7 @@
         voicePreviewDataUrl = null,
         ttsVoiceChoices = [],
         pendingDeleteProject = null,
+        pendingDuplicateProject = null,
         activeProjectJobPollStop = null,
         activeJobPollStops = new Set(),
         refreshPhotoPickerAfterRescan = null;
@@ -1688,7 +1719,7 @@
         $("toast").classList.add("hidden");
         clearTimeout(toastTimer);
       }
-      function showNotice(text, action = false) {
+      function showNotice(text, action = false, secondary = null) {
         const notice = $("notice");
         notice.replaceChildren();
         const message = document.createElement("span");
@@ -1704,6 +1735,16 @@
             $("settingsModal").classList.remove("hidden");
           };
           notice.append(b);
+        }
+        if (secondary) {
+          const extra = document.createElement("button");
+          extra.className = "btn secondary";
+          extra.textContent = secondary.label;
+          extra.onclick = () => {
+            clearTransientMessages();
+            secondary.onClick();
+          };
+          notice.append(extra);
         }
         const close = document.createElement("button");
         close.className = "notice-close";
@@ -2095,7 +2136,17 @@
               event.stopPropagation();
               openDeleteProjectModal(p);
             };
-            top.append(img, remove);
+            const duplicate = document.createElement("button");
+            duplicate.className = "btn project-card-duplicate";
+            duplicate.type = "button";
+            duplicate.textContent = "Duplikuj";
+            duplicate.setAttribute("aria-label", `Duplikuj projekt ${p.title}`);
+            duplicate.onclick = (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openDuplicateProjectModal(p);
+            };
+            top.append(img, duplicate, remove);
             const open = document.createElement("button");
             open.className = "project-card-open";
             open.type = "button";
@@ -2156,6 +2207,57 @@
         } catch (error) {
           closeDeleteProjectModal();
           showNotice(error.message || "Nie udało się usunąć projektu.");
+        } finally {
+          button.disabled = false;
+        }
+      };
+      function openDuplicateProjectModal(projectData) {
+        clearTransientMessages();
+        pendingDuplicateProject = projectData;
+        $("duplicateProjectSource").textContent = `Źródło: ${projectData.title} · ID: ${projectData.project_id}`;
+        $("duplicateProjectName").value = `${projectData.project_id}-kopia`;
+        $("duplicateProjectError").textContent = "";
+        $("duplicateProjectModal").classList.remove("hidden");
+        $("duplicateProjectName").focus();
+        $("duplicateProjectName").select();
+      }
+      function closeDuplicateProjectModal() {
+        pendingDuplicateProject = null;
+        $("duplicateProjectModal").classList.add("hidden");
+        $("duplicateProjectError").textContent = "";
+      }
+      $("closeDuplicateProject").onclick = closeDuplicateProjectModal;
+      $("cancelDuplicateProject").onclick = closeDuplicateProjectModal;
+      $("duplicateProjectModal").onclick = (event) => {
+        if (event.target === $("duplicateProjectModal")) closeDuplicateProjectModal();
+      };
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !$("duplicateProjectModal").classList.contains("hidden")) closeDuplicateProjectModal();
+      });
+      $("duplicateProjectName").onkeydown = (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          $("confirmDuplicateProject").click();
+        }
+      };
+      $("confirmDuplicateProject").onclick = async () => {
+        if (!pendingDuplicateProject) return;
+        const sourceId = pendingDuplicateProject.project_id;
+        const newName = $("duplicateProjectName").value.trim();
+        const button = $("confirmDuplicateProject");
+        button.disabled = true;
+        $("duplicateProjectError").textContent = "";
+        try {
+          const copy = await api(`/api/projects/${encodeURIComponent(sourceId)}/duplicate`, { new_name: newName });
+          closeDuplicateProjectModal();
+          await refreshProjects();
+          showNotice(
+            `Utworzono kopię „${copy.project_name}” (ID: ${copy.project_id}). Możesz ją otworzyć albo od razu zrobić kolejną kopię.`,
+            false,
+            { label: "Otwórz kopię", onClick: () => openProject(copy.project_id) },
+          );
+        } catch (error) {
+          $("duplicateProjectError").textContent = error.message || "Nie udało się utworzyć kopii projektu.";
         } finally {
           button.disabled = false;
         }
