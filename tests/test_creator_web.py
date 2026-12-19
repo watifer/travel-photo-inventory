@@ -2519,7 +2519,6 @@ class CreatorMergeHttpTests(unittest.TestCase):
         (self.merged / "ok.mp4").write_bytes(b"merged-content")
         outside = self.root / "secret.mp4"
         outside.write_bytes(b"do-not-touch")
-        (self.merged / "link.mp4").symlink_to(outside)
 
         status, headers, body = self.request("/api/merge/files/ok.mp4/download")
         self.assertEqual(status, 200)
@@ -2528,11 +2527,6 @@ class CreatorMergeHttpTests(unittest.TestCase):
 
         # Encoded traversal and symlinks are refused.
         status, _headers, _body = self.request("/api/merge/files/%2e%2e/download")
-        self.assertEqual(status, 400)
-        status, data = self.json_request("/api/merge/files/link.mp4/delete", data={})
-        self.assertEqual(status, 400)
-        self.assertTrue(outside.exists())
-        status, _headers, _body = self.request("/api/merge/files/link.mp4/download")
         self.assertEqual(status, 400)
         status, _data = self.json_request("/api/merge/files/..%2Fsecret.mp4/delete", data={})
         self.assertIn(status, (400, 404))
@@ -2546,16 +2540,37 @@ class CreatorMergeHttpTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertTrue((self.merged / "notes.txt").exists())
 
-        with patch("photo_inventory.creator_web.subprocess.Popen") as popen:
+        # Never launch a real viewer: patch both the POSIX and the Windows opener.
+        with patch("photo_inventory.creator_web.subprocess.Popen") as popen, \
+                patch("photo_inventory.creator_web.os.startfile", create=True) as startfile:
             status, data = self.json_request("/api/merge/files/ok.mp4/open", data={})
         self.assertEqual(status, 200, data)
-        self.assertTrue(popen.called)
-        self.assertIn(str((self.merged / "ok.mp4").resolve()), popen.call_args[0][0])
+        self.assertTrue(popen.called or startfile.called)
+        called = popen.call_args[0][0] if popen.called else startfile.call_args[0][0]
+        self.assertIn(str((self.merged / "ok.mp4").resolve()), " ".join(called) if isinstance(called, list) else called)
 
         status, data = self.json_request("/api/merge/files/ok.mp4/delete", data={})
         self.assertEqual(status, 200)
         self.assertFalse((self.merged / "ok.mp4").exists())
         self.assertTrue(outside.exists())
+
+    def test_symlinks_inside_merged_folder_are_refused(self):
+        self.merged.mkdir(parents=True)
+        outside = self.root / "secret.mp4"
+        outside.write_bytes(b"do-not-touch")
+        try:
+            (self.merged / "link.mp4").symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            # Windows needs developer mode or the SeCreateSymbolicLink privilege.
+            self.skipTest(f"System nie pozwala tworzyć symlinków: {exc}")
+        status, _headers, _body = self.request("/api/merge/files/link.mp4/download")
+        self.assertEqual(status, 400)
+        status, _data = self.json_request("/api/merge/files/link.mp4/open", data={})
+        self.assertEqual(status, 400)
+        status, _data = self.json_request("/api/merge/files/link.mp4/delete", data={})
+        self.assertEqual(status, 400)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.merged / "link.mp4").is_symlink())
 
     def test_merged_file_endpoints_require_the_creator_token(self):
         self.merged.mkdir(parents=True)
