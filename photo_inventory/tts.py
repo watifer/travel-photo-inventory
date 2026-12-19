@@ -26,26 +26,14 @@ DEFAULT_VOICE_ID = "bodi"
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$", flags=re.ASCII)
 GEMINI_VOICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$", flags=re.ASCII)
 MAX_STYLE_PROMPT_CHARS = 600
+# `style_prompt` is optional and empty by default: the TTS model can read a
+# style instruction aloud when a caption is very short, so the built-in voices
+# send only the clean narration. Users opt in with `tts.voices.<id>.style_prompt`.
 VOICE_PRESETS = {
-    "bodi": {
-        "label": "Bodi (głęboki, dokumentalny)",
-        "gemini_voice": "Bodi",
-        "style_prompt": (
-            "Czytaj po polsku spokojnym, naturalnym, niskim głosem narratora filmu "
-            "dokumentalnego, w równym tempie, bez patosu i reklamowej emfazy:"
-        ),
-    },
+    "bodi": {"label": "Bodi (głęboki, dokumentalny)", "gemini_voice": "Bodi", "style_prompt": ""},
     "cruz": {"label": "Cruz (głęboki, naturalny)", "gemini_voice": "Cruz", "style_prompt": ""},
     "neno": {"label": "Neno (głęboki, aksamitny)", "gemini_voice": "Neno", "style_prompt": ""},
-    "mako": {
-        "label": "Mako (żartobliwy, lekki)",
-        "gemini_voice": "Mako",
-        "style_prompt": (
-            "Czytaj po polsku lekko, żartobliwie i z wyraźnym przymrużeniem oka, jak "
-            "błyskotliwy znajomy opowiadający zabawną anegdotę z wakacji — naturalnie, "
-            "bez krzyku i kabaretowej przesady:"
-        ),
-    },
+    "mako": {"label": "Mako (żartobliwy, lekki)", "gemini_voice": "Mako", "style_prompt": ""},
 }
 SPEED_PRESETS = {
     "slow": {"label": "Trochę wolniej", "factor": 0.90},

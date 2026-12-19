@@ -75,12 +75,13 @@ tts:
   # Dowolna liczba głosów: klucz (a-z, 0-9, -, _; maks. 32 znaki) jest ID
   # wybieranym w kreatorze i w `render.voice_id`, a `gemini_voice` to nazwa
   # predefiniowanego głosu Gemini TTS. Opcjonalny `style_prompt` (maks. 600
-  # znaków) to instrukcja intonacji doklejana przed tekstem lektora.
+  # znaków) to instrukcja intonacji doklejana przed tekstem lektora. Domyślnie
+  # jest pusty: model TTS potrafi odczytać instrukcję na głos przy krótkich
+  # podpisach, więc dodaj ją tylko świadomie.
   voices:
     bodi:
       label: "Bodi (głęboki, dokumentalny)"
       gemini_voice: Bodi
-      style_prompt: "Czytaj po polsku spokojnym, naturalnym, niskim głosem narratora filmu dokumentalnego, w równym tempie, bez patosu i reklamowej emfazy:"
     cruz:
       label: "Cruz (głęboki, naturalny)"
       gemini_voice: Cruz
@@ -90,7 +91,6 @@ tts:
     mako:
       label: "Mako (żartobliwy, lekki)"
       gemini_voice: Mako
-      style_prompt: "Czytaj po polsku lekko, żartobliwie i z wyraźnym przymrużeniem oka, jak błyskotliwy znajomy opowiadający zabawną anegdotę z wakacji — naturalnie, bez krzyku i kabaretowej przesady:"
   speeds:
     slow: {label: "Trochę wolniej", factor: 0.90}
     normal: {label: "Normalna", factor: 1.00}
