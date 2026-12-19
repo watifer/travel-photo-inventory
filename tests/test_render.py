@@ -2934,5 +2934,105 @@ class FfmpegIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(result["duration_s"], 6.4, places=6)
 
 
+class IntroOutroControlTests(unittest.TestCase):
+    def _make_profile(self) -> RenderProfile:
+        return RenderProfile(name="draft", width=320, height=180, fps=10, preset="ultrafast", crf=35, audio_bitrate="96k")
+
+    def _make_scene(self, order: int, *, scene_type: str = "photo", duration_s: float = 2.0) -> RenderScene:
+        return RenderScene(
+            scene_order=order,
+            photo_id=None if scene_type == "title_card" else f"p{order:03d}",
+            caption=f"Scene {order}",
+            duration_s=duration_s,
+            image_path=None,
+            relative_path="" if scene_type == "title_card" else f"p{order:03d}.jpg",
+            image_width=1920,
+            image_height=1080,
+            scene_type=scene_type,
+        )
+
+    def test_all_eight_intro_credits_outro_combinations(self) -> None:
+        profile = self._make_profile()
+        scenes = [self._make_scene(1), self._make_scene(2)]
+        expected_kinds = {
+            (True, True, True): ["intro", "opening_black", "scene", "scene", "pre_credits_black", "credits", "end"],
+            (True, True, False): ["intro", "opening_black", "scene", "scene", "pre_credits_black", "credits"],
+            (True, False, True): ["intro", "opening_black", "scene", "scene", "pre_credits_black", "end"],
+            (True, False, False): ["intro", "opening_black", "scene", "scene"],
+            (False, True, True): ["scene", "scene", "pre_credits_black", "credits", "end"],
+            (False, True, False): ["scene", "scene", "pre_credits_black", "credits"],
+            (False, False, True): ["scene", "scene", "pre_credits_black", "end"],
+            (False, False, False): ["scene", "scene"],
+        }
+        for (include_intro, include_credits, include_outro), expected in expected_kinds.items():
+            with self.subTest(
+                include_intro=include_intro,
+                include_credits=include_credits,
+                include_outro=include_outro,
+            ):
+                config = RenderConfig(
+                    intro_duration_s=1.0,
+                    outro_duration_s=1.0,
+                    transition_s=0.3,
+                    pre_credits_black_s=0.5,
+                    first_scene_fade_in_s=0.4,
+                    last_scene_fade_out_s=0.4,
+                    include_intro=include_intro,
+                    include_credits=include_credits,
+                    include_outro=include_outro,
+                )
+                plan = build_timeline_plan(
+                    scenes,
+                    profile,
+                    config,
+                    credits_duration_s=2.0,
+                    credits_line_count=3 if include_credits else 0,
+                )
+                self.assertEqual([seg.kind for seg in plan.segments], expected)
+                self.assertEqual(len(plan.transitions), max(0, len(expected) - 1))
+                self.assertEqual(
+                    sum(seg.input_frames for seg in plan.segments) - plan.transition_frames * len(plan.transitions),
+                    plan.total_frames,
+                )
+                self.assertEqual(plan.credits_line_count, 3 if include_credits else 0)
+
+    def test_title_card_last_scene_without_tail_and_music_fade_out(self) -> None:
+        profile = self._make_profile()
+        scenes = [self._make_scene(1), self._make_scene(2, scene_type="title_card", duration_s=1.5)]
+        config = RenderConfig(
+            intro_duration_s=1.0,
+            outro_duration_s=1.0,
+            transition_s=0.2,
+            pre_credits_black_s=0.4,
+            music_fade_in_s=0.5,
+            music_fade_out_s=5.0,
+            include_intro=False,
+            include_credits=False,
+            include_outro=False,
+        )
+        plan = build_timeline_plan(scenes, profile, config, credits_duration_s=0.0)
+        self.assertEqual([seg.kind for seg in plan.segments], ["scene", "scene"])
+        self.assertEqual(plan.segments[-1].scene.scene_type, "title_card")
+        from photo_inventory.render import AudioTrack, MusicPlan, _build_music_filter_graph
+        total_s = plan.total_frames / profile.fps
+        music = MusicPlan(
+            tracks=(AudioTrack(path=Path("music.wav"), duration_s=10.0),),
+            crossfade_s=0.0,
+            duration_s=10.0,
+            from_directory=False,
+        )
+        audio_graph = "\n".join(_build_music_filter_graph(music, [0], config, total_s))
+        self.assertIn(f"afade=t=out:st=0.000000000:d={total_s:.6f}", audio_graph)
+
+    def test_parser_supports_no_intro_no_credits_no_outro_and_limit(self) -> None:
+        from photo_inventory.render import build_render_parser
+        parser = build_render_parser()
+        args = parser.parse_args(["--project-id", "demo", "--no-intro", "--no-credits", "--no-outro", "--limit", "2"])
+        self.assertTrue(args.no_intro)
+        self.assertTrue(args.no_credits)
+        self.assertTrue(args.no_outro)
+        self.assertEqual(args.limit, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

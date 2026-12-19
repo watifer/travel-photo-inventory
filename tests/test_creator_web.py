@@ -2319,5 +2319,40 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Dodaj zdjęcie lub wideo z folderu", page)
 
 
+    def test_intro_and_outro_flags_defaults_save_and_render_config(self) -> None:
+        # Legacy state without include_intro / include_outro defaults both to True
+        self.write_json("creator_state.json", {"schema_version": "creator-state-v1", "state": {"include_credits": True}})
+        status, _ctype, body = self.request(f"/api/project/{self.project_id}/state", data={})
+        self.assertEqual(status, 200)
+        loaded = json.loads(body)["state"]
+        self.assertTrue(loaded["include_intro"])
+        self.assertTrue(loaded["include_credits"])
+        self.assertTrue(loaded["include_outro"])
+
+        status, _ctype, body = self.request(
+            f"/api/project/{self.project_id}/state",
+            data={"include_intro": False, "include_credits": False, "include_outro": False},
+        )
+        self.assertEqual(status, 200)
+        updated = json.loads(body)["state"]
+        self.assertFalse(updated["include_intro"])
+        self.assertFalse(updated["include_credits"])
+        self.assertFalse(updated["include_outro"])
+
+        self.app._write_project_render_files(self.project, updated)
+        config_path = self.project / "creator_render_config.yaml"
+        config_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))["render"]
+        self.assertFalse(config_data["include_intro"])
+        self.assertFalse(config_data["include_credits"])
+        self.assertFalse(config_data["include_outro"])
+
+        page = (Path(__file__).parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn("renderIncludeIntro", page)
+        self.assertIn("renderIncludeCredits", page)
+        self.assertIn("renderIncludeOutro", page)
+        self.assertIn("Plansza początkowa (Intro)", page)
+        self.assertIn("Plansza THE END", page)
+
+
 if __name__ == "__main__":
     unittest.main()

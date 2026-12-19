@@ -1285,6 +1285,20 @@
                 <div class="status" id="voicePreviewStatus" aria-live="polite"></div>
               </div>
             </section>
+            <div class="row" style="gap: 16px; flex-wrap: wrap; align-items: center; margin-bottom: 4px;">
+              <label class="row" style="margin: 0;"
+                ><input id="renderIncludeIntro" type="checkbox" checked /> Plansza początkowa (Intro)</label
+              >
+              <label class="row" style="margin: 0;"
+                ><input id="renderIncludeCredits" type="checkbox" checked /> Napisy końcowe</label
+              >
+              <label class="row" style="margin: 0;"
+                ><input id="renderIncludeOutro" type="checkbox" checked /> Plansza THE END</label
+              >
+            </div>
+            <p class="status" style="margin-top: 0; margin-bottom: 12px;">
+              Odznacz początek lub koniec, jeśli renderujesz część filmu do późniejszego połączenia.
+            </p>
             <p id="renderSummary"></p>
             <button class="btn large" id="renderBtn">Generuj film MP4</button>
             <div class="progress-track">
@@ -2088,7 +2102,9 @@
             "standard",
           min_scenes: Number($("minScenes").value),
           max_scenes: Number($("maxScenes").value),
+          include_intro: $("renderIncludeIntro").checked,
           include_credits: $("includeCredits").checked,
+          include_outro: $("renderIncludeOutro").checked,
           credit_people: $("creditPeople").value.trim(),
           credit_places: $("creditPlaces").value.trim(),
           credit_other: $("creditOther").value.trim(),
@@ -2123,6 +2139,9 @@
         $("subtitle").value = s.subtitle || "";
         $("year").value = s.year || "";
         $("includeCredits").checked = s.include_credits !== false;
+        $("renderIncludeIntro").checked = s.include_intro !== false;
+        $("renderIncludeCredits").checked = s.include_credits !== false;
+        $("renderIncludeOutro").checked = s.include_outro !== false;
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
         $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
         aiVideoOptionTouched = false;
@@ -2435,11 +2454,27 @@
           "hidden",
           $("ordering").value !== "person",
         );
-      $("includeCredits").onchange = () =>
+      $("includeCredits").onchange = () => {
+        $("renderIncludeCredits").checked = $("includeCredits").checked;
         $("creditsFields").classList.toggle(
           "hidden",
           !$("includeCredits").checked,
         );
+      };
+      $("renderIncludeCredits").onchange = async () => {
+        $("includeCredits").checked = $("renderIncludeCredits").checked;
+        $("creditsFields").classList.toggle(
+          "hidden",
+          !$("includeCredits").checked,
+        );
+        if (project) await saveState();
+      };
+      $("renderIncludeIntro").onchange = async () => {
+        if (project) await saveState();
+      };
+      $("renderIncludeOutro").onchange = async () => {
+        if (project) await saveState();
+      };
       function updateCustomScenes() {
         const custom =
           document.querySelector("[data-length].selected")?.dataset.length ===

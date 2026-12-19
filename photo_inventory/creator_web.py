@@ -349,7 +349,7 @@ def _clean_state(
         if sum(len(key) + len(value) for key, value in normalized_mapping.items()) > 16000:
             raise ValueError("Mapa odpowiedzi na pytania jest za długa.")
         previous["answers_by_question"] = normalized_mapping
-    for key in ("include_credits", "ai_include_videos"):
+    for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos"):
         if key in state:
             if not isinstance(state[key], bool):
                 raise ValueError(f"Pole {key} musi być włączone albo wyłączone.")
@@ -378,7 +378,9 @@ def _clean_state(
     previous.setdefault("duration_preset", "standard")
     previous.setdefault("min_scenes", 15)
     previous.setdefault("max_scenes", 35)
+    previous.setdefault("include_intro", True)
     previous.setdefault("include_credits", True)
+    previous.setdefault("include_outro", True)
     previous.setdefault("ai_include_videos", False)
     previous.setdefault("transitions", "mixed")
     previous.setdefault("motion", "standard")
@@ -729,7 +731,9 @@ class CreatorApp:
         )[motion]
         render_values = {
             **base_render,
+            "include_intro": bool(state.get("include_intro", True)),
             "include_credits": bool(state.get("include_credits", True)),
+            "include_outro": bool(state.get("include_outro", True)),
             "portrait_background": state.get("portrait_background", "blur"),
             "landscape_fit": state.get("landscape_fit", configured_fit),
             "caption_style": state.get("caption_style", "cinema"),
@@ -2181,8 +2185,10 @@ class CreatorApp:
                     config_path=folder / "creator_render_config.yaml",
                     tts_config_path=self.config_path,
                     profile=profile, music_path=state.get("music_path") or None,
+                    include_intro=state.get("include_intro", True),
                     credits_path=folder / "credits.yaml" if state.get("include_credits", True) else None,
                     include_credits=state.get("include_credits", True),
+                    include_outro=state.get("include_outro", True),
                     force=True, progress_callback=update,
                 )
                 path = Path(result["output"])

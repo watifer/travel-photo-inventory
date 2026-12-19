@@ -101,7 +101,9 @@ class RenderConfig:
     narration_mode: str = "subtitles"
     voice_id: str = "bodi"
     voice_speed: str = "normal"
+    include_intro: bool = True
     include_credits: bool = True
+    include_outro: bool = True
     threads: int = 0
     parallel_batches: int = 0
     video_encoder: str = "libx264"
@@ -436,7 +438,9 @@ def load_render_config(
     video_encoder = _config_text(section, "video_encoder", "libx264") or "libx264"
     if video_encoder not in {"libx264", "h264_qsv", "auto"}:
         raise RenderError("render.video_encoder musi mieć wartość `libx264`, `h264_qsv` albo `auto`.")
+    include_intro = _config_bool(section, "include_intro", True)
     include_credits = _config_bool(section, "include_credits", True)
+    include_outro = _config_bool(section, "include_outro", True)
     config = RenderConfig(
         portrait_background=portrait_background,
         landscape_fit=landscape_fit,
@@ -477,7 +481,9 @@ def load_render_config(
         narration_mode=narration_mode,
         voice_id=voice_id,
         voice_speed=voice_speed,
+        include_intro=include_intro,
         include_credits=include_credits,
+        include_outro=include_outro,
         threads=threads,
         parallel_batches=parallel_batches,
         video_encoder=video_encoder,
@@ -1305,23 +1311,27 @@ def build_timeline_plan(
         transition_frames = min(requested_transition_frames, max_safe_transition)
     else:
         transition_frames = requested_transition_frames
-    specs: list[tuple[str, str, int, RenderScene | None]] = [
-        ("INTRO", "intro", _round_frames(config.intro_duration_s, profile.fps), None),
-        ("CZARNA KŁADKA OTWARCIA", "opening_black", transition_frames, None),
-    ]
+    specs: list[tuple[str, str, int, RenderScene | None]] = []
+    if config.include_intro:
+        specs.extend([
+            ("INTRO", "intro", _round_frames(config.intro_duration_s, profile.fps), None),
+            ("CZARNA KŁADKA OTWARCIA", "opening_black", transition_frames, None),
+        ])
     specs.extend(
         (f"{'PLANSZA' if scene.scene_type == 'title_card' else f'SCENA {scene.scene_order}'} · {scene.photo_id or 'pauza'}", "scene", max(_round_frames(scene.duration_s, profile.fps), transition_frames + 1) if scene.scene_type == "title_card" else _round_frames(scene.duration_s, profile.fps), scene)
         for scene in scenes
     )
-    pre_credits_frames = max(_round_frames(config.pre_credits_black_s, profile.fps), transition_frames)
-    specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
+    if config.include_credits or config.include_outro:
+        pre_credits_frames = max(_round_frames(config.pre_credits_black_s, profile.fps), transition_frames)
+        specs.append(("WYGASZENIE DO CZERNI + PAUZA", "pre_credits_black", pre_credits_frames, None))
     if config.include_credits:
         specs.append(("NAPISY KOŃCOWE", "credits", _round_frames(credits_duration_s, profile.fps), None))
-    # The incoming xfade uses the first transition window of this clip. Add that
-    # overlap before the full outro exposure so THE END stays fully readable for
-    # the configured outro duration after the transition has completed.
-    end_exposure_frames = _round_frames(config.outro_duration_s, profile.fps)
-    specs.append(("THE END", "end", end_exposure_frames + transition_frames, None))
+    if config.include_outro:
+        # The incoming xfade uses the first transition window of this clip. Add that
+        # overlap before the full outro exposure so THE END stays fully readable for
+        # the configured outro duration after the transition has completed.
+        end_exposure_frames = _round_frames(config.outro_duration_s, profile.fps)
+        specs.append(("THE END", "end", end_exposure_frames + transition_frames, None))
     if any(
         duration_frames <= transition_frames and kind not in {"opening_black", "pre_credits_black"}
         for _label, kind, duration_frames, _scene in specs
@@ -2787,7 +2797,9 @@ def run_render(
     profile: str = "draft",
     music_path: str | os.PathLike[str] | None = None,
     credits_path: str | os.PathLike[str] | None = None,
+    include_intro: bool | None = None,
     include_credits: bool | None = None,
+    include_outro: bool | None = None,
     output_path: str | os.PathLike[str] | None = None,
     limit: int | None = None,
     dry_run: bool = False,
@@ -2802,10 +2814,18 @@ def run_render(
     slug = _safe_project_id(project_id)
     ffmpeg, ffprobe = _require_binaries()
     config, profiles, config_dir = load_render_config(config_path, tts_config_path=tts_config_path)
+    if include_intro is not None and not isinstance(include_intro, bool):
+        raise RenderError("include_intro musi mieć wartość logiczną.")
+    if include_intro is not None:
+        config = replace(config, include_intro=include_intro)
     if include_credits is not None and not isinstance(include_credits, bool):
         raise RenderError("include_credits musi mieć wartość logiczną.")
     if include_credits is not None:
         config = replace(config, include_credits=include_credits)
+    if include_outro is not None and not isinstance(include_outro, bool):
+        raise RenderError("include_outro musi mieć wartość logiczną.")
+    if include_outro is not None:
+        config = replace(config, include_outro=include_outro)
     if profile not in profiles:
         raise RenderError("--profile musi mieć wartość `draft` albo `final`.")
     render_profile = profiles[profile]
@@ -3291,9 +3311,11 @@ def build_render_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=("draft", "final"), default="draft")
     parser.add_argument("--music", help="Plik MP3/WAV/M4A/AAC/FLAC albo katalog z utworami.")
     parser.add_argument("--credits", help="Lokalny plik credits YAML lub Markdown.")
+    parser.add_argument("--no-intro", action="store_true", help="Pomiń planszę początkową (INTRO).")
     parser.add_argument("--no-credits", action="store_true", help="Pomiń segment napisów końcowych.")
+    parser.add_argument("--no-outro", action="store_true", help="Pomiń planszę końcową (THE END).")
     parser.add_argument("--output", help="Docelowy plik MP4; domyślnie output_<profile>.mp4 w katalogu projektu.")
-    parser.add_argument("--limit", type=int, help="Renderuj pierwsze N scen (intro, napisy końcowe i THE END pozostają).")
+    parser.add_argument("--limit", type=int, help="Renderuj pierwsze N scen (z uwzględnieniem flag --no-intro, --no-credits i --no-outro).")
     parser.add_argument("--dry-run", action="store_true", help="Sprawdza wejścia, narzędzia i oś czasu bez kodowania MP4.")
     parser.add_argument("--force", action="store_true", help="Pozwala zastąpić istniejący plik MP4.")
     return parser
@@ -3309,7 +3331,9 @@ def render_main(argv: list[str]) -> int:
             profile=args.profile,
             music_path=args.music,
             credits_path=args.credits,
+            include_intro=False if args.no_intro else None,
             include_credits=False if args.no_credits else None,
+            include_outro=False if args.no_outro else None,
             output_path=args.output,
             limit=args.limit,
             dry_run=args.dry_run,
