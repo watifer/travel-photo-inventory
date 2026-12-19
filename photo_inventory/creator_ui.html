@@ -4610,7 +4610,26 @@
           li.className = "merge-row";
           const text = document.createElement("div");
           text.className = "merge-row-text";
-          text.textContent = `${index + 1}. ${mergeItemLabel(entry.item)}`;
+          const title = document.createElement("div");
+          title.className = "project-title";
+          title.textContent = `${index + 1}. ${mergeItemLabel(entry.item)}`;
+          const meta = document.createElement("div");
+          meta.className = "muted merge-meta";
+          const item = entry.item;
+          const parts = [];
+          if (item.project_id && item.project_id !== item.project_title) {
+            const id = document.createElement("span");
+            id.className = "merge-id";
+            id.textContent = item.project_id;
+            parts.push(id);
+          }
+          const rendered = formatDateTime(item.mtime);
+          if (rendered) parts.push(document.createTextNode(`Wyrenderowano ${rendered}`));
+          parts.forEach((part, partIndex) => {
+            if (partIndex > 0) meta.append(document.createTextNode(" · "));
+            meta.append(part);
+          });
+          text.append(title, meta);
           const actions = document.createElement("div");
           actions.className = "merge-actions";
           const make = (label, title, onclick, disabled = false) => {
