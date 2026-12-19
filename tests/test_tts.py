@@ -17,6 +17,7 @@ from photo_inventory.tts import (
     TTSError,
     TTSConfig,
     _cache_paths,
+    _tts_contents,
     _valid_wav,
     _write_wav_atomic,
     cache_key,
@@ -192,10 +193,8 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(config.voices["cruz"]["gemini_voice"], "Cruz")
         self.assertEqual(config.voices["neno"]["gemini_voice"], "Neno")
         self.assertEqual(config.voices["mako"]["gemini_voice"], "Mako")
-        self.assertIn("dokumentalnego", config.voices["bodi"]["style_prompt"])
-        self.assertEqual(config.voices["cruz"]["style_prompt"], "")
-        self.assertEqual(config.voices["neno"]["style_prompt"], "")
-        self.assertIn("przymrużeniem oka", config.voices["mako"]["style_prompt"])
+        for voice_id in ("bodi", "cruz", "neno", "mako"):
+            self.assertEqual(config.voices[voice_id]["style_prompt"], "", f"{voice_id} defaults to no style instruction")
         self.assertEqual(config.default_voice_id(), "bodi")
         self.assertEqual(config.speeds["slow"]["factor"], 0.9)
         self.assertEqual(config.speeds["normal"]["factor"], 1.0)
@@ -434,6 +433,53 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(
             models.requests[1]["contents"], "Cześć w drodze!",
             "raw voices send exactly the normalized text",
+        )
+
+    def test_default_voices_send_only_clean_narration_to_gemini(self):
+        class RecordingModels:
+            def __init__(self):
+                self.requests = []
+            def generate_content(self, **kwargs):
+                self.requests.append(kwargs)
+                part = SimpleNamespace(inline_data=SimpleNamespace(data=bytes((1, 0)), mime_type="audio/L16;rate=24000"))
+                return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))])
+        models = RecordingModels()
+        backend = object.__new__(GeminiTTSBackend)
+        backend.client = SimpleNamespace(models=models)
+        backend.max_retries = 0
+        backend.retry_initial_delay_s = 0.01
+        backend.retry_max_delay_s = 0.1
+        backend.progress_callback = None
+        backend.rate_limiter = RequestRateLimiter(clock=lambda: 0.0, sleep=lambda _delay: None)
+        backend.max_requests_per_minute = 0
+        defaults = load_tts_config("/does/not/exist/config.yaml")
+        with patch("photo_inventory.tts.call_with_retry", side_effect=lambda operation, **_kwargs: operation()):
+            for voice_id in ("bodi", "mako"):
+                voice = defaults.voices[voice_id]
+                backend.generate_audio(
+                    model="tts-test", gemini_voice=voice["gemini_voice"],
+                    text="  Ruszamy   \n dalej. ", style_prompt=voice["style_prompt"],
+                )
+        self.assertEqual(
+            [request["contents"] for request in models.requests],
+            ["Ruszamy dalej.", "Ruszamy dalej."],
+            "an empty default style adds no prefix, separator or blank line",
+        )
+
+    def test_explicit_user_style_prompt_still_prefixes_the_narration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            path.write_text(
+                'tts:\n  voices:\n    bodi:\n      label: "Bodi"\n      gemini_voice: Bodi\n'
+                '      style_prompt: "Czytaj spokojnie:"\n',
+                encoding="utf-8",
+            )
+            config = load_tts_config(path)
+        style = config.voices["bodi"]["style_prompt"]
+        self.assertEqual(style, "Czytaj spokojnie:")
+        self.assertEqual(
+            _tts_contents("  Ruszamy   dalej. ", style), "Czytaj spokojnie:\n\nRuszamy dalej.",
+            "a style the user configured is still sent before the narration",
         )
 
     def test_cache_key_changes_with_style_prompt_and_keeps_legacy_payload(self):

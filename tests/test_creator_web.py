@@ -648,7 +648,7 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (1, 2, 24000))
             self.assertGreater(audio.getnframes(), 0)
         self.assertEqual(backend.generate_audio.call_args.kwargs["gemini_voice"], "Mako")
-        self.assertIn("przymrużeniem oka", backend.generate_audio.call_args.kwargs["style_prompt"])
+        self.assertEqual(backend.generate_audio.call_args.kwargs["style_prompt"], "", "the built-in Mako preset sends no style instruction")
         status_again, _content_type, _body = self.request("/api/tts/preview", data={"voice_id": "mako", "voice_speed": "normal"})
         self.assertEqual(status_again, 200)
         backend.generate_audio.assert_called_once()

@@ -1179,7 +1179,7 @@ class RendererTests(unittest.TestCase):
             )
         self.assertEqual(len(backend.calls), 2)
         self.assertEqual(backend.calls[0][1], "Bodi")
-        self.assertIn("narratora filmu dokumentalnego", backend.calls[0][3], "the Bodi style_prompt reaches Gemini")
+        self.assertEqual(backend.calls[0][3], "", "the built-in Bodi preset sends clean narration without a style prefix")
         self.assertEqual(len(commands), 2, "Video encode then exactly one final audio mix")
         self.assertIn("-an", commands[0])
         self.assertIn("-filter_complex_script", commands[1])
