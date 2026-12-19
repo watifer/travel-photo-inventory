@@ -31,6 +31,7 @@ from photo_inventory.creator_web import (
     _send_download_response,
     create_server,
 )
+from photo_inventory import merge
 from photo_inventory.creator_alternatives import query_terms, rank_alternatives
 from photo_inventory.project_scan import _VideoTimeCandidate, project_dir_for
 
@@ -2352,6 +2353,336 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("renderIncludeOutro", page)
         self.assertIn("Plansza początkowa (Intro)", page)
         self.assertIn("Plansza THE END", page)
+
+
+class CreatorMergeHttpTests(unittest.TestCase):
+    """HTTP-level tests for "Połącz filmy": sources, start validation and merged-file safety."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.app = CreatorApp(self.root)
+        self.projects = self.app.project_root
+        self.make_project("oman-cz1", "Oman — część 1", ["output_final.mp4"])
+        self.make_project("oman-cz2", "Oman — część 2", ["output_draft.mp4", "output_final.mp4"])
+        self.make_project("bez-filmu", "Bez filmu", [])
+        self.server = create_server(self.app, "127.0.0.1", 0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.token = self.server.creator_token
+        self.merged = self.app.data_root / "merged_movies"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.temp.cleanup()
+
+    def make_project(self, slug, title, outputs):
+        folder = self.projects / slug
+        folder.mkdir(parents=True)
+        (folder / "storyboard.json").write_text(json.dumps({"title": title, "scenes": []}), encoding="utf-8")
+        for name in outputs:
+            (folder / name).write_bytes(b"fake-mp4-" + name.encode())
+        return folder
+
+    def request(self, path, *, data=None, token=None, method=None, headers=None):
+        body = json.dumps(data).encode() if data is not None else None
+        request = Request(self.base + path, data=body, method=method or ("POST" if data is not None else "GET"))
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        request.add_header("X-Creator-Token", self.token if token is None else token)
+        for key, value in (headers or {}).items():
+            request.add_header(key, value)
+        try:
+            with urlopen(request, timeout=4) as response:
+                return response.status, dict(response.headers), response.read()
+        except HTTPError as exc:
+            try:
+                return exc.code, dict(exc.headers), exc.read()
+            finally:
+                exc.close()
+
+    def json_request(self, path, **kwargs):
+        status, _headers, body = self.request(path, **kwargs)
+        return status, json.loads(body or b"{}")
+
+    def fake_probe(self, *, width=1920, height=1080):
+        def probe(path, _ffprobe):
+            return merge.VideoInfo(
+                path=Path(path), size_bytes=Path(path).stat().st_size, duration_s=12.5, codec="h264",
+                width=width, height=height, fps=25.0, pix_fmt="yuv420p",
+                audio=merge.AudioInfo("aac", 48000, 2),
+            )
+        return probe
+
+    def wait_job(self, job_id):
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            job = self.app.job(job_id)
+            if job["status"] in {"done", "error"}:
+                return job
+            time.sleep(0.01)
+        self.fail("Background merge did not finish")
+
+    def test_sources_list_rendered_mp4_and_skip_projects_without_output(self):
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", return_value=("ffmpeg", "ffprobe")), \
+                patch("photo_inventory.merge.probe_video", side_effect=self.fake_probe(width=2560, height=1440)):
+            status, data = self.json_request("/api/merge/sources")
+        self.assertEqual(status, 200)
+        ids = sorted((item["project_id"], item["variant"]) for item in data["sources"])
+        self.assertEqual(ids, [("oman-cz1", "final"), ("oman-cz2", "draft"), ("oman-cz2", "final")])
+        self.assertNotIn("bez-filmu", {item["project_id"] for item in data["sources"]})
+        first = next(item for item in data["sources"] if item["project_id"] == "oman-cz1")
+        self.assertEqual(first["project_title"], "Oman — część 1")
+        self.assertEqual(first["resolution"], "1440p")
+        self.assertEqual(first["duration_s"], 12.5)
+        self.assertTrue(first["has_audio"])
+        self.assertIn("size_mb", first)
+        self.assertTrue(first["mtime"])
+        self.assertEqual(data["merged"], [])
+        self.assertTrue(data["ffmpeg_available"])
+
+    def test_sources_degrade_gracefully_without_ffprobe(self):
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", side_effect=merge.MergeError("brak")):
+            status, data = self.json_request("/api/merge/sources")
+        self.assertEqual(status, 200)
+        self.assertFalse(data["ffmpeg_available"])
+        self.assertTrue(data["warnings"])
+        self.assertEqual(len(data["sources"]), 3)
+        self.assertIsNone(data["sources"][0]["resolution"])
+
+    def test_start_rejects_invalid_requests_with_clear_errors(self):
+        cases = {
+            "pojedyncze źródło": {"sources": [{"project_id": "oman-cz1", "variant": "final"}], "output_name": "x"},
+            "brak listy": {"output_name": "x"},
+            "zła jakość": {"sources": [{"project_id": "oman-cz1", "variant": "ultra"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "x"},
+            "traversal w project_id": {"sources": [{"project_id": "../oman-cz1", "variant": "final"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "x"},
+            "brak filmu w projekcie": {"sources": [{"project_id": "bez-filmu", "variant": "final"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "x"},
+            "traversal w nazwie": {"sources": [{"project_id": "oman-cz1", "variant": "final"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "../evil"},
+        }
+        for label, payload in cases.items():
+            with self.subTest(label):
+                status, data = self.json_request("/api/merge/start", data=payload)
+                self.assertEqual(status, 400, data)
+                self.assertTrue(data["error"])
+        self.assertFalse(self.merged.exists() and any(self.merged.iterdir()))
+
+    def test_start_refuses_existing_output_file_with_polish_message(self):
+        self.merged.mkdir(parents=True)
+        (self.merged / "Oman-calosc.mp4").write_bytes(b"old")
+        payload = {"sources": [{"project_id": "oman-cz1", "variant": "final"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "Oman-calosc"}
+        status, data = self.json_request("/api/merge/start", data=payload)
+        self.assertEqual(status, 400)
+        self.assertIn("Plik `Oman-calosc.mp4` już istnieje. Wybierz inną nazwę lub usuń poprzedni.", data["error"])
+        self.assertEqual((self.merged / "Oman-calosc.mp4").read_bytes(), b"old")
+
+    def test_start_allows_repeated_parts_and_runs_background_job(self):
+        def fake_merge(parts, output_path, *, ffmpeg, ffprobe):
+            self.assertEqual([label.split(" (")[0] for label, _info in parts], ["Część 1", "Część 2", "Część 3"])
+            self.assertIn("oman-cz1", parts[0][0])
+            self.assertIn("oman-cz1", parts[2][0])
+            output_path.write_bytes(b"merged")
+            return merge.MergeResult(output_path=output_path, size_bytes=6, duration_s=37.5, part_count=len(parts), ffmpeg_stderr="")
+
+        payload = {
+            "sources": [
+                {"project_id": "oman-cz1", "variant": "final"},
+                {"project_id": "oman-cz2", "variant": "draft"},
+                {"project_id": "oman-cz1", "variant": "final"},
+            ],
+            "output_name": "Oman-calosc",
+        }
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", return_value=("ffmpeg", "ffprobe")), \
+                patch("photo_inventory.merge.probe_video", side_effect=self.fake_probe()), \
+                patch("photo_inventory.merge.merge_videos", side_effect=fake_merge):
+            status, data = self.json_request("/api/merge/start", data=payload)
+            self.assertEqual(status, 200, data)
+            job = self.wait_job(data["job_id"])
+        self.assertEqual(job["status"], "done", job.get("error"))
+        self.assertEqual(job["result"]["output_name"], "Oman-calosc.mp4")
+        self.assertEqual(job["result"]["part_count"], 3)
+        self.assertTrue((self.merged / "Oman-calosc.mp4").is_file())
+        # Merged files live beside the projects, never inside the projects directory.
+        self.assertFalse((self.projects / "Oman-calosc.mp4").exists())
+
+    def test_start_is_blocked_while_a_source_project_is_busy(self):
+        self.app.active_project_jobs["oman-cz2"] = "some-render-job"
+        payload = {"sources": [{"project_id": "oman-cz1", "variant": "final"}, {"project_id": "oman-cz2", "variant": "final"}], "output_name": "Busy"}
+        status, data = self.json_request("/api/merge/start", data=payload)
+        self.assertEqual(status, 409)
+        self.assertIn("Trwa", data["error"])
+        self.assertFalse((self.merged / "Busy.mp4").exists())
+        self.app.active_project_jobs.pop("oman-cz2")
+
+    def test_merged_file_open_download_and_delete_are_confined(self):
+        self.merged.mkdir(parents=True)
+        (self.merged / "ok.mp4").write_bytes(b"merged-content")
+        outside = self.root / "secret.mp4"
+        outside.write_bytes(b"do-not-touch")
+
+        status, headers, body = self.request("/api/merge/files/ok.mp4/download")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"merged-content")
+        self.assertIn("ok.mp4", headers.get("Content-Disposition", ""))
+
+        # Encoded traversal and symlinks are refused.
+        status, _headers, _body = self.request("/api/merge/files/%2e%2e/download")
+        self.assertEqual(status, 400)
+        status, _data = self.json_request("/api/merge/files/..%2Fsecret.mp4/delete", data={})
+        self.assertIn(status, (400, 404))
+        self.assertTrue(outside.exists())
+
+        # Missing or non-mp4 names are rejected too.
+        status, _data = self.json_request("/api/merge/files/missing.mp4/delete", data={})
+        self.assertEqual(status, 400)
+        (self.merged / "notes.txt").write_text("x", encoding="utf-8")
+        status, _data = self.json_request("/api/merge/files/notes.txt/delete", data={})
+        self.assertEqual(status, 400)
+        self.assertTrue((self.merged / "notes.txt").exists())
+
+        # Never launch a real viewer: patch both the POSIX and the Windows opener.
+        with patch("photo_inventory.creator_web.subprocess.Popen") as popen, \
+                patch("photo_inventory.creator_web.os.startfile", create=True) as startfile:
+            status, data = self.json_request("/api/merge/files/ok.mp4/open", data={})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(popen.called or startfile.called)
+        called = popen.call_args[0][0] if popen.called else startfile.call_args[0][0]
+        self.assertIn(str((self.merged / "ok.mp4").resolve()), " ".join(called) if isinstance(called, list) else called)
+
+        status, data = self.json_request("/api/merge/files/ok.mp4/delete", data={})
+        self.assertEqual(status, 200)
+        self.assertFalse((self.merged / "ok.mp4").exists())
+        self.assertTrue(outside.exists())
+
+    def test_symlinks_inside_merged_folder_are_refused(self):
+        self.merged.mkdir(parents=True)
+        outside = self.root / "secret.mp4"
+        outside.write_bytes(b"do-not-touch")
+        try:
+            (self.merged / "link.mp4").symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            # Windows needs developer mode or the SeCreateSymbolicLink privilege.
+            self.skipTest(f"System nie pozwala tworzyć symlinków: {exc}")
+        status, _headers, _body = self.request("/api/merge/files/link.mp4/download")
+        self.assertEqual(status, 400)
+        status, _data = self.json_request("/api/merge/files/link.mp4/open", data={})
+        self.assertEqual(status, 400)
+        status, _data = self.json_request("/api/merge/files/link.mp4/delete", data={})
+        self.assertEqual(status, 400)
+        self.assertTrue(outside.exists())
+        self.assertTrue((self.merged / "link.mp4").is_symlink())
+
+    def test_merged_file_endpoints_require_the_creator_token(self):
+        self.merged.mkdir(parents=True)
+        (self.merged / "ok.mp4").write_bytes(b"x")
+        status, _headers, _body = self.request("/api/merge/files/ok.mp4/download", token="wrong")
+        self.assertEqual(status, 403)
+        status, _data = self.json_request("/api/merge/files/ok.mp4/delete", data={}, token="wrong")
+        self.assertEqual(status, 403)
+        self.assertTrue((self.merged / "ok.mp4").exists())
+
+    def test_merged_movies_listed_separately_from_projects(self):
+        self.merged.mkdir(parents=True)
+        (self.merged / "Oman-calosc.mp4").write_bytes(b"merged")
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", return_value=("ffmpeg", "ffprobe")), \
+                patch("photo_inventory.merge.probe_video", side_effect=self.fake_probe()):
+            status, data = self.json_request("/api/merge/sources")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["file_name"] for item in data["merged"]], ["Oman-calosc.mp4"])
+        self.assertEqual(data["merged"][0]["resolution"], "1080p")
+
+    @staticmethod
+    def header(headers, name):
+        lowered = {key.casefold(): value for key, value in headers.items()}
+        return lowered.get(name.casefold())
+
+    def test_sources_are_sorted_newest_first_with_deterministic_ties(self):
+        newest = 1_800_000_000
+        cz1_final = self.projects / "oman-cz1" / "output_final.mp4"
+        cz2_draft = self.projects / "oman-cz2" / "output_draft.mp4"
+        cz2_final = self.projects / "oman-cz2" / "output_final.mp4"
+        os.utime(cz1_final, (newest - 200, newest - 200))
+        os.utime(cz2_draft, (newest - 200, newest - 200))  # same mtime as cz1 -> tie
+        os.utime(cz2_final, (newest - 50, newest - 50))
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", side_effect=merge.MergeError("brak")):
+            _status, first = self.json_request("/api/merge/sources")
+            _status, second = self.json_request("/api/merge/sources")
+        order = [(item["project_id"], item["variant"]) for item in first["sources"]]
+        # Newest first; equal mtimes are ordered by project_id, then variant (ascending).
+        self.assertEqual(order, [("oman-cz2", "final"), ("oman-cz1", "final"), ("oman-cz2", "draft")])
+        self.assertEqual(order, [(item["project_id"], item["variant"]) for item in second["sources"]])
+        mtimes = [item["mtime"] for item in first["sources"]]
+        self.assertEqual(mtimes, sorted(mtimes, reverse=True))
+
+    def test_merged_files_are_sorted_newest_first(self):
+        self.merged.mkdir(parents=True)
+        base = 1_800_000_000
+        for name, when in [("a.mp4", base - 10), ("b.mp4", base), ("c.mp4", base - 10)]:
+            path = self.merged / name
+            path.write_bytes(b"merged")
+            os.utime(path, (when, when))
+        with patch("photo_inventory.merge.require_ffmpeg_binaries", side_effect=merge.MergeError("brak")):
+            _status, data = self.json_request("/api/merge/sources")
+        self.assertEqual([item["file_name"] for item in data["merged"]], ["b.mp4", "a.mp4", "c.mp4"])
+        self.assertTrue(all(item["mtime"] for item in data["merged"]))
+
+    def test_preview_serves_full_file_and_range_requests(self):
+        content = bytes(range(256)) * 4  # 1024 bytes
+        (self.projects / "oman-cz1" / "output_final.mp4").write_bytes(content)
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, content)
+        self.assertEqual(self.header(headers, "Content-Type"), "video/mp4")
+        self.assertEqual(self.header(headers, "Accept-Ranges"), "bytes")
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=100-199"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, content[100:200])
+        self.assertEqual(self.header(headers, "Content-Range"), "bytes 100-199/1024")
+        self.assertEqual(self.header(headers, "Content-Length"), "100")
+
+        status, headers, body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=-10"})
+        self.assertEqual(status, 206)
+        self.assertEqual(body, content[-10:])
+
+        status, headers, _body = self.request("/api/merge/preview/oman-cz1/final", headers={"Range": "bytes=5000-"})
+        self.assertEqual(status, 416)
+        self.assertEqual(self.header(headers, "Content-Range"), "bytes */1024")
+
+    def test_preview_rejects_invalid_ids_variants_and_traversal(self):
+        (self.projects / "oman-cz1" / "output_final.mp4").write_bytes(b"x" * 10)
+        cases = {
+            "nieznana jakość": "/api/merge/preview/oman-cz1/ultra",
+            "wariant jako ścieżka": "/api/merge/preview/oman-cz1/..",
+            "traversal w project_id": "/api/merge/preview/%2e%2e/final",
+            "znak niedozwolony w project_id": "/api/merge/preview/C%3Aevil/final",
+            "projekt bez MP4": "/api/merge/preview/bez-filmu/final",
+            "nieistniejący projekt": "/api/merge/preview/nie-ma-takiego/final",
+        }
+        for label, path in cases.items():
+            with self.subTest(label):
+                status, _headers, _body = self.request(path)
+                self.assertEqual(status, 400)
+        status, _headers, _body = self.request("/api/merge/preview/oman-cz1%2F..%2Foman-cz1/final")
+        self.assertIn(status, (400, 404))
+        status, _headers, _body = self.request("/api/merge/preview/oman-cz1/final", token="wrong")
+        self.assertEqual(status, 403)
+
+    def test_preview_refuses_symlinked_rendered_file(self):
+        outside = self.root / "outside.mp4"
+        outside.write_bytes(b"secret")
+        target = self.projects / "oman-cz2" / "output_draft.mp4"
+        target.unlink()
+        try:
+            target.symlink_to(outside)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"System nie pozwala tworzyć symlinków: {exc}")
+        status, _headers, body = self.request("/api/merge/preview/oman-cz2/draft")
+        self.assertEqual(status, 400)
+        self.assertNotIn(b"secret", body)
 
 
 if __name__ == "__main__":
