@@ -656,16 +656,16 @@ class CreatorWebTests(unittest.TestCase):
     def test_legacy_voice_id_from_saved_state_falls_back_to_configured_default(self):
         state_path = self.project / "creator_state.json"
         document = json.loads(state_path.read_text(encoding="utf-8"))
-        document["state"]["voice_id"] = "marek"
+        document["state"]["voice_id"] = "piotr"
         document["state"]["voice_speed"] = "fast"
         state_path.write_text(json.dumps(document), encoding="utf-8")
         state = self.app._state(self.project)
-        self.assertEqual(state["voice_id"], "bodi", "old marek/piotr ids migrate smoothly to the new default")
+        self.assertEqual(state["voice_id"], "bodi", "old piotr id migrates smoothly to the new default")
         self.assertEqual(state["voice_speed"], "fast")
         summary = self.app.project(self.project_id)
         self.assertEqual(summary["default_voice_id"], "bodi")
         self.assertEqual(
-            [voice["id"] for voice in summary["tts_voices"]], ["bodi", "cruz", "neno", "mako"],
+            [voice["id"] for voice in summary["tts_voices"]], ["bodi", "cruz", "neno", "mako", "marek", "zofia"],
         )
         self.assertEqual(summary["state"]["voice_id"], "bodi")
         saved = self.app.save_project_state(self.project_id, {"notes": "Bez zmiany głosu."})

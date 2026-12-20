@@ -1135,7 +1135,7 @@ class RendererTests(unittest.TestCase):
             "an omitted render.voice_id uses the first configured TTS voice",
         )
         legacy = self.root / "legacy-voice.yaml"
-        legacy.write_text("render:\n  narration_mode: voiceover\n  voice_id: marek\n", encoding="utf-8")
+        legacy.write_text("render:\n  narration_mode: voiceover\n  voice_id: nieistniejacy\n", encoding="utf-8")
         with self.assertRaisesRegex(RenderError, "tts.voices"):
             load_render_config(legacy)
         # The Creator writes project render files without a `tts` section, so the
