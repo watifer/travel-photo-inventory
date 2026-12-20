@@ -47,13 +47,19 @@ class TTSError(ValueError):
 
 
 class RequestRateLimiter:
-    """Space request starts evenly; clock and sleep are injectable for tests."""
+    """Shared pacing for every worker thread, with a cooldown after HTTP 429.
+
+    `wait()` reserves the next start slot under one lock, so threads queue up
+    instead of bursting. `backoff()` moves every thread's next start later, so a
+    429 slows the whole pool, not only the thread that received it.
+    """
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep):
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
-        self._last_request_at: float | None = None
+        self._next_allowed: float | None = None
+        self._cooldown_until: float | None = None
 
     def wait(self, requests_per_minute: float) -> None:
         if (
@@ -63,19 +69,40 @@ class RequestRateLimiter:
             or requests_per_minute < 0
         ):
             raise ValueError("requests_per_minute must be a finite number >= 0")
-        if requests_per_minute == 0:
-            return
-        interval = 60.0 / float(requests_per_minute)
         with self._lock:
             now = self._clock()
-            allowed_at = now if self._last_request_at is None else max(now, self._last_request_at + interval)
-            self._last_request_at = allowed_at
+            if requests_per_minute == 0:
+                # Pacing is off, but a 429 cooldown still applies to every thread.
+                allowed_at = now if self._cooldown_until is None else max(now, self._cooldown_until)
+            else:
+                interval = 60.0 / float(requests_per_minute)
+                allowed_at = now if self._next_allowed is None else max(now, self._next_allowed)
+                self._next_allowed = allowed_at + interval
         delay = allowed_at - now
         if delay > 0:
             self._sleep(delay)
 
+    def backoff(self, delay_s: float) -> None:
+        """Move the shared next start to at least now + delay_s; never shorten a longer pause."""
+        if (
+            isinstance(delay_s, bool)
+            or not isinstance(delay_s, (int, float))
+            or not math.isfinite(float(delay_s))
+            or delay_s < 0
+        ):
+            raise ValueError("delay_s must be a finite number >= 0")
+        with self._lock:
+            until = self._clock() + float(delay_s)
+            self._cooldown_until = until if self._cooldown_until is None else max(self._cooldown_until, until)
+            self._next_allowed = until if self._next_allowed is None else max(self._next_allowed, until)
+
 
 _DEFAULT_TTS_RATE_LIMITER = RequestRateLimiter()
+
+
+def shared_rate_limiter() -> RequestRateLimiter:
+    """Process-wide limiter: the API quota is per key, so all renders in this process share one pace."""
+    return _DEFAULT_TTS_RATE_LIMITER
 DEFAULT_TAIL_MARGIN_S = 1.50
 
 
@@ -99,6 +126,7 @@ class TTSConfig:
     sample_rate: int = DEFAULT_SAMPLE_RATE
     max_retries: int = 5
     max_requests_per_minute: float = 9.0
+    max_workers: int = 1
     retry_initial_delay_s: float = 0.5
     retry_max_delay_s: float = 4.0
 
@@ -233,6 +261,7 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
         sample_rate=integer("sample_rate", DEFAULT_SAMPLE_RATE, 8000, 96000),
         max_retries=integer("max_retries", 5, 0, 10),
         max_requests_per_minute=float(max_requests_per_minute),
+        max_workers=integer("max_workers", 1, 1, 8),
         retry_initial_delay_s=number("retry_initial_delay_s", 0.5, 0.01, 30.0),
         retry_max_delay_s=number("retry_max_delay_s", 4.0, 0.01, 120.0),
     )
@@ -599,20 +628,32 @@ class GeminiTTSBackend:
             "response_modalities": ["AUDIO"],
             "speech_config": {"voice_config": {"prebuilt_voice_config": {"voice_name": gemini_voice}}},
         }
-        def retry_notice(status: int, retry_number: int, delay_s: float) -> None:
-            if status == 429 and self.progress_callback is not None:
-                self.progress_callback(
-                    f"Limit zapytań API — krótkie oczekiwanie przed ponowieniem lektora "
-                    f"({retry_number}/{self.max_retries})."
-                )
-            self.rate_limiter.wait(self.max_requests_per_minute)
+        attempts = 0
 
-        response = call_with_retry(
-            lambda: self.client.models.generate_content(
+        def attempt() -> Any:
+            nonlocal attempts
+            if attempts:
+                # Retries join the shared schedule, so they never burst past other threads' slots.
+                self.rate_limiter.wait(self.max_requests_per_minute)
+            attempts += 1
+            return self.client.models.generate_content(
                 model=model,
                 contents=_tts_contents(text, style_prompt),
                 config=generation_config,
-            ),
+            )
+
+        def retry_notice(status: int, retry_number: int, delay_s: float) -> None:
+            if status == 429:
+                if self.progress_callback is not None:
+                    self.progress_callback(
+                        f"Limit zapytań API — krótkie oczekiwanie przed ponowieniem lektora "
+                        f"({retry_number}/{self.max_retries})."
+                    )
+                # Shared cooldown: every worker thread pauses, not just this one.
+                self.rate_limiter.backoff(delay_s)
+
+        response = call_with_retry(
+            attempt,
             max_retries=self.max_retries,
             initial_delay_s=self.retry_initial_delay_s,
             max_delay_s=self.retry_max_delay_s,

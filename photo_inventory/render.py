@@ -2789,6 +2789,81 @@ def _resolve_video_encoder(requested: str, ffmpeg: str, stream: TextIO) -> str:
     return "libx264"
 
 
+def _prepare_voiceover_clips(
+    spoken_scenes: list[Any],
+    *,
+    tts_config: Any,
+    cache_dir: Path,
+    voice_id: str,
+    voice_speed: str,
+    backend: Any,
+    ffmpeg: str | None,
+    output_stream: TextIO,
+    progress_callback: Callable[[int, int, str], None] | None,
+) -> dict[int, Any]:
+    """Prepare one voiceover clip per spoken scene, sequentially or on a thread pool.
+
+    Clips are keyed by `scene_order`, so the result never depends on completion order.
+    Parallel workers share one rate limiter, so the API quota is paced across threads
+    and an HTTP 429 cools down the whole pool. The first failure cancels queued scenes.
+    """
+    from .tts import TTSError, prepare_tts_clip, shared_rate_limiter
+
+    total = len(spoken_scenes)
+    workers = min(int(tts_config.max_workers), total)
+    clips: dict[int, Any] = {}
+    # RLock: the completion counter is updated under the same lock that guards printing.
+    print_lock = threading.RLock()
+    progress = {"completed": 0}
+
+    def emit(message: str) -> None:
+        with print_lock:
+            print(message, file=output_stream, flush=True)
+            if progress_callback:
+                progress_callback(progress["completed"], total, message)
+
+    if workers <= 1:
+        for index, scene in enumerate(spoken_scenes, start=1):
+            progress["completed"] = index - 1
+            emit(f"Przygotowywanie lektora ({index}/{total})...")
+            clips[scene.scene_order] = prepare_tts_clip(
+                scene.caption, cache_dir=cache_dir, voice_id=voice_id, speed=voice_speed,
+                config=tts_config, backend=backend, ffmpeg_path=ffmpeg, progress_callback=emit,
+            )
+            progress["completed"] = index
+        return clips
+
+    limiter = shared_rate_limiter()
+    cancelled = threading.Event()
+
+    def prepare(scene: Any) -> Any:
+        if cancelled.is_set():
+            raise TTSError("Przygotowanie lektora anulowane po błędzie innego klipu.")
+        return prepare_tts_clip(
+            scene.caption, cache_dir=cache_dir, voice_id=voice_id, speed=voice_speed,
+            config=tts_config, backend=backend, ffmpeg_path=ffmpeg, progress_callback=emit,
+            rate_limiter=limiter,
+        )
+
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lektor-tts")
+    try:
+        futures = {executor.submit(prepare, scene): scene for scene in spoken_scenes}
+        for future in as_completed(futures):
+            error = future.exception()
+            if error is not None:
+                cancelled.set()
+                raise error
+            clips[futures[future].scene_order] = future.result()
+            with print_lock:
+                progress["completed"] += 1
+                emit(f"Przygotowywanie lektora ({progress['completed']}/{total})...")
+    finally:
+        cancelled.set()
+        # Queued scenes are dropped; scenes already running finish their current request.
+        executor.shutdown(wait=True, cancel_futures=True)
+    return clips
+
+
 def run_render(
     project_id: str,
     *,
@@ -2876,7 +2951,7 @@ def run_render(
         from .tts import is_spoken_scene
         spoken_scenes = [scene for scene in scenes if is_spoken_scene(scene)]
         if spoken_scenes:
-            from .tts import load_tts_config, preflight_tts_clip, prepare_tts_clip, project_cache_dir
+            from .tts import load_tts_config, preflight_tts_clip, project_cache_dir
             tts_config = load_tts_config(tts_config_path or config_path)
             cache_dir = project_cache_dir(folder)
             if not dry_run:
@@ -2895,24 +2970,18 @@ def run_render(
                     f"{len(spoken_scenes) - cached_before} do przygotowania.",
                     file=output_stream, flush=True,
                 )
-                for index, scene in enumerate(spoken_scenes, start=1):
-                    message = f"Przygotowywanie lektora ({index}/{len(spoken_scenes)})..."
-                    print(message, file=output_stream, flush=True)
-                    if progress_callback:
-                        progress_callback(index - 1, len(spoken_scenes), message)
-
-                    def report_tts_progress(detail: str) -> None:
-                        print(detail, file=output_stream, flush=True)
-                        if progress_callback:
-                            progress_callback(index - 1, len(spoken_scenes), detail)
-
-                    prepared = prepare_tts_clip(
-                        scene.caption, cache_dir=cache_dir, voice_id=config.voice_id,
-                        speed=config.voice_speed, config=tts_config, backend=tts_backend,
-                        ffmpeg_path=ffmpeg, progress_callback=report_tts_progress,
-                    )
-                    speech_clips[scene.scene_order] = prepared
-                    speech_durations[scene.scene_order] = prepared.duration_s
+                speech_clips.update(_prepare_voiceover_clips(
+                    spoken_scenes,
+                    tts_config=tts_config,
+                    cache_dir=cache_dir,
+                    voice_id=config.voice_id,
+                    voice_speed=config.voice_speed,
+                    backend=tts_backend,
+                    ffmpeg=ffmpeg,
+                    output_stream=output_stream,
+                    progress_callback=progress_callback,
+                ))
+                speech_durations.update({order: clip.duration_s for order, clip in speech_clips.items()})
                 voice_cached_count = sum(item.cached for item in speech_clips.values())
                 voice_generated_count = len(speech_clips) - voice_cached_count
             else:

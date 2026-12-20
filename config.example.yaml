@@ -70,7 +70,13 @@ storyboard_oversample_extra: 6
 # Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
 tts:
   model: gemini-2.5-flash-preview-tts
+  # Limit zapytań do API TTS (0 = wyłącz) i liczba równoległych wątków lektora.
+  # Wszystkie wątki dzielą jeden limit; po błędzie 429 wstrzymują się razem.
+  # Zestawy:
+  #   plan darmowy (domyślny): max_requests_per_minute: 9.0, max_workers: 1
+  #   plan płatny:             max_requests_per_minute: 60,  max_workers: 4
   max_requests_per_minute: 9.0 # 0 = wyłącz ograniczanie; Tier 1 zwykle 10 TTS RPM
+  max_workers: 1 # 1–8; 1 = sekwencyjnie, jak dotąd
   max_retries: 5
   # Dowolna liczba głosów: klucz (a-z, 0-9, -, _; maks. 32 znaki) jest ID
   # wybieranym w kreatorze i w `render.voice_id`, a `gemini_voice` to nazwa
