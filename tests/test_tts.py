@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import math
 import struct
+import sys
 import tempfile
 import unittest
 import wave
@@ -12,6 +13,8 @@ from unittest.mock import Mock, patch
 
 from photo_inventory.ai.client import AiError
 from photo_inventory.tts import (
+    VOICE_PRESETS,
+    EdgeTTSBackend,
     GeminiTTSBackend,
     RequestRateLimiter,
     TTSError,
@@ -30,6 +33,8 @@ from photo_inventory.tts import (
     preflight_tts_clip,
     prepare_tts_clip,
     trim_and_normalize,
+    voice_cache_key,
+    voice_provider,
 )
 
 
@@ -186,7 +191,7 @@ class TtsTests(unittest.TestCase):
         config = load_tts_config("/does/not/exist/config.yaml")
         self.assertEqual(config.model, "gemini-2.5-flash-preview-tts")
         self.assertEqual(
-            list(config.voices), ["bodi", "cruz", "neno", "mako"],
+            list(config.voices), ["bodi", "cruz", "neno", "mako", "marek", "zofia"],
             "the bundled default set is loaded dynamically from tts.voices",
         )
         self.assertEqual(config.voices["bodi"]["gemini_voice"], "Bodi")
@@ -626,6 +631,183 @@ class TtsParallelLimiterTests(unittest.TestCase):
         self.assertTrue(cached.cached)
         self.assertEqual(limiter.wait.call_count, 1, "cache hits return without touching the shared schedule")
         self.assertEqual(len(backend.calls), 1)
+
+
+class ConnectionClosedBeforeAudio(Exception):
+    """Stands in for edge_tts.exceptions.ConnectionClosedBeforeAudio (matched by class name)."""
+
+
+def fake_edge_module(outcomes: list):
+    """Build a fake `edge_tts` module. Each Communicate attempt consumes one outcome:
+    bytes -> one audio chunk, an exception instance -> raised from stream()."""
+    calls: list[tuple[str, str]] = []
+
+    class Communicate:
+        def __init__(self, text: str, voice: str, **_kwargs):
+            calls.append((text, voice))
+
+        async def stream(self):
+            outcome = outcomes[len(calls) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            yield {"type": "audio", "data": outcome}
+            yield {"type": "SentenceBoundary", "data": {"text": "x"}}
+
+    return SimpleNamespace(Communicate=Communicate), calls
+
+
+def fake_ffmpeg(command, **kwargs):
+    """Mock ffmpeg: writes a real 16-bit WAV to the output path (last argument)."""
+    Path(command[-1]).write_bytes(wav_bytes([0] * 1200 + [500] * 4800 + [0] * 1200))
+    return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+
+class EdgeTtsTests(unittest.TestCase):
+    def test_provider_defaults_to_gemini_and_rejects_unknown_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.yaml"
+            path.write_text(
+                'tts:\n  voices:\n    old:\n      label: "Stary"\n      gemini_voice: Cruz\n', encoding="utf-8",
+            )
+            self.assertEqual(load_tts_config(path).voices["old"]["provider"], "gemini")
+            path.write_text(
+                'tts:\n  voices:\n    x:\n      label: "X"\n      provider: azure\n      voice_name: pl-PL-MarekNeural\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(TTSError, "provider"):
+                load_tts_config(path)
+            path.write_text(
+                'tts:\n  voices:\n    x:\n      label: "X"\n      provider: edge\n', encoding="utf-8",
+            )
+            with self.assertRaisesRegex(TTSError, "voice_name"):
+                load_tts_config(path)
+
+    def test_builtin_catalog_contains_free_edge_voices_and_gemini_default(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "config.yaml"
+            path.write_text("tts: {}\n", encoding="utf-8")
+            voices = load_tts_config(path).voices
+        self.assertEqual(voices["marek"]["provider"], "edge")
+        self.assertEqual(voices["marek"]["voice_name"], "pl-PL-MarekNeural")
+        self.assertEqual(voices["zofia"]["voice_name"], "pl-PL-ZofiaNeural")
+        self.assertIn("Edge", voices["marek"]["label"])
+        self.assertEqual(voices["bodi"]["provider"], "gemini")
+        self.assertEqual(default_voice_id(voices), "bodi")
+
+    def test_cache_keys_keep_gemini_layout_and_separate_edge_voices(self):
+        gemini = {"label": "B", "provider": "gemini", "gemini_voice": "Bodi", "voice_name": "", "style_prompt": ""}
+        self.assertEqual(voice_cache_key("model-a", gemini, "Cześć."), cache_key("model-a", "Bodi", "Cześć."))
+        marek = VOICE_PRESETS["marek"]
+        zofia = VOICE_PRESETS["zofia"]
+        edge_key = voice_cache_key("model-a", marek, "Cześć.")
+        self.assertEqual(edge_key, voice_cache_key("model-b", marek, "Cześć."))  # Gemini model is irrelevant
+        self.assertNotEqual(edge_key, voice_cache_key("model-a", zofia, "Cześć."))
+        self.assertNotEqual(edge_key, cache_key("model-a", "Bodi", "Cześć."))
+        self.assertEqual(voice_provider(marek), "edge")
+        self.assertEqual(voice_provider({"gemini_voice": "Bodi"}), "gemini")
+
+    def test_edge_backend_converts_mp3_to_wav_and_returns_audio_wav(self):
+        module, calls = fake_edge_module([b"mp3-bytes"])
+        ffmpeg_runs = []
+
+        def run(command, **kwargs):
+            ffmpeg_runs.append((command, kwargs))
+            return fake_ffmpeg(command, **kwargs)
+
+        with patch.dict(sys.modules, {"edge_tts": module}), \
+                patch("photo_inventory.tts.subprocess.run", side_effect=run):
+            payload, mime = EdgeTTSBackend(ffmpeg_path="/mock/ffmpeg", sleep=lambda _s: None).generate_audio(
+                model="ignored", gemini_voice="pl-PL-MarekNeural", text="Cześć.", style_prompt="ignored",
+            )
+        self.assertEqual(mime, "audio/wav")
+        self.assertTrue(payload.startswith(b"RIFF"))
+        self.assertEqual(calls, [("Cześć.", "pl-PL-MarekNeural")])
+        command, kwargs = ffmpeg_runs[0]
+        self.assertEqual(command[0], "/mock/ffmpeg")
+        self.assertIn("pipe:0", command)
+        self.assertEqual(kwargs["input"], b"mp3-bytes")
+        self.assertEqual(kwargs["timeout"], 60.0)
+        self.assertFalse(Path(command[-1]).exists())  # temp WAV is always removed
+
+    def test_edge_backend_retries_transient_drop_then_succeeds_on_second_attempt(self):
+        module, calls = fake_edge_module([ConnectionClosedBeforeAudio("1006"), b"mp3"])
+        sleeps: list[float] = []
+        notices: list[str] = []
+        backend = EdgeTTSBackend(
+            ffmpeg_path="/mock/ffmpeg", sleep=sleeps.append, progress_callback=notices.append,
+        )
+        with patch.dict(sys.modules, {"edge_tts": module}), \
+                patch("photo_inventory.tts.subprocess.run", side_effect=fake_ffmpeg):
+            payload, _mime = backend.generate_audio(model="", gemini_voice="pl-PL-MarekNeural", text="Cześć.")
+        self.assertTrue(payload.startswith(b"RIFF"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeps, [1.0])
+        self.assertEqual(len(notices), 1)
+
+    def test_edge_backend_gives_up_after_four_attempts_with_backoff(self):
+        module, calls = fake_edge_module([ConnectionClosedBeforeAudio("1006")] * 4)
+        sleeps: list[float] = []
+        backend = EdgeTTSBackend(ffmpeg_path="/mock/ffmpeg", sleep=sleeps.append)
+        with patch.dict(sys.modules, {"edge_tts": module}):
+            with self.assertRaisesRegex(TTSError, "4 próbach"):
+                backend.generate_audio(model="", gemini_voice="pl-PL-MarekNeural", text="Cześć.")
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+
+    def test_edge_backend_does_not_retry_unexpected_errors(self):
+        module, calls = fake_edge_module([ValueError("boom")])
+        sleeps: list[float] = []
+        backend = EdgeTTSBackend(ffmpeg_path="/mock/ffmpeg", sleep=sleeps.append)
+        with patch.dict(sys.modules, {"edge_tts": module}):
+            with self.assertRaisesRegex(TTSError, "ValueError"):
+                backend.generate_audio(model="", gemini_voice="pl-PL-MarekNeural", text="Cześć.")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_edge_backend_reports_missing_package_with_install_hint(self):
+        with patch.dict(sys.modules, {"edge_tts": None}):
+            with self.assertRaisesRegex(TTSError, "pip install edge-tts"):
+                EdgeTTSBackend(ffmpeg_path="/mock/ffmpeg").generate_audio(
+                    model="", gemini_voice="pl-PL-MarekNeural", text="Cześć.",
+                )
+
+    def test_edge_backend_requires_ffmpeg_for_wav_conversion(self):
+        module, _calls = fake_edge_module([b"mp3"])
+        with patch.dict(sys.modules, {"edge_tts": module}), patch("photo_inventory.tts.shutil.which", return_value=None):
+            with self.assertRaisesRegex(TTSError, "FFmpeg"):
+                EdgeTTSBackend().generate_audio(model="", gemini_voice="pl-PL-MarekNeural", text="Cześć.")
+
+    def test_prepare_edge_clip_needs_no_gemini_key_or_rate_limiter_and_caches(self):
+        module, calls = fake_edge_module([b"mp3"])
+        limiter = Mock()
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            config = TTSConfig(voices={
+                "marek": {
+                    "label": "Marek", "provider": "edge", "gemini_voice": "", "voice_name": "pl-PL-MarekNeural",
+                    "style_prompt": "Czytaj wesoło:",
+                },
+            })
+            with patch.dict(sys.modules, {"edge_tts": module}), \
+                    patch("photo_inventory.tts.subprocess.run", side_effect=fake_ffmpeg):
+                first = prepare_tts_clip(
+                    "Cześć.", cache_dir=folder, voice_id="marek", config=config,
+                    api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("no key for edge")),
+                    ffmpeg_path="/mock/ffmpeg", rate_limiter=limiter,
+                )
+                second = prepare_tts_clip(
+                    "Cześć.", cache_dir=folder, voice_id="marek", config=config,
+                    api_key_loader=lambda: (_ for _ in ()).throw(AssertionError("no key for edge")),
+                    ffmpeg_path="/mock/ffmpeg", rate_limiter=limiter,
+                )
+                self.assertTrue(_valid_wav(first.path))
+                self.assertEqual(first.path, second.path)
+        limiter.wait.assert_not_called()
+        self.assertTrue(first.generated)
+        self.assertEqual(calls, [("Cześć.", "pl-PL-MarekNeural")])  # style_prompt never reaches Edge
+        self.assertEqual(first.cache_key, voice_cache_key("model", config.voices["marek"], "Cześć."))
+        self.assertTrue(second.cached)
+        self.assertFalse(second.generated)
 
 
 if __name__ == "__main__":

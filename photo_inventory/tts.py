@@ -1,6 +1,7 @@
 """Offline-testable Gemini TTS, PCM normalization, and private atomic clip cache."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -21,6 +22,13 @@ from .ai.client import AiError, call_with_retry, http_status_code
 from .ai.config import load_api_key
 
 PROMPT_VERSION = "v2"
+VOICE_PROVIDERS = ("gemini", "edge")
+EDGE_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Za-z]{2,4}-[A-Za-z0-9]{1,40}$", flags=re.ASCII)
+EDGE_TTS_ATTEMPTS = 4
+EDGE_TTS_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
+EDGE_TTS_TIMEOUT_S = 60.0
+# Class names from edge_tts.exceptions that mean "the service dropped the stream, try again".
+EDGE_TTS_TRANSIENT_ERRORS = frozenset({"ConnectionClosedBeforeAudio", "NoAudioReceived", "IncompleteAudio", "WebSocketError"})
 DEFAULT_SAMPLE_RATE = 24_000
 DEFAULT_VOICE_ID = "bodi"
 VOICE_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$", flags=re.ASCII)
@@ -34,6 +42,9 @@ VOICE_PRESETS = {
     "cruz": {"label": "Cruz (głęboki, naturalny)", "gemini_voice": "Cruz", "style_prompt": ""},
     "neno": {"label": "Neno (głęboki, aksamitny)", "gemini_voice": "Neno", "style_prompt": ""},
     "mako": {"label": "Mako (żartobliwy, lekki)", "gemini_voice": "Mako", "style_prompt": ""},
+    # Free Microsoft Edge voices: no Gemini key, no 10 RPM / 100 RPD quota. Backup only.
+    "marek": {"label": "Marek (Edge — backup bez limitu)", "provider": "edge", "voice_name": "pl-PL-MarekNeural", "style_prompt": ""},
+    "zofia": {"label": "Zofia (Edge — backup bez limitu)", "provider": "edge", "voice_name": "pl-PL-ZofiaNeural", "style_prompt": ""},
 }
 SPEED_PRESETS = {
     "slow": {"label": "Trochę wolniej", "factor": 0.90},
@@ -182,12 +193,22 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
             )
         if not isinstance(entry, dict):
             raise TTSError(f"`tts.voices.{key}` musi zawierać etykietę i gemini_voice.")
-        label, gemini_voice = entry.get("label"), entry.get("gemini_voice")
-        if (
-            not isinstance(label, str) or not label.strip()
-            or not isinstance(gemini_voice, str) or not GEMINI_VOICE_RE.fullmatch(gemini_voice)
-        ):
+        provider = entry.get("provider", "gemini")
+        if not isinstance(provider, str) or provider not in VOICE_PROVIDERS:
+            raise TTSError(f"`tts.voices.{key}.provider` musi mieć wartość gemini albo edge.")
+        label = entry.get("label")
+        if not isinstance(label, str) or not label.strip():
             raise TTSError(f"Nieprawidłowa konfiguracja głosu `tts.voices.{key}`.")
+        if provider == "edge":
+            voice_name = entry.get("voice_name")
+            if not isinstance(voice_name, str) or not EDGE_VOICE_RE.fullmatch(voice_name):
+                raise TTSError(f"`tts.voices.{key}.voice_name` musi być nazwą głosu Edge, np. pl-PL-MarekNeural.")
+            gemini_voice = ""
+        else:
+            voice_name = ""
+            gemini_voice = entry.get("gemini_voice")
+            if not isinstance(gemini_voice, str) or not GEMINI_VOICE_RE.fullmatch(gemini_voice):
+                raise TTSError(f"Nieprawidłowa konfiguracja głosu `tts.voices.{key}`.")
         style_prompt = entry.get("style_prompt", "")
         if not isinstance(style_prompt, str):
             raise TTSError(f"`tts.voices.{key}.style_prompt` musi być tekstem (opcjonalna instrukcja intonacji).")
@@ -199,7 +220,9 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
             )
         voices[key] = {
             "label": label.strip(),
+            "provider": provider,
             "gemini_voice": gemini_voice,
+            "voice_name": voice_name,
             "style_prompt": style_prompt,
         }
     speeds: dict[str, dict[str, Any]] = {}
@@ -294,6 +317,26 @@ def _tts_contents(text: str, style_prompt: str = "") -> str:
     normalized = normalize_text(text)
     style = normalize_style_prompt(style_prompt)
     return f"{style}\n\n{normalized}" if style else normalized
+
+
+def voice_provider(voice: Mapping[str, Any]) -> str:
+    """Voices without a `provider` field are Gemini voices, so old config.yaml files keep working."""
+    return str(voice.get("provider", "gemini"))
+
+
+def voice_cache_key(model: str, voice: Mapping[str, Any], text: str) -> str:
+    """Cache key per voice. Gemini keys are unchanged; Edge keys ignore the Gemini model and style."""
+    normalized = normalize_text(text)
+    if voice_provider(voice) == "edge":
+        payload = {
+            "provider": "edge",
+            "voice_name": voice["voice_name"],
+            "text": normalized,
+            "prompt_version": PROMPT_VERSION,
+        }
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return cache_key(model, voice["gemini_voice"], normalized, style_prompt=voice.get("style_prompt", ""))
 
 
 def cache_key(
@@ -404,7 +447,7 @@ def preflight_tts_clip(
     normalized = normalize_text(text)
     factor = float(speeds[speed]["factor"])
     style_prompt = voices[voice_id].get("style_prompt", "")
-    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized, style_prompt=style_prompt)
+    key = voice_cache_key(active.model, voices[voice_id], normalized)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     base_ok = _valid_wav(base)
@@ -415,7 +458,8 @@ def preflight_tts_clip(
     executable = ffmpeg_path or shutil.which("ffmpeg")
     if requires_ffmpeg and not executable:
         raise TTSError("Do przygotowania tempa lektora potrzebny jest FFmpeg (`ffmpeg` w PATH). Zainstaluj FFmpeg i spróbuj ponownie.")
-    requires_api = not base_ok
+    is_edge = voice_provider(voices[voice_id]) == "edge"
+    requires_api = not base_ok and not is_edge
     api_key = None
     if requires_api and backend is None:
         try:
@@ -679,6 +723,112 @@ class GeminiTTSBackend:
         raise TTSError("Gemini nie zwrócił prawidłowej ścieżki audio dla lektora.")
 
 
+def _load_edge_tts() -> Any:
+    try:
+        import edge_tts
+    except ImportError as exc:
+        raise TTSError("Brakuje pakietu edge-tts (lektor Edge). Zainstaluj go poleceniem: pip install edge-tts") from exc
+    return edge_tts
+
+
+def _is_transient_edge_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(cls.__name__ in EDGE_TTS_TRANSIENT_ERRORS for cls in type(exc).__mro__)
+
+
+async def _collect_edge_audio(edge_tts: Any, *, text: str, voice_name: str) -> bytes:
+    communicate = edge_tts.Communicate(text=text, voice=voice_name)
+    chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if isinstance(chunk, dict) and chunk.get("type") == "audio" and isinstance(chunk.get("data"), (bytes, bytearray)):
+            chunks.append(bytes(chunk["data"]))
+    data = b"".join(chunks)
+    if not data:
+        raise TTSError("Edge TTS nie zwrócił dźwięku dla tego tekstu.")
+    return data
+
+
+def _mp3_to_wav(mp3: bytes, *, ffmpeg: str, sample_rate: int, timeout_s: float = 60.0) -> bytes:
+    """Convert Edge's MP3 to 16-bit mono WAV via a temp file that is always removed."""
+    descriptor, temp_name = tempfile.mkstemp(prefix=".edge-tts-", suffix=".wav")
+    os.close(descriptor)
+    try:
+        command = [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-i", "pipe:0", "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", temp_name,
+        ]
+        try:
+            result = subprocess.run(command, input=mp3, capture_output=True, check=False, timeout=timeout_s)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise TTSError("Nie udało się uruchomić FFmpeg do zamiany lektora Edge na WAV.") from exc
+        if result.returncode != 0:
+            raise TTSError("FFmpeg nie zamienił lektora Edge na plik WAV.")
+        wav = Path(temp_name).read_bytes()
+        if not wav.startswith(b"RIFF"):
+            raise TTSError("FFmpeg nie zamienił lektora Edge na prawidłowy plik WAV.")
+        return wav
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+class EdgeTTSBackend:
+    """Free Microsoft Edge read-aloud voices: no API key and no Gemini quota. Returns WAV bytes."""
+
+    def __init__(
+        self,
+        *,
+        ffmpeg_path: str | None = None,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+        progress_callback: Callable[[str], None] | None = None,
+        timeout_s: float = EDGE_TTS_TIMEOUT_S,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.ffmpeg_path = ffmpeg_path
+        self.sample_rate = sample_rate
+        self.progress_callback = progress_callback
+        self.timeout_s = timeout_s
+        self._sleep = sleep
+
+    def generate_audio(
+        self, *, model: str, gemini_voice: str, text: str, style_prompt: str = "",
+    ) -> tuple[bytes, str]:
+        """Same signature as the Gemini backend. `gemini_voice` carries the Edge voice name;
+        `model` and `style_prompt` are ignored because Edge has neither."""
+        edge_tts = _load_edge_tts()
+        ffmpeg = self.ffmpeg_path or shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise TTSError("Lektor Edge wymaga FFmpeg (`ffmpeg` w PATH) do zamiany dźwięku na WAV. Zainstaluj FFmpeg i spróbuj ponownie.")
+        mp3 = self._synthesize_with_retries(edge_tts, voice_name=gemini_voice, text=text)
+        return _mp3_to_wav(mp3, ffmpeg=ffmpeg, sample_rate=self.sample_rate), "audio/wav"
+
+    def _synthesize_with_retries(self, edge_tts: Any, *, voice_name: str, text: str) -> bytes:
+        for attempt in range(1, EDGE_TTS_ATTEMPTS + 1):
+            try:
+                return asyncio.run(asyncio.wait_for(
+                    _collect_edge_audio(edge_tts, text=text, voice_name=voice_name), timeout=self.timeout_s,
+                ))
+            except TTSError:
+                raise
+            except Exception as exc:
+                if not _is_transient_edge_error(exc):
+                    raise TTSError(f"Edge TTS nie wygenerował lektora ({type(exc).__name__}).") from exc
+                if attempt == EDGE_TTS_ATTEMPTS:
+                    break
+                if self.progress_callback is not None:
+                    self.progress_callback(
+                        f"Usługa Edge TTS chwilowo przerwała połączenie — ponawiam ({attempt}/{EDGE_TTS_ATTEMPTS - 1})…"
+                    )
+                self._sleep(EDGE_TTS_RETRY_DELAYS_S[attempt - 1])
+        raise TTSError(
+            f"Edge TTS nie odpowiedział poprawnie po {EDGE_TTS_ATTEMPTS} próbach. "
+            "Spróbuj ponownie za chwilę albo wybierz głos Gemini."
+        )
+
+
 def prepare_tts_clip(
     text: str,
     *,
@@ -700,7 +850,7 @@ def prepare_tts_clip(
         raise TTSError("Nieprawidłowy wybór głosu lub tempa lektora.")
     factor = float(speeds[speed]["factor"])
     style_prompt = voices[voice_id].get("style_prompt", "")
-    key = cache_key(active.model, voices[voice_id]["gemini_voice"], normalized, style_prompt=style_prompt)
+    key = voice_cache_key(active.model, voices[voice_id], normalized)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     with _key_lock(f"{cache.resolve()}:{key}"):
@@ -718,6 +868,13 @@ def prepare_tts_clip(
                 progress_callback("Generuję nowy klip lektora…")
             api_key = preflight.api_key
             active_backend = backend
+            is_edge = voice_provider(voices[voice_id]) == "edge"
+            backend_voice = voices[voice_id]["voice_name"] if is_edge else voices[voice_id]["gemini_voice"]
+            if active_backend is None and is_edge:
+                active_backend = EdgeTTSBackend(
+                    ffmpeg_path=ffmpeg_path or preflight.ffmpeg_path,
+                    progress_callback=progress_callback,
+                )
             if active_backend is None:
                 if not api_key:
                     try:
@@ -733,12 +890,12 @@ def prepare_tts_clip(
                     rate_limiter=rate_limiter or _DEFAULT_TTS_RATE_LIMITER,
                     max_requests_per_minute=active.max_requests_per_minute,
                 )
-            if backend is None or rate_limiter is not None:
+            if not is_edge and (backend is None or rate_limiter is not None):
                 (rate_limiter or _DEFAULT_TTS_RATE_LIMITER).wait(active.max_requests_per_minute)
             try:
                 audio_bytes, mime_type = active_backend.generate_audio(
-                    model=active.model, gemini_voice=voices[voice_id]["gemini_voice"],
-                    text=normalized, style_prompt=style_prompt,
+                    model=active.model, gemini_voice=backend_voice,
+                    text=normalized, style_prompt="" if is_edge else style_prompt,
                 )
             except TTSError:
                 raise

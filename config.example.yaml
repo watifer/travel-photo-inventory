@@ -80,7 +80,8 @@ tts:
   max_retries: 5
   # Dowolna liczba głosów: klucz (a-z, 0-9, -, _; maks. 32 znaki) jest ID
   # wybieranym w kreatorze i w `render.voice_id`, a `gemini_voice` to nazwa
-  # predefiniowanego głosu Gemini TTS. Opcjonalny `style_prompt` (maks. 600
+  # predefiniowanego głosu Gemini TTS (`provider: gemini`, domyślnie). Głos z
+  # `provider: edge` używa `voice_name` (np. pl-PL-MarekNeural) zamiast `gemini_voice`. Opcjonalny `style_prompt` (maks. 600
   # znaków) to instrukcja intonacji doklejana przed tekstem lektora. Domyślnie
   # jest pusty: model TTS potrafi odczytać instrukcję na głos przy krótkich
   # podpisach, więc dodaj ją tylko świadomie.
@@ -97,6 +98,16 @@ tts:
     mako:
       label: "Mako (żartobliwy, lekki)"
       gemini_voice: Mako
+    # Darmowy backup bez limitu 100 RPD: Microsoft Edge (pakiet `edge-tts`, bez klucza API).
+    # Wymaga `pip install -e ".[edge]"` i FFmpeg w PATH. `style_prompt` jest tu ignorowany.
+    marek:
+      label: "Marek (Edge — backup bez limitu)"
+      provider: edge
+      voice_name: pl-PL-MarekNeural
+    zofia:
+      label: "Zofia (Edge — backup bez limitu)"
+      provider: edge
+      voice_name: pl-PL-ZofiaNeural
   speeds:
     slow: {label: "Trochę wolniej", factor: 0.90}
     normal: {label: "Normalna", factor: 1.00}
