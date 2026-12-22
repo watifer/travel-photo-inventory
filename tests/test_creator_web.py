@@ -1794,7 +1794,7 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
             disposition = response.headers.get("Content-Disposition", "")
             self.assertIn("attachment", disposition)
-            self.assertIn('filename="Wakacje-Lodz-2026.mp4"', disposition)
+            self.assertIn('filename="sample-trip_final.mp4"', disposition)
             self.assertEqual(response.read(), b"mock mp4")
         with self.assertRaises(HTTPError) as invalid:
             request = Request(self.base + f"/api/projects/{self.project_id}/download?profile=../../etc/passwd", headers={"X-Creator-Token": self.token})

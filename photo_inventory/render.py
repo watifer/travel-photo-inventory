@@ -85,7 +85,11 @@ class RenderConfig:
     credit_seconds_per_line: float = 0.7
     outro_duration_s: float = 3.0
     music_fade_in_s: float = 1.0
-    music_fade_out_s: float = 3.0
+    music_fade_out_s: float = 4.0
+    subtitle_chars_per_s: float = 14.0
+    subtitle_tail_s: float = 2.0
+    default_photo_duration_s: float = 5.0
+    default_empty_scene_duration_s: float = 3.5
     music_volume: float = 0.2
     music_crossfade_s: float = 0.5
     video_default_clip_s: float = 5.0
@@ -399,7 +403,11 @@ def load_render_config(
     credit_seconds_per_line = _config_float(section, "credit_seconds_per_line", 0.7, 0.1, 10.0)
     outro_duration_s = _config_float(section, "outro_duration_s", 3.0, 0.5, 30.0)
     music_fade_in_s = _config_float(section, "music_fade_in_s", 1.0, 0.0, 30.0)
-    music_fade_out_s = _config_float(section, "music_fade_out_s", outro_duration_s, 0.0, 30.0)
+    music_fade_out_s = _config_float(section, "music_fade_out_s", 4.0, 0.0, 30.0)
+    subtitle_chars_per_s = _config_float(section, "subtitle_chars_per_s", 14.0, 4.0, 40.0)
+    subtitle_tail_s = _config_float(section, "subtitle_tail_s", 2.0, 0.0, 10.0)
+    default_photo_duration_s = _config_float(section, "default_photo_duration_s", 5.0, 0.5, 60.0)
+    default_empty_scene_duration_s = _config_float(section, "default_empty_scene_duration_s", 3.5, 0.5, 60.0)
     music_volume = _config_float(section, "music_volume", 0.2, 0.0, 1.0)
     music_crossfade_s = _config_float(section, "music_crossfade_s", 0.5, 0.0, 5.0)
     video_default_clip_s = _config_float(section, "video_default_clip_s", 5.0, 0.5, 60.0)
@@ -466,6 +474,10 @@ def load_render_config(
         outro_duration_s=outro_duration_s,
         music_fade_in_s=music_fade_in_s,
         music_fade_out_s=music_fade_out_s,
+        subtitle_chars_per_s=subtitle_chars_per_s,
+        subtitle_tail_s=subtitle_tail_s,
+        default_photo_duration_s=default_photo_duration_s,
+        default_empty_scene_duration_s=default_empty_scene_duration_s,
         music_volume=music_volume,
         music_crossfade_s=music_crossfade_s,
         video_default_clip_s=video_default_clip_s,
@@ -1647,12 +1659,66 @@ def _require_binaries() -> tuple[str, str]:
     return ffmpeg, ffprobe
 
 
+SUBTITLE_MIN_READING_S = 2.5
+PREVIEW_MAX_SECONDS = 30.0
+
+
+def subtitle_min_reading_s(caption: str, config: "RenderConfig") -> float:
+    """Minimum on-screen time for a captioned photo in subtitles mode."""
+    stripped = caption.strip()
+    if not stripped:
+        return 0.0
+    reading = round(len(stripped) / config.subtitle_chars_per_s + config.subtitle_tail_s, 1)
+    return max(SUBTITLE_MIN_READING_S, reading)
+
+
+def effective_scene_duration_s(scene_type: str, caption: str, duration_s: float, config: "RenderConfig") -> float:
+    """Subtitles mode: a captioned photo stays long enough to be read.
+
+    Empty frames, title cards, videos and voiceover mode keep the scene value.
+    A longer value chosen by the user is always respected.
+    """
+    if config.narration_mode != "subtitles" or scene_type != "photo":
+        return duration_s
+    minimum = subtitle_min_reading_s(caption or "", config)
+    return max(duration_s, minimum) if minimum else duration_s
+
+
+def select_preview_scenes(
+    scenes: list[dict[str, Any]],
+    start_scene: int,
+    config: "RenderConfig",
+    *,
+    max_seconds: float = PREVIEW_MAX_SECONDS,
+) -> list[dict[str, Any]]:
+    """Scenes from 1-based ``start_scene`` that fit into ``max_seconds``.
+
+    The first scene is always included. Each following scene is added only if
+    the total stays within ``max_seconds``; the selection then stops.
+    """
+    if isinstance(start_scene, bool) or not isinstance(start_scene, int) or not 1 <= start_scene <= len(scenes):
+        raise RenderError(f"Numer sceny musi mieścić się w zakresie 1–{len(scenes)}.")
+    selected: list[dict[str, Any]] = []
+    total = 0.0
+    for scene in scenes[start_scene - 1:]:
+        duration = effective_scene_duration_s(
+            scene.get("scene_type", "photo"), str(scene.get("caption") or ""),
+            float(scene["duration_s"]), config,
+        )
+        if selected and total + duration > max_seconds:
+            break
+        selected.append(scene)
+        total += duration
+    return selected
+
+
 def _inspect_scenes(
     scenes: list[dict[str, Any]],
     photos: list[dict[str, Any]],
     source_root: Path,
     *,
     limit: int | None,
+    config: "RenderConfig | None" = None,
 ) -> list[RenderScene]:
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise RenderError("--limit musi być dodatnią liczbą całkowitą.")
@@ -1688,9 +1754,12 @@ def _inspect_scenes(
             width, height = inspect_image(image_path)
             if width < 1 or height < 1:
                 raise RenderError(f"Nieprawidłowe wymiary zdjęcia {relative_path!r}.")
+            photo_duration = float(scene["duration_s"])
+            if config is not None:
+                photo_duration = effective_scene_duration_s("photo", scene["caption"], photo_duration, config)
             checked.append(RenderScene(
                 scene_order=scene["scene_order"], photo_id=scene["photo_id"], caption=scene["caption"],
-                duration_s=scene["duration_s"], image_path=image_path, relative_path=str(relative_path),
+                duration_s=photo_duration, image_path=image_path, relative_path=str(relative_path),
                 image_width=width, image_height=height, scene_type="photo",
                 preserve_full_frame=scene.get("preserve_full_frame") is True and crop_eligibility_and_bands(width, height)["crop_eligible"],
             ))
@@ -2877,6 +2946,8 @@ def run_render(
     include_credits: bool | None = None,
     include_outro: bool | None = None,
     output_path: str | os.PathLike[str] | None = None,
+    preview_start_scene: int | None = None,
+    preview_max_seconds: float = PREVIEW_MAX_SECONDS,
     limit: int | None = None,
     dry_run: bool = False,
     force: bool = False,
@@ -2913,10 +2984,17 @@ def run_render(
     if not folder.is_dir():
         raise RenderError("--project-dir musi wskazywać istniejący katalog projektu.")
     photos, storyboard_scenes, source_root, title = _load_project(slug, folder)
+    if preview_start_scene is not None:
+        # Quick test: a short excerpt from one scene onwards, without intro, credits or THE END.
+        config = replace(config, include_intro=False, include_credits=False, include_outro=False)
+        credits_path = None
+        storyboard_scenes = select_preview_scenes(
+            storyboard_scenes, preview_start_scene, config, max_seconds=preview_max_seconds,
+        )
     pace_transition = _pace_transition_seconds(folder / "storyboard.json", config_path)
     if pace_transition is not None:
         config = replace(config, transition_s=pace_transition)
-    scenes = _inspect_scenes(storyboard_scenes, photos, source_root, limit=limit)
+    scenes = _inspect_scenes(storyboard_scenes, photos, source_root, limit=limit, config=config)
     credits = load_credits(credits_path, config)
     subtitle, year = _title_metadata(config, credits)
     font_path = _resolve_font_path(config.font_path, config_dir)

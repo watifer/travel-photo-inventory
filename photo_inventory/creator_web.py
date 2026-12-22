@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import io
+from dataclasses import replace as dataclass_replace
 import json
 import math
 import mimetypes
@@ -32,6 +33,20 @@ from .core import _is_link_or_junction as _core_is_link_or_junction
 from . import merge as _merge
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
+
+RENDER_PROFILES = ("draft", "final")
+RENDER_TEST_DIR = "test_renders"
+RENDER_TEST_NAME_RE = re.compile(r"test_s(\d{3})-(\d{3})_(draft|final)\.mp4")
+
+
+def _render_output_name(project_id: str, profile: str) -> str:
+    """Deterministic MP4 name built from the project slug, e.g. `sample-trip_draft.mp4`."""
+    return f"{safe_project_id(project_id)}_{profile}.mp4"
+
+
+def _legacy_output_name(profile: str) -> str:
+    """Name used by renders made before the project-based naming (kept for compatibility)."""
+    return f"output_{profile}.mp4"
 
 STORY_STYLE_CHOICES = ("warm", "humorous", "adventurous", "documentary")
 DEFAULT_STORY_STYLE = "warm"
@@ -608,8 +623,12 @@ class CreatorApp:
                     last = marker.read_text(encoding="utf-8").strip()
                 except (OSError, UnicodeError):
                     last = None
-        candidates = [last, f"output_{preferred_profile}.mp4" if isinstance(preferred_profile, str) and preferred_profile in {"draft", "final"} else None,
-                      "output_final.mp4", "output_draft.mp4"]
+        preferred = preferred_profile if isinstance(preferred_profile, str) and preferred_profile in RENDER_PROFILES else None
+        candidates = [last]
+        if preferred:
+            candidates += [_render_output_name(project_id, preferred), _legacy_output_name(preferred)]
+        candidates += [_render_output_name(project_id, "final"), "output_final.mp4",
+                       _render_output_name(project_id, "draft"), "output_draft.mp4"]
         for filename in candidates:
             if filename and Path(filename).name == filename and filename.casefold().endswith(".mp4"):
                 path = folder / filename
@@ -846,7 +865,7 @@ class CreatorApp:
         return doc
 
     def _stage(self, folder: Path, manifest: dict[str, Any]) -> str:
-        if any(folder.glob("output_*.mp4")):
+        if any(self._profile_output_file(folder, profile) for profile in RENDER_PROFILES) or any(folder.glob("output_*.mp4")):
             return "film"
         storyboard = folder / "storyboard.json"
         if storyboard.is_file():
@@ -924,6 +943,7 @@ class CreatorApp:
             except ValueError:
                 concepts = None
         crop_bias = self._crop_vertical_bias()
+        render_timing = self._render_config_for(folder, state)
         photos_by_id = {item.get("photo_id"): item for item in photos if isinstance(item, dict)}
         if isinstance(storyboard, dict) and isinstance(storyboard.get("scenes"), list):
             for scene in storyboard["scenes"]:
@@ -940,6 +960,7 @@ class CreatorApp:
                     "crop_vertical_bias": crop_bias,
                 }
                 scene.update(crop)
+                scene["min_reading_s"] = self._scene_min_reading_s(scene, render_timing)
                 if scene.get("scene_type", "photo") != "photo" or scene.get("preserve_full_frame") is not True:
                     scene.pop("preserve_full_frame", None)
         voices_payload = self._tts_voice_payload() if include_tts_voices else {}
@@ -961,6 +982,7 @@ class CreatorApp:
             "busy_message": busy_message,
             "active_job_id": active_job_id,
             "last_rendered_output": self._project_output(project_id),
+            "render_tests": self._render_tests(folder, storyboard, render_timing),
             "state": state,
             "storyboard": storyboard,
             "concepts": concepts,
@@ -1771,7 +1793,7 @@ class CreatorApp:
                 scenes.insert(position, {"scene_type": "video", "photo_id": photo_id, "caption": "", "clip_start_s": clip_start, "clip_end_s": clip_end, "duration_s": clip_end - clip_start, "video_audio": operation.get("video_audio", "muted"), "facts_used": [], "uncertain": False})
             else:
                 photo_id = operation.get("photo_id")
-                scenes.insert(position, {"scene_type": "photo", "photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": 4.0, "facts_used": [], "uncertain": False})
+                scenes.insert(position, {"scene_type": "photo", "photo_id": photo_id, "caption": operation.get("caption", ""), "duration_s": self._default_scene_duration_s(folder, operation.get("caption", "")), "facts_used": [], "uncertain": False})
         else:
             if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(scenes):
                 raise ValueError("Nieprawidłowa scena.")
@@ -1790,7 +1812,7 @@ class CreatorApp:
                     media = next((item for item in self._manifest(folder)["photos"] if item.get("photo_id") == new_photo_id), None)
                     if not media or media.get("media_type", "photo") != "photo":
                         raise ValueError("Nie znaleziono zdjęcia w projekcie.")
-                    scenes[index] = {"scene_type": "photo", "photo_id": new_photo_id, "caption": "", "duration_s": 4.0, "facts_used": [], "uncertain": False}
+                    scenes[index] = {"scene_type": "photo", "photo_id": new_photo_id, "caption": "", "duration_s": self._default_scene_duration_s(folder, ""), "facts_used": [], "uncertain": False}
                 else:
                     if new_photo_id != scenes[index].get("photo_id"):
                         scenes[index].pop("preserve_full_frame", None)
@@ -2459,6 +2481,7 @@ class CreatorApp:
                     credits_path=folder / "credits.yaml" if state.get("include_credits", True) else None,
                     include_credits=state.get("include_credits", True),
                     include_outro=state.get("include_outro", True),
+                    output_path=folder / _render_output_name(folder.name, profile),
                     force=True, progress_callback=update,
                 )
                 path = Path(result["output"])
@@ -2550,7 +2573,7 @@ class CreatorApp:
             folder = self._project_dir(slug)
         except OSError as exc:
             raise ValueError("Nie znaleziono projektu tego filmu.") from exc
-        path = folder / self.MERGE_VARIANT_FILES[variant]
+        path = self._profile_output_file(folder, variant) or folder / self.MERGE_VARIANT_FILES[variant]
         if path.is_symlink() or not path.is_file():
             raise ValueError(
                 f"Projekt „{slug}” nie ma już wyrenderowanego filmu w jakości {self.MERGE_VARIANT_LABELS[variant]}. "
@@ -2575,7 +2598,7 @@ class CreatorApp:
                 except ValueError:
                     continue
                 for variant, filename in self.MERGE_VARIANT_FILES.items():
-                    path = folder / filename
+                    path = self._profile_output_file(folder, variant) or folder / filename
                     if path.is_symlink() or not path.is_file():
                         continue  # projects without a rendered MP4 are skipped silently
                     stat = path.stat()
@@ -2729,16 +2752,138 @@ class CreatorApp:
         output = folder / output_name
         if output.is_symlink() or not output.is_file():
             raise ValueError("Nie znaleziono bezpiecznego pliku filmu.")
-        storyboard_path = folder / "storyboard.json"
+        # The download name is the deterministic `<projekt>_<profil>.mp4`, even for legacy `output_*.mp4` files.
+        profile = "final" if output_name.endswith("final.mp4") else "draft"
+        return output, _render_output_name(project_id, profile)
+
+    def _profile_output_file(self, folder: Path, profile: str) -> Path | None:
+        for name in (_render_output_name(folder.name, profile), _legacy_output_name(profile)):
+            path = folder / name
+            if path.is_file() and not path.is_symlink():
+                return path
+        return None
+
+    def _render_config_for(self, folder: Path, state: dict[str, Any] | None = None) -> Any:
+        from .render import RenderConfig, load_render_config
+        project_config = folder / "creator_render_config.yaml"
         try:
-            title = self._read_json(storyboard_path, "scenariusza").get("title")
-        except (ValueError, OSError, json.JSONDecodeError):
-            title = None
-        title = title or self._state(folder).get("project_name") or project_id
-        title_text = str(title).translate(str.maketrans({"Ł": "L", "ł": "l"}))
-        ascii_title = unicodedata.normalize("NFKD", title_text).encode("ascii", "ignore").decode("ascii")
-        safe_title = re.sub(r"[^A-Za-z0-9._-]+", "-", ascii_title).strip("._-")[:80] or "film"
-        return output, f"{safe_title}.mp4"
+            config, _profiles, _config_dir = load_render_config(project_config if project_config.is_file() else self.config_path)
+        except Exception:
+            config = RenderConfig()
+        state = state if state is not None else self._state(folder)
+        return dataclass_replace(config, narration_mode=state.get("narration_mode", "subtitles"))
+
+    def _default_scene_duration_s(self, folder: Path, caption: Any) -> float:
+        config = self._render_config_for(folder)
+        has_caption = isinstance(caption, str) and bool(caption.strip())
+        return config.default_photo_duration_s if has_caption else config.default_empty_scene_duration_s
+
+    @staticmethod
+    def _scene_min_reading_s(scene: dict[str, Any], timing: Any) -> float | None:
+        from .render import subtitle_min_reading_s
+        caption = scene.get("caption") if isinstance(scene.get("caption"), str) else ""
+        if timing.narration_mode != "subtitles" or scene.get("scene_type", "photo") != "photo" or not caption.strip():
+            return None
+        return subtitle_min_reading_s(caption, timing)
+
+    def _render_tests(self, folder: Path, storyboard: Any, timing: Any) -> list[dict[str, Any]]:
+        from .render import effective_scene_duration_s
+        root = folder / RENDER_TEST_DIR
+        if root.is_symlink() or not root.is_dir():
+            return []
+        scenes = [scene for scene in storyboard.get("scenes", []) if isinstance(scene, dict)] if isinstance(storyboard, dict) else []
+        items: list[dict[str, Any]] = []
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return []
+        for path in entries:
+            match = RENDER_TEST_NAME_RE.fullmatch(path.name)
+            if not match or path.is_symlink() or not path.is_file():
+                continue
+            start, end = int(match.group(1)), int(match.group(2))
+            duration = 0.0
+            for scene in scenes[start - 1:end]:
+                caption = scene.get("caption") if isinstance(scene.get("caption"), str) else ""
+                try:
+                    scene_duration = float(scene.get("duration_s") or 0)
+                except (TypeError, ValueError):
+                    scene_duration = 0.0
+                duration += effective_scene_duration_s(scene.get("scene_type", "photo"), caption, scene_duration, timing)
+            items.append({
+                "name": path.name,
+                "profile": match.group(3),
+                "scene_start": start,
+                "scene_end": end,
+                "size_bytes": path.stat().st_size,
+                "duration_s": round(duration, 1),
+                "url": f"/api/project/{folder.name}/render-tests/{path.name}",
+            })
+        return sorted(items, key=lambda item: (item["scene_start"], item["profile"]))
+
+    def start_render_test(self, project_id: str, payload: dict[str, Any]) -> str:
+        from .render import select_preview_scenes
+        profile = payload.get("profile", "draft")
+        if not isinstance(profile, str) or profile not in RENDER_PROFILES:
+            raise ValueError("Wybierz jedną z jakości filmu.")
+        start = payload.get("start_scene", 1)
+        if isinstance(start, bool) or not isinstance(start, int):
+            raise ValueError("Numer sceny musi być liczbą całkowitą.")
+        folder = self._project_dir(project_id)
+        state = self._state(folder)
+        storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+        scenes = [scene for scene in storyboard.get("scenes", []) if isinstance(scene, dict)]
+        if not scenes:
+            raise ValueError("Najpierw utwórz scenariusz.")
+        if not 1 <= start <= len(scenes):
+            raise ValueError(f"Numer sceny musi mieścić się w zakresie 1–{len(scenes)}.")
+        selected = select_preview_scenes(scenes, start, self._render_config_for(folder, state))
+        end = start + len(selected) - 1
+        name = f"test_s{start:03d}-{end:03d}_{profile}.mp4"
+
+        def do_render_test(update):
+            test_root = folder / RENDER_TEST_DIR
+            if test_root.is_symlink():
+                raise ValueError("Katalog testów nie może być linkiem symbolicznym.")
+            test_root.mkdir(exist_ok=True)
+            self._write_project_render_files(folder, state)
+            from .render import run_render
+            result = run_render(
+                project_id, project_dir=folder,
+                config_path=folder / "creator_render_config.yaml",
+                tts_config_path=self.config_path,
+                profile=profile, music_path=state.get("music_path") or None,
+                include_intro=False, credits_path=None, include_credits=False, include_outro=False,
+                output_path=test_root / name, preview_start_scene=start,
+                force=True, progress_callback=update, stream=io.StringIO(),
+            )
+            return {
+                "output_name": name, "scene_start": start, "scene_end": end,
+                "size_bytes": Path(result["output"]).stat().st_size,
+            }
+        return self._start_job(
+            f"Przygotowuję szybki test: sceny {start}–{end}…", do_render_test,
+            project_id=project_id, job_type="render_test",
+        )
+
+    def render_test_path(self, project_id: str, name: str) -> Path:
+        if not isinstance(name, str) or not RENDER_TEST_NAME_RE.fullmatch(name):
+            raise ValueError("Nieprawidłowa nazwa testu.")
+        folder = self._project_dir(project_id)
+        root = folder / RENDER_TEST_DIR
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("Nie znaleziono testu.")
+        path = root / name
+        if path.is_symlink() or not path.is_file() or path.resolve().parent != root.resolve():
+            raise ValueError("Nie znaleziono testu.")
+        return path
+
+    def delete_render_test(self, project_id: str, name: str) -> dict[str, Any]:
+        with self._project_lock(project_id):
+            self._assert_project_idle(project_id)
+            path = self.render_test_path(project_id, name)
+            path.unlink()
+        return {"deleted": name}
 
     def open_project_folder(self, project_id: str, preferred_profile: str | None = None) -> str | None:
         folder = self._project_dir(project_id)
@@ -2773,11 +2918,12 @@ class CreatorApp:
             subprocess.Popen(["xdg-open", str(resolved)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _send_download_response(handler: BaseHTTPRequestHandler, download_path: Path, filename: str) -> None:
+def _send_download_response(handler: BaseHTTPRequestHandler, download_path: Path, filename: str, *, inline: bool = False) -> None:
     quoted = filename.replace('"', "")
     handler.send_response(200)
     handler.send_header("Content-Type", "video/mp4")
-    handler.send_header("Content-Disposition", f'attachment; filename="{quoted}"; filename*=UTF-8\'\'{quote(filename)}')
+    disposition = "inline" if inline else "attachment"
+    handler.send_header("Content-Disposition", f'{disposition}; filename="{quoted}"; filename*=UTF-8\'\'{quote(filename)}')
     handler.send_header("Content-Length", str(download_path.stat().st_size))
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.send_header("Cache-Control", "no-store")
@@ -2935,6 +3081,10 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 if re.fullmatch(r"/api/merge/files/[^/]+/download", path):
                     download_path, filename = app.merged_download(path.split("/")[4])
                     _send_download_response(self, download_path, filename)
+                    return
+                if re.fullmatch(r"/api/project/[^/]+/render-tests/[^/]+", path):
+                    _api, _project, project_id, _tests, name = path.strip("/").split("/")
+                    _send_download_response(self, app.render_test_path(project_id, name), name, inline=True)
                     return
                 if re.fullmatch(r"/api/projects/[^/]+/download", path):
                     project_id = path.split("/")[3]
@@ -3105,6 +3255,12 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/scene", path):
                     project_id = path.split("/")[3]
                     result = app.edit_scene(project_id, data)
+                elif re.fullmatch(r"/api/project/[^/]+/render-test", path):
+                    project_id = path.split("/")[3]
+                    result = {"job_id": app.start_render_test(project_id, data)}
+                elif re.fullmatch(r"/api/project/[^/]+/render-tests/[^/]+/delete", path):
+                    parts = path.strip("/").split("/")
+                    result = app.delete_render_test(parts[2], parts[4])
                 elif re.fullmatch(r"/api/project/[^/]+/(prepare|describe|concepts|storyboard|render)", path):
                     parts = path.strip("/").split("/")
                     result = {"job_id": app.start_ai_job(parts[2], parts[3], data)}

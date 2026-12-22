@@ -161,7 +161,13 @@ render:
   credit_seconds_per_line: 0.7 # dodatkowe minimum zależne od liczby wierszy
   outro_duration_s: 3.0
   music_fade_in_s: 1.0
-  music_fade_out_s: 3.0 # końcowe 3 s muzyki wygasają wraz z pełną ekspozycją THE END
+  music_fade_out_s: 4.0 # końcowe 4 s muzyki wygasają (niezależnie od outro_duration_s)
+  # Napisy (tryb subtitles): zdjęcie z podpisem trwa co najmniej len(podpis)/subtitle_chars_per_s + subtitle_tail_s, min. 2.5 s.
+  subtitle_chars_per_s: 14.0
+  subtitle_tail_s: 2.0
+  # Domyślne czasy nowych scen w scenariuszu.
+  default_photo_duration_s: 5.0 # zdjęcie z podpisem
+  default_empty_scene_duration_s: 3.5 # zdjęcie bez podpisu (pusta klatka)
   music_volume: 0.2
   music_crossfade_s: 0.5
   # Domyślne ustawienia obsługi klipów wideo.
