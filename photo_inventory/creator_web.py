@@ -1,6 +1,7 @@
 """Loopback-only, lightweight browser workflow for creating a family travel film."""
 from __future__ import annotations
 
+import copy
 import io
 import json
 import math
@@ -31,6 +32,17 @@ from .core import _is_link_or_junction as _core_is_link_or_junction
 from . import merge as _merge
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
+
+STORY_STYLE_CHOICES = ("warm", "humorous", "adventurous", "documentary")
+DEFAULT_STORY_STYLE = "warm"
+AI_HISTORY_FILE = "storyboard_ai_history.json"
+AI_HISTORY_SCHEMA = "storyboard-ai-history-v1"
+AI_HISTORY_LIMIT = 5
+FEEDBACK_PREVIEW_CHARS = 160
+
+
+def _feedback_preview(feedback: str) -> str:
+    return " ".join(feedback.split())[:FEEDBACK_PREVIEW_CHARS]
 from .render import crop_eligibility_and_bands
 
 CREATOR_STATE_SCHEMA = "creator-state-v1"
@@ -324,6 +336,7 @@ def _clean_state(
         "caption_style": {"cinema", "adaptive", "box"},
         "video_encoder": {"auto", "libx264", "h264_qsv"},
         "narrator_mode": {"auto", "we", "i", "impersonal"},
+        "story_style": set(STORY_STYLE_CHOICES),
     }
     for key, allowed in choices.items():
         if key in state:
@@ -350,11 +363,22 @@ def _clean_state(
         if sum(len(key) + len(value) for key, value in normalized_mapping.items()) > 16000:
             raise ValueError("Mapa odpowiedzi na pytania jest za długa.")
         previous["answers_by_question"] = normalized_mapping
-    for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos"):
+    for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos", "ai_manual_edit_since_ai"):
         if key in state:
             if not isinstance(state[key], bool):
                 raise ValueError(f"Pole {key} musi być włączone albo wyłączone.")
             previous[key] = state[key]
+    if "ai_undo_count" in state:
+        value = state["ai_undo_count"]
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= AI_HISTORY_LIMIT:
+            raise ValueError("Nieprawidłowa liczba cofnięć AI.")
+        previous["ai_undo_count"] = value
+    for key, limit in (("last_ai_feedback_preview", FEEDBACK_PREVIEW_CHARS), ("last_ai_saved_at", 64)):
+        if key in state:
+            value = state[key]
+            if not isinstance(value, str) or len(value) > limit:
+                raise ValueError(f"Nieprawidłowa wartość pola {key}.")
+            previous[key] = value
     for key in ("min_scenes", "max_scenes"):
         if key in state:
             value = state[key]
@@ -668,7 +692,12 @@ class CreatorApp:
     def _state(self, folder: Path) -> dict[str, Any]:
         path = folder / "creator_state.json"
         voice_ids = self._tts_voice_ids()
-        default_state = {"landscape_fit": self._default_landscape_fit()}
+        default_state = {
+            "landscape_fit": self._default_landscape_fit(),
+            "story_style": DEFAULT_STORY_STYLE,
+            "ai_undo_count": 0,
+            "ai_manual_edit_since_ai": False,
+        }
         if path.is_symlink():
             return _clean_state({}, base=default_state, voice_ids=voice_ids)
         if not path.is_file():
@@ -1655,6 +1684,60 @@ class CreatorApp:
             self._assert_project_idle(project_id)
             return self._edit_scene_unlocked(project_id, operation)
 
+    def _ai_history(self, folder: Path) -> list[dict[str, Any]]:
+        path = folder / AI_HISTORY_FILE
+        if path.is_symlink() or not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict) or data.get("schema_version") != AI_HISTORY_SCHEMA or not isinstance(data.get("snapshots"), list):
+            return []
+        snapshots = [
+            item for item in data["snapshots"]
+            if isinstance(item, dict) and isinstance(item.get("storyboard"), dict)
+        ]
+        return snapshots[-AI_HISTORY_LIMIT:]
+
+    @staticmethod
+    def _write_ai_history(folder: Path, stack: list[dict[str, Any]]) -> None:
+        _atomic_write_json(folder / AI_HISTORY_FILE, {"schema_version": AI_HISTORY_SCHEMA, "snapshots": stack[-AI_HISTORY_LIMIT:]})
+
+    def _sync_ai_undo_state(self, folder: Path, stack: list[dict[str, Any]]) -> None:
+        top = stack[-1] if stack else {}
+        self._save_state(folder, {
+            "ai_undo_count": len(stack),
+            "last_ai_feedback_preview": str(top.get("feedback_preview", "") or ""),
+            "last_ai_saved_at": str(top.get("saved_at", "") or ""),
+            "ai_manual_edit_since_ai": False,
+        })
+
+    def _push_ai_snapshot(self, folder: Path, previous_storyboard: dict[str, Any], feedback: str) -> None:
+        stack = self._ai_history(folder)
+        stack.append({
+            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "feedback_preview": _feedback_preview(feedback),
+            "storyboard": previous_storyboard,
+        })
+        stack = stack[-AI_HISTORY_LIMIT:]
+        self._write_ai_history(folder, stack)
+        self._sync_ai_undo_state(folder, stack)
+
+    def undo_ai_storyboard(self, project_id: str) -> dict[str, Any]:
+        with self._project_lock(project_id):
+            self._assert_project_idle(project_id)
+            folder = self._project_dir(project_id)
+            stack = self._ai_history(folder)
+            if not stack:
+                raise ValueError("Nie ma poprzedniej wersji scenariusza po poprawce AI do cofnięcia.")
+            saved = self.save_storyboard(project_id, copy.deepcopy(stack[-1]["storyboard"]), preserve_plan_checks=True)
+            remaining = stack[:-1]
+            self._write_ai_history(folder, remaining)
+            self._sync_ai_undo_state(folder, remaining)
+            decorated = self._summary(project_id, folder).get("storyboard") or saved
+            return {"storyboard": decorated, "ai_undo_count": len(remaining)}
+
     def _edit_scene_unlocked(self, project_id: str, operation: dict[str, Any]) -> dict[str, Any]:
         folder = self._project_dir(project_id)
         storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
@@ -1766,6 +1849,9 @@ class CreatorApp:
             project_id, {**storyboard, "scenes": scenes},
             allow_duplicates=operation.get("allow_duplicate") is True,
         )
+        current_state = self._state(folder)
+        if current_state.get("ai_undo_count", 0) > 0 and not current_state.get("ai_manual_edit_since_ai"):
+            self._save_state(folder, {"ai_manual_edit_since_ai": True})
         decorated = self._summary(project_id, folder).get("storyboard") or saved
         return {"storyboard": decorated, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
 
@@ -2215,6 +2301,7 @@ class CreatorApp:
                     narrator_mode=payload.get("narrator_mode", state.get("narrator_mode", "auto")),
                     participants=payload.get("participants", state.get("credit_people", "")),
                     answers=payload.get("answers", state.get("answers", "")),
+                    story_style=payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE)),
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
@@ -2301,8 +2388,10 @@ class CreatorApp:
                                 stream=io.StringIO(), progress_callback=update,
                             )
                 prior_flag_scenes: list[dict[str, Any]] = []
+                prior_storyboard_snapshot: dict[str, Any] | None = None
                 try:
                     prior_storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+                    prior_storyboard_snapshot = copy.deepcopy(prior_storyboard)
                     prior_flag_scenes = [scene for scene in prior_storyboard.get("scenes", []) if isinstance(scene, dict)]
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
@@ -2319,6 +2408,7 @@ class CreatorApp:
                     narration_mode=payload.get("narration_mode", state.get("narration_mode", "subtitles")),
                     include_videos=state.get("ai_include_videos", False),
                     video_default_clip_s=self._video_default_clip_s(),
+                    story_style=payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE)),
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 15)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
@@ -2341,6 +2431,9 @@ class CreatorApp:
                     except (OSError, ValueError, json.JSONDecodeError):
                         pass
                 self.save_storyboard(project_id, storyboard_doc, preserve_plan_checks=True)
+                feedback_text = payload.get("feedback")
+                if isinstance(feedback_text, str) and feedback_text.strip() and prior_storyboard_snapshot is not None:
+                    self._push_ai_snapshot(folder, prior_storyboard_snapshot, feedback_text.strip())
                 response = {"scene_count": result.get("scene_count", 0)}
                 if isinstance(result.get("visual_review"), dict):
                     response["visual_review"] = result["visual_review"]
@@ -3006,6 +3099,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/state", path):
                     project_id = path.split("/")[3]
                     result = {"state": app.save_project_state(project_id, data)}
+                elif re.fullmatch(r"/api/projects/[^/]+/storyboard/undo-ai", path):
+                    project_id = path.split("/")[3]
+                    result = app.undo_ai_storyboard(project_id)
                 elif re.fullmatch(r"/api/project/[^/]+/scene", path):
                     project_id = path.split("/")[3]
                     result = app.edit_scene(project_id, data)
