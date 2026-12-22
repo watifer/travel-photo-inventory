@@ -476,6 +476,16 @@
         background: #111;
         border-radius: 8px;
       }
+      .scene-video-placeholder {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #cfd8df;
+        font-size: 0.9rem;
+        text-align: center;
+        cursor: pointer;
+        user-select: none;
+      }
       .video-clip-range {
         display: grid;
         grid-template-columns: repeat(2, minmax(100px, 1fr));
@@ -3432,6 +3442,8 @@
       const documentPipSupported = () => typeof window.documentPictureInPicture?.requestWindow === "function";
       function bindPictureInPictureButton(video, button, controls = null) {
         button.hidden = !(documentPipSupported() || document.pictureInPictureEnabled);
+        // Where Document PiP exists, hide the browser's native PiP entry (and its ±10 s menu) in the ⋮ menu.
+        video.disablePictureInPicture = documentPipSupported();
         const labelFor = (open) => { button.textContent = open ? "Zamknij okno w oknie" : "Okno w oknie"; };
         button.onclick = async () => {
           try {
@@ -3467,8 +3479,13 @@
           .pip-range { margin-left: auto; font-variant-numeric: tabular-nums; color: #cfd8df; }
         `;
         doc.head.append(style);
-        // Leave a marker where the video lived on the scene card, so it can return there.
-        const placeholder = document.createComment("pip-placeholder");
+        // Keep the scene card's layout: a same-sized placeholder takes the video's place until it returns.
+        const placeholder = document.createElement("div");
+        placeholder.className = "scene-video-preview scene-video-placeholder";
+        placeholder.dataset.pipPlaceholder = "";
+        placeholder.textContent = "Odtwarzanie w oknie…";
+        placeholder.title = "Przejdź do okna podglądu";
+        placeholder.onclick = () => win.focus();
         video.before(placeholder);
         const stage = doc.createElement("div");
         stage.className = "pip-stage";
