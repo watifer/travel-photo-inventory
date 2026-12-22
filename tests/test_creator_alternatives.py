@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import math
 import tempfile
 import unittest
@@ -356,6 +357,31 @@ class MomentAndGeoRankingTests(unittest.TestCase):
             [overflow_a, overflow_b, beyond_radius, missing_gps, later_id, outside_window, undated_id],
         )
         self.assertTrue(all("similarity" not in card for card in similar))
+
+    def test_empty_query_displays_frames_chronologically_not_by_distance_from_base(self):
+        # Base 15:18:22; an earlier frame (10:49) sits farther from the base than a
+        # later one (15:40). The panel must list them in time order, not by |delta|.
+        earlier, later = "000000000003", "000000000004"
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2026-12-02T15:18:22"),
+            earlier: self._photo(earlier, taken_at="2026-12-02T10:49:04"),
+            later: self._photo(later, taken_at="2026-12-02T15:40:00"),
+        }
+        result = self.rank(photos, vision_config={"same_moment_window_minutes": 5})
+        self.assertEqual([card["photo_id"] for card in result["similar"]], [earlier, later])
+
+    def test_empty_query_orders_timezone_aware_and_naive_times_on_one_timeline(self):
+        # The earlier frame carries an explicit offset (same wall clock, local zone);
+        # it must not be pushed behind the naive later frame.
+        earlier, later = "000000000003", "000000000004"
+        earlier_aware = datetime(2026, 12, 2, 10, 49, 4).astimezone().isoformat()
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2026-12-02T15:18:22"),
+            earlier: self._photo(earlier, taken_at=earlier_aware),
+            later: self._photo(later, taken_at="2026-12-02T15:40:00"),
+        }
+        result = self.rank(photos, vision_config={"same_moment_window_minutes": 5})
+        self.assertEqual([card["photo_id"] for card in result["similar"]], [earlier, later])
 
     def test_whitespace_query_is_identical_to_empty_query(self):
         photos = {

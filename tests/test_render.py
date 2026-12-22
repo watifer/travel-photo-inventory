@@ -887,6 +887,12 @@ class RendererTests(unittest.TestCase):
         rows = _credits_rows("Podróż", credits)
         headings = [row.text for row in rows if row.kind == "heading"]
         self.assertEqual(headings, ["Wystąpili", "Film realizowany był w", "Muzyka"])
+        new_rows = _credits_rows("Podróż", CreditsData(None, None, (
+            CreditsSection("Lokalizacja", ("południowy Oman, na wschód i zachód od Salalah",)),
+        )))
+        new_headings = [row.text for row in new_rows if row.kind == "heading"]
+        self.assertEqual(new_headings, ["Lokalizacja"])
+        self.assertEqual([row.text for row in new_rows if row.kind == "body"], ["południowy Oman", "na wschód i zachód od Salalah"])
         body = [row.text for row in rows if row.kind == "body"]
         self.assertEqual(body, [
             "Ania i Tomek", "sympatyczne wielbłądy", "Rotana i Fanar hotel",

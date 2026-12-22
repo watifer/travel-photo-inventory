@@ -194,6 +194,20 @@ def _parse_taken_at(value: Any) -> datetime | None:
         return None
 
 
+def _chronological_epoch(value: datetime | None) -> float | None:
+    """Comparable epoch for chronological order.
+
+    Naive wall-clock times are read in local time (as project_scan does), so
+    EXIF-style naive values and timezone-aware values sort on one timeline.
+    """
+    if value is None:
+        return None
+    try:
+        return (value if value.utcoffset() is not None else value.astimezone()).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _coordinates_for_photo(photo: Any) -> tuple[float, float] | None:
     """Return validated decimal-degree coordinates, or None for incomplete GPS."""
     gps = photo.get("gps") if isinstance(photo, dict) else None
@@ -354,47 +368,43 @@ def rank_alternatives(
     blocked = set(same_ids) | {photo_id} | exclude_set
     result_limit = max(1, min(24, int(result_limit)))
     if not query:
-        def chronological_key(candidate_id: str) -> tuple[Any, ...]:
-            candidate = by_id[candidate_id]
-            relative_path = candidate.get("relative_path")
-            path_key = (relative_path if isinstance(relative_path, str) else str(relative_path or "")).casefold()
-            candidate_taken_at = _parse_taken_at(candidate.get("taken_at"))
+        base_epoch = _chronological_epoch(base_taken_at)
 
-            if base_taken_at is None:
-                if candidate_taken_at is not None:
-                    return (0, candidate_taken_at.isoformat().casefold(), path_key, candidate_id)
-                return (1, path_key, candidate_id)
+        def _path_key(candidate_id: str) -> str:
+            relative_path = by_id[candidate_id].get("relative_path")
+            return (relative_path if isinstance(relative_path, str) else str(relative_path or "")).casefold()
 
-            if candidate_taken_at is None:
-                return (1, path_key, candidate_id)
-            base_is_aware = base_taken_at.utcoffset() is not None
-            candidate_is_aware = candidate_taken_at.utcoffset() is not None
-            if base_is_aware == candidate_is_aware:
-                try:
-                    delta_s = abs((candidate_taken_at - base_taken_at).total_seconds())
-                except (TypeError, ValueError, OverflowError):
-                    delta_s = None
-                if delta_s is not None:
-                    distance_m = candidate_distance(candidate_id)
-                    return (
-                        0, 0, delta_s, distance_m is None,
-                        distance_m if distance_m is not None else math.inf,
-                        candidate_id,
-                    )
+        def display_key(candidate_id: str) -> tuple[Any, ...]:
+            # Shown list is strictly chronological by taken_at, then path, then id.
+            epoch = _chronological_epoch(_parse_taken_at(by_id[candidate_id].get("taken_at")))
+            if epoch is None:
+                return (1, _path_key(candidate_id), candidate_id)
+            return (0, epoch, _path_key(candidate_id), candidate_id)
 
-            # Valid but timezone-incompatible timestamps have no comparable
-            # delta; keep them after comparable dates and sort them stably.
-            return (0, 1, candidate_taken_at.isoformat().casefold(), path_key, candidate_id)
+        def selection_key(candidate_id: str) -> tuple[Any, ...]:
+            # Which frames make the cut: the nearest in time to the base photo
+            # (then closer GPS). Only the selection uses distance; display does not.
+            if base_epoch is None:
+                return display_key(candidate_id)
+            epoch = _chronological_epoch(_parse_taken_at(by_id[candidate_id].get("taken_at")))
+            if epoch is None:
+                return (1, _path_key(candidate_id), candidate_id)
+            distance_m = candidate_distance(candidate_id)
+            return (
+                0, abs(epoch - base_epoch), distance_m is None,
+                distance_m if distance_m is not None else math.inf, candidate_id,
+            )
 
-        chronological_ids = sorted(
+        selected_ids = sorted(
             (candidate_id for candidate_id in by_id if candidate_id not in blocked),
-            key=chronological_key,
-        )
+            key=selection_key,
+        )[:result_limit]
+        chronological_ids = sorted(selected_ids, key=display_key)
         return {
             "same_moment": [_photo_card(project_id, by_id[pid]) for pid in same_ids],
             "similar": [
                 _photo_card(project_id, by_id[candidate_id])
-                for candidate_id in chronological_ids[:result_limit]
+                for candidate_id in chronological_ids
             ],
         }
 

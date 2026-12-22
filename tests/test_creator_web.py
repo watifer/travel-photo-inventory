@@ -735,6 +735,72 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.save_settings({"use_folder_tags": "yes"})
 
+    def test_settings_save_keeps_config_comments_and_refuses_to_overwrite_unreadable_yaml(self):
+        config = self.root / "config.yaml"
+        config.write_text(
+            "# Mój klucz modelu, nie kasować\n"
+            "model: stary-model  # zostaw ten komentarz\n"
+            "ai:\n"
+            "  # opcja folderów\n"
+            "  use_folder_tags: false\n",
+            encoding="utf-8",
+        )
+        self.app.save_settings({"use_folder_tags": True})
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("# Mój klucz modelu, nie kasować", text)
+        self.assertIn("# zostaw ten komentarz", text)
+        self.assertIn("# opcja folderów", text)
+        self.assertIn("use_folder_tags: true", text)
+        self.assertIn("model: stary-model", text)
+        broken = "model: [unclosed\n"
+        config.write_text(broken, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "nie daje się odczytać"):
+            self.app.save_settings({"use_folder_tags": True})
+        self.assertEqual(config.read_text(encoding="utf-8"), broken)
+
+    def test_ui_contract_for_stage1_controls(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for expected in (
+            "Wstaw jako scenę nr",
+            "picker-insert-number",
+            "Lokalizacja",
+            "Odśwież zdjęcia i wyszukiwanie",
+            "refreshFolderForAlternatives",
+            "Zaskocz mnie",
+            "Chronologicznie",
+        ):
+            self.assertIn(expected, html)
+        self.assertNotIn("Film realizowany był w", html)
+        self.assertNotIn("Odśwież indeks ONNX", html)
+
+    def test_adding_media_at_scene_number_k_inserts_without_overwriting(self):
+        scenes = [
+            {"scene_type": "photo", "photo_id": pid, "caption": f"S{n}", "duration_s": 4.0, "facts_used": [], "uncertain": False}
+            for n, pid in enumerate(["000000000011", "000000000012", "000000000013"], start=1)
+        ]
+        new_id = "000000000014"
+        # Only the insertion position is under test; photo-membership validation is skipped here.
+        captured: list[list[dict]] = []
+
+        def fake_save(project_id, storyboard, **_kwargs):
+            captured.append(storyboard["scenes"])
+            return {"scenes": storyboard["scenes"]}
+
+        def photo_order_after(index):
+            current = [dict(scene) for scene in scenes]
+            with patch.object(self.app, "_read_json", return_value={"title": "Test", "scenes": current}), \
+                    patch.object(self.app, "save_storyboard", side_effect=fake_save), \
+                    patch.object(self.app, "_summary", return_value={}), \
+                    patch.object(self.app, "_manifest", return_value={"photos": []}):
+                self.app.edit_scene(self.project_id, {"action": "add", "photo_id": new_id, "index": index, "caption": ""})
+            return [scene["photo_id"] for scene in captured[-1]]
+
+        # Position k (1-based) maps to backend index k-2: the picker sends k-2.
+        self.assertEqual(photo_order_after(-1), [new_id, "000000000011", "000000000012", "000000000013"])  # k = 1
+        self.assertEqual(photo_order_after(0), ["000000000011", new_id, "000000000012", "000000000013"])  # k = 2
+        self.assertEqual(photo_order_after(1), ["000000000011", "000000000012", new_id, "000000000013"])  # k = 3
+        self.assertEqual(photo_order_after(2), ["000000000011", "000000000012", "000000000013", new_id])  # k = N+1, end
+
     def test_storyboard_feedback_describes_missing_active_scene_photos_first(self):
         self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [
             {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
@@ -856,7 +922,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Najbliższe czasowo / wyniki wyszukiwania (żółta ramka)", html)
         self.assertIn("Wyczyść", html)
         self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
-        self.assertIn("Odśwież indeks ONNX", html)
+        self.assertIn("Odśwież zdjęcia i wyszukiwanie", html)
+        self.assertNotIn("Odśwież indeks ONNX", html)
         self.assertIn("/search?query=", html)
         self.assertIn('mediaFilter==="photo"?"&media_type=photo":""', compact(compact_script(html)))
         self.assertIn("Pokaż też już użyte", html)
@@ -870,7 +937,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('results.replaceChildren()', compact_js)
         self.assertNotIn("obraz↔obraz", html)
         self.assertIn("Wystąpili", html)
-        self.assertIn("Film realizowany był w", html)
+        self.assertIn("Lokalizacja", html)
+        self.assertNotIn("Film realizowany był w", html)
         self.assertIn("Muzyka", html)
         self.assertIn("id=\"creditOther\"", html)
         self.assertIn("Jeden utwór w linii", html)

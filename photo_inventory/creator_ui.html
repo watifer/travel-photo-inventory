@@ -1076,6 +1076,10 @@
                 <option value="naturalne" selected>Naturalne</option>
                 <option value="dynamiczne">Dynamiczne</option>
               </select>
+              <div class="help">
+                Działa przy nowych pomysłach, scenariuszu i „Popraw przez AI”; nie zmienia wstecz scen, które już są ułożone.
+                Spokojne: podpisy ok. 5,5–6,5 s. Naturalne: ok. 4,5–5,5 s. Dynamiczne: ok. 3,5–4,2 s, zwięzłe podpisy.
+              </div>
             </div>
             <div class="field">
               <label for="ordering">Układ historii</label
@@ -1085,6 +1089,11 @@
                 <option value="thematic">Tematycznie</option>
                 <option value="person">Wokół wybranej osoby</option>
               </select>
+              <div class="help">
+                Działa przy nowych pomysłach, scenariuszu i „Popraw przez AI”; nie zmienia wstecz scen, które już są ułożone.
+                Zaskocz mnie: AI może przestawiać kadry pod historię. Chronologicznie: sztywna kolejność dat zdjęć.
+                Tematycznie lub wokół osoby: kolejność według motywu albo wybranej osoby.
+              </div>
             </div>
             <div class="field">
               <label for="narratorMode">Kto opowiada (podmiot narracji)</label
@@ -1152,7 +1161,7 @@
                 />
               </div>
               <div class="field">
-                <label>Film realizowany był w</label
+                <label>Lokalizacja</label
                 ><input id="creditPlaces" maxlength="500" />
               </div>
               <div class="field">
@@ -2486,6 +2495,35 @@
           );
         }
       }
+      function waitForJob(jobId, onUpdate = null) {
+        return new Promise((resolve, reject) => {
+          pollJob(jobId, (job) => {
+            if (typeof onUpdate === "function") onUpdate(job);
+            if (job.status === "done") resolve(job);
+            else if (job.status === "error") reject(new Error(job.error || job.message || "Zadanie nie powiodło się."));
+          });
+        });
+      }
+      async function refreshFolderForAlternatives(button) {
+        if (!project) return "";
+        project.busy = true;
+        project.busy_message = "Odświeżanie folderu źródłowego…";
+        syncActions();
+        try {
+          const started = await api(`/api/project/${encodeURIComponent(project.project_id)}/rescan`, {});
+          const job = await waitForJob(started.job_id, (update) => {
+            if (button && update.message) button.textContent = update.message;
+          });
+          await refreshProject();
+          return job.result?.summary || "";
+        } finally {
+          if (project) {
+            project.busy = false;
+            project.busy_message = "";
+            syncActions();
+          }
+        }
+      }
       function pollJob(id, callback, { unlockProjectOnFailure = false } = {}) {
         let stopped = false;
         let timer = null;
@@ -3469,7 +3507,12 @@
             };
             const commitRange = async () => {
               const startValue = parseVideoTime(from.value);
-              const endValue = parseVideoTime(to.value);
+              let endValue = parseVideoTime(to.value);
+              const clipLimit = Number(media.duration_s);
+              // Tenths rounding can overshoot the real end by a hair; snap back to the clip end.
+              if (Number.isFinite(endValue) && Number.isFinite(clipLimit) && endValue > clipLimit && endValue - clipLimit <= 0.05) {
+                endValue = clipLimit;
+              }
               if (Number.isFinite(startValue) && Number.isFinite(endValue) && endValue <= startValue) {
                 showNotice("Koniec musi być późniejszy niż początek");
                 restoreRangeInputs();
@@ -3517,7 +3560,11 @@
             setEnd.className = "btn secondary";
             setEnd.textContent = "Ustaw koniec z podglądu";
             setEnd.onclick = () => {
-              to.value = formatVideoTime(visual.currentTime || 0);
+              const duration = Number(media.duration_s) || Number(visual.duration) || 0;
+              const reached = Math.min(duration, Math.max(0, visual.currentTime || 0));
+              // At (or within a hair of) the end, take the exact clip end; otherwise round down to tenths.
+              const endValue = duration && reached >= duration - 0.05 ? duration : Math.floor(reached * 10) / 10;
+              to.value = formatVideoTime(endValue);
               commitRange();
             };
             const pipButton = document.createElement("button");
@@ -3525,7 +3572,25 @@
             pipButton.type = "button";
             pipButton.textContent = "Okno w oknie";
             bindPictureInPictureButton(visual, pipButton);
-            previewButtons.append(setStart, setEnd, pipButton);
+            const nudgePreview = (delta) => {
+              const duration = Number(media.duration_s) || Number(visual.duration) || 0;
+              visual.currentTime = Math.min(duration, Math.max(0, (visual.currentTime || 0) + delta));
+            };
+            const backOneSecond = document.createElement("button");
+            backOneSecond.className = "btn ghost";
+            backOneSecond.type = "button";
+            backOneSecond.textContent = "−1 s";
+            backOneSecond.title = "Cofnij podgląd o 1 sekundę";
+            backOneSecond.setAttribute("aria-label", "Cofnij podgląd o 1 sekundę");
+            backOneSecond.onclick = () => nudgePreview(-1);
+            const forwardOneSecond = document.createElement("button");
+            forwardOneSecond.className = "btn ghost";
+            forwardOneSecond.type = "button";
+            forwardOneSecond.textContent = "+1 s";
+            forwardOneSecond.title = "Przesuń podgląd o 1 sekundę do przodu";
+            forwardOneSecond.setAttribute("aria-label", "Przesuń podgląd o 1 sekundę do przodu");
+            forwardOneSecond.onclick = () => nudgePreview(1);
+            previewButtons.append(backOneSecond, forwardOneSecond, setStart, setEnd, pipButton);
             const selectedSpan = document.createElement("div");
             selectedSpan.className = "muted video-selected-span";
             selectedSpan.textContent = `Wybrany fragment: ${formatVideoTime(clipEnd - clipStart)} z ${formatVideoTime(media.duration_s)}`;
@@ -3976,13 +4041,24 @@
           const indexButton = document.createElement("button");
           indexButton.type = "button";
           indexButton.className = hasOnnxIndex ? "btn ghost" : "btn secondary";
-          indexButton.textContent = hasOnnxIndex ? "Odśwież indeks ONNX" : "Indeksuj zdjęcia lokalnie (ONNX)";
+          indexButton.textContent = "Odśwież zdjęcia i wyszukiwanie";
           const panelControls = document.createElement("div");
           panelControls.className = "alt-panel-controls";
           panelControls.append(showUsedLabel, indexButton);
           panel.append(panelControls);
           indexButton.onclick = async () => {
             indexButton.disabled = true;
+            indexButton.textContent = "Odświeżanie folderu…";
+            let folderSummary = "";
+            try {
+              folderSummary = await refreshFolderForAlternatives(indexButton);
+            } catch (error) {
+              indexButton.disabled = false;
+              indexButton.textContent = "Odśwież zdjęcia i wyszukiwanie";
+              humanError(error);
+              return;
+            }
+            indexButton.textContent = "Indeksowanie zdjęć…";
             try {
               const result = await api(
                 "/api/project/" + encodeURIComponent(project.project_id) + "/vision/index",
@@ -3999,7 +4075,7 @@
                   panel.remove();
                   try {
                     await showAlternatives(index, photoId, showUsed.checked);
-                    toast("Indeks zdjęć zapisany lokalnie.");
+                    toast([folderSummary, "Indeks zdjęć zapisany lokalnie."].filter(Boolean).join(" "));
                   } finally {
                     if (project) {
                       project.busy = false;
@@ -4020,8 +4096,10 @@
                 }
               }, { unlockProjectOnFailure: true });
             } catch (error) {
+              // The folder is already refreshed; the index step alone failed (e.g. ONNX not installed).
               indexButton.disabled = false;
               indexButton.textContent = "Ponów indeksowanie lokalne";
+              if (folderSummary) toast(folderSummary);
               if (project) {
                 project.busy = false;
                 project.busy_message = "";
@@ -4050,6 +4128,16 @@
             () => includeUsed ? [] : activeScenarioPhotoIds(index),
             includeUsed,
           );
+          const closeBottom = document.createElement("button");
+          closeBottom.className = "btn ghost alt-panel-close-bottom";
+          closeBottom.type = "button";
+          closeBottom.textContent = "Zamknij alternatywy";
+          closeBottom.onclick = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            panel.remove();
+          };
+          panel.append(closeBottom);
           card?.append(panel);
         } catch (error) {
           humanError(error);
@@ -4058,12 +4146,33 @@
           );
         }
       }
+      let photoPickerInsertNumber = null;
+      let photoPickerRefresh = null;
+      function photoPickerOpen() {
+        return !$("photoPicker").classList.contains("hidden");
+      }
+      function pickerAfterIndex() {
+        // The backend inserts after `index`, so a 1-based position k maps to index k-2.
+        const total = project?.storyboard?.scenes?.length || 0;
+        const requested = Number.isFinite(photoPickerInsertNumber) ? Math.trunc(photoPickerInsertNumber) : total + 1;
+        return Math.max(1, Math.min(total + 1, requested)) - 2;
+      }
+      function syncPickerInsertInput() {
+        const input = document.querySelector("#photoPicker .picker-insert-number");
+        if (!input) return;
+        const total = project?.storyboard?.scenes?.length || 0;
+        input.max = String(total + 1);
+        const shown = Number.isFinite(photoPickerInsertNumber) ? photoPickerInsertNumber : total + 1;
+        input.value = String(Math.max(1, Math.min(total + 1, Math.trunc(shown))));
+      }
       async function addPhotoToStoryboard(photo, afterIndex = null, allowUsed = false) {
         const used = sceneNumberForPhoto(photo.photo_id);
         if (used && !allowUsed) {
           toast(`To zdjęcie jest już użyte w Scenie ${used}.`);
           return null;
         }
+        const fromPicker = afterIndex === null && photoPickerOpen();
+        if (fromPicker) afterIndex = pickerAfterIndex();
         const newIndex =
           afterIndex === null
             ? project.storyboard.scenes.length
@@ -4076,15 +4185,26 @@
           allow_duplicate: allowUsed,
         });
         if (!result) return;
+        closePhotoLightbox();
+        if (fromPicker) {
+          // Keep the picker open so several frames can be inserted in a row (10, 11, 12, …).
+          photoPickerInsertNumber = newIndex + 2;
+          syncPickerInsertInput();
+          if (typeof photoPickerRefresh === "function") photoPickerRefresh();
+          toast(`Dodano zdjęcie jako Scena ${newIndex + 1}. Następne wstawi się jako Scena ${newIndex + 2}.`);
+          highlightScene(newIndex);
+          return;
+        }
         $("photoPicker").classList.add("hidden");
         $("photoPicker").replaceChildren();
-        closePhotoLightbox();
         toast(
           `Dodano zdjęcie jako Scena ${newIndex + 1} (bez napisu — oddech wizualny)`,
         );
         highlightScene(newIndex);
       }
       async function addVideoToStoryboard(media, afterIndex = null, clipStart = 0, clipEnd = null) {
+        const fromPicker = afterIndex === null && photoPickerOpen();
+        if (fromPicker) afterIndex = pickerAfterIndex();
         const duration = Number(media.duration_s);
         const start = Number(clipStart);
         const end = clipEnd === null ? Math.min(duration, Number(project.video_default_clip_s) || 5) : Number(clipEnd);
@@ -4098,6 +4218,14 @@
           clip_start_s: start, clip_end_s: end, video_audio: "muted",
         });
         if (!result) return null;
+        if (fromPicker) {
+          photoPickerInsertNumber = newIndex + 2;
+          syncPickerInsertInput();
+          if (typeof photoPickerRefresh === "function") photoPickerRefresh();
+          toast(`Dodano klip jako Scena ${newIndex + 1} · ${formatVideoTime(end - start)}. Następny wstawi się jako Scena ${newIndex + 2}.`);
+          highlightScene(newIndex);
+          return result;
+        }
         $("photoPicker").classList.add("hidden");
         $("photoPicker").replaceChildren();
         toast(`Dodano klip jako Scena ${newIndex + 1} · ${formatVideoTime(end - start)} (domyślnie wyciszony)`);
@@ -4190,6 +4318,11 @@
           const picker = $("photoPicker");
           picker.replaceChildren();
           picker.classList.remove("hidden");
+          photoPickerInsertNumber = (project?.storyboard?.scenes?.length || 0) + 1;
+          photoPickerRefresh = () => {
+            if (activeQuery) search();
+            else renderChronology();
+          };
           const toolbar = document.createElement("div");
           toolbar.className = "alt-search";
           const input = document.createElement("input");
@@ -4241,10 +4374,25 @@
             };
             mediaTypeFilters.append(filter);
           }
-          toolbar.append(input, buttons, showUsedLabel, mediaTypeFilters, hint);
+          const insertLabel = document.createElement("label");
+          insertLabel.className = "muted picker-insert-label";
+          insertLabel.append(document.createTextNode("Wstaw jako scenę nr "));
+          const insertInput = document.createElement("input");
+          insertInput.type = "number";
+          insertInput.className = "picker-insert-number";
+          insertInput.min = "1";
+          insertInput.step = "1";
+          insertInput.setAttribute("aria-label", "Numer sceny, pod którą wstawić zdjęcie lub wideo");
+          insertInput.oninput = () => {
+            const parsed = Number.parseInt(insertInput.value, 10);
+            photoPickerInsertNumber = Number.isFinite(parsed) ? parsed : null;
+          };
+          insertLabel.append(insertInput);
+          toolbar.append(insertLabel, input, buttons, showUsedLabel, mediaTypeFilters, hint);
           const results = document.createElement("div");
           results.className = "photo-picker-results";
           picker.append(toolbar, results);
+          syncPickerInsertInput();
           const hiddenIds = () => includeUsed ? [] : activeScenarioPhotoIds();
           const renderGrid = (photos) => {
             const grid = document.createElement("div");

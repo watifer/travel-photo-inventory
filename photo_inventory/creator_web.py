@@ -401,6 +401,42 @@ def _clean_state(
     return previous
 
 
+def _ruamel_yaml() -> Any:
+    try:
+        from ruamel.yaml import YAML
+    except ImportError as exc:
+        raise ValueError(
+            'Brakuje pakietu ruamel.yaml potrzebnego do zapisu config.yaml. '
+            'Zainstaluj go poleceniem: python -m pip install -e ".[ai]"'
+        ) from exc
+    yaml_rt = YAML(typ="rt")
+    yaml_rt.preserve_quotes = True
+    yaml_rt.width = 4096
+    return yaml_rt
+
+
+def _new_commented_map() -> Any:
+    from ruamel.yaml.comments import CommentedMap
+    return CommentedMap()
+
+
+def _load_config_document(text: str) -> Any:
+    """Parse YAML keeping comments; an empty file is an empty mapping."""
+    loaded = _ruamel_yaml().load(text)
+    if loaded is None:
+        return _new_commented_map()
+    if not isinstance(loaded, dict):
+        raise ValueError("korzeń config.yaml musi być mapą")
+    return loaded
+
+
+def _dump_config_document(document: Any) -> str:
+    import io
+    buffer = io.StringIO()
+    _ruamel_yaml().dump(document, buffer)
+    return buffer.getvalue()
+
+
 class ProjectBusyError(RuntimeError):
     """Raised when a project is being modified by a background job."""
 
@@ -719,7 +755,7 @@ class CreatorApp:
             sections = []
             for heading, line in (
                 ("Wystąpili", state.get("credit_people", "")),
-                ("Film realizowany był w", state.get("credit_places", "")),
+                ("Lokalizacja", state.get("credit_places", "")),
                 ("Muzyka", state.get("credit_other", "")),
             ):
                 if line:
@@ -1803,37 +1839,56 @@ class CreatorApp:
         if use_folder_tags is not None and not isinstance(use_folder_tags, bool):
             raise ValueError("use_folder_tags musi być wartością logiczną.")
         if model or use_folder_tags is not None or tts_model is not None or tts_rpm is not None:
-            import yaml
-            raw = {}
-            if self.config_path.is_file() and not self.config_path.is_symlink():
-                try:
-                    prior = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
-                    if isinstance(prior, dict):
-                        raw = prior
-                except Exception:
-                    raw = {}
+            # Round-trip edit: only the changed values are touched, so comments and
+            # the layout of the user's config.yaml survive the save.
+            document = self._config_document_for_update()
             if model:
-                raw["model"] = model.strip()
-                raw["vision_model"] = vision_model.strip()
+                document["model"] = model.strip()
+                document["vision_model"] = vision_model.strip()
             if use_folder_tags is not None:
-                ai_options = raw.get("ai", {})
+                ai_options = document.get("ai")
                 if not isinstance(ai_options, dict):
-                    ai_options = {}
+                    ai_options = _new_commented_map()
                 ai_options["use_folder_tags"] = use_folder_tags
-                raw["ai"] = ai_options
+                document["ai"] = ai_options
             if tts_model is not None or tts_rpm is not None:
-                tts_options = raw.get("tts", {})
+                tts_options = document.get("tts")
                 if not isinstance(tts_options, dict):
-                    tts_options = {}
+                    tts_options = _new_commented_map()
                 if tts_model is not None:
                     tts_options["model"] = tts_model.strip()
                 if tts_rpm is not None:
                     tts_options["max_requests_per_minute"] = float(tts_rpm)
-                raw["tts"] = tts_options
+                document["tts"] = tts_options
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
-            self._write_text_atomic(self.config_path, text)
+            self._write_text_atomic(self.config_path, _dump_config_document(document))
         return self.settings()
+
+    def _config_document_for_update(self) -> Any:
+        """Load config.yaml for a round-trip edit, or a fresh copy of the example template.
+
+        An unreadable or non-mapping config.yaml is never replaced: the save is refused
+        so that existing settings are not silently lost.
+        """
+        if self.config_path.is_symlink():
+            raise ValueError("config.yaml jest dowiązaniem symbolicznym; nie zapisuję przez nie ustawień.")
+        _ruamel_yaml()  # missing package is reported as itself, not as a broken file
+        if self.config_path.is_file():
+            try:
+                document = _load_config_document(self.config_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # ruamel raises its own YAMLError hierarchy, plus OSError/ValueError
+                raise ValueError(
+                    "Nie można zapisać ustawień: config.yaml nie daje się odczytać jako mapa YAML. "
+                    f"Popraw plik ręcznie albo usuń go, a program utworzy nowy. ({type(exc).__name__})"
+                ) from exc
+            return document
+        template = self.repo_root / "config.example.yaml"
+        if template.is_file() and not template.is_symlink():
+            try:
+                return _load_config_document(template.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return _new_commented_map()
 
     def _friendly_error(self, error: Exception) -> str:
         message = str(error)[:1200]
