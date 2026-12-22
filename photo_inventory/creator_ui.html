@@ -2604,10 +2604,8 @@
           const r = await api("/api/dialog", { mode });
           pollJob(r.job_id, (j) => {
             if (j.status === "done" && j.result?.path) {
+              // The project name is never filled from the folder name; the user types it.
               $(inputId).value = j.result.path;
-              if (mode === "folder")
-                $("projectName").value =
-                  $("projectName").value || j.result.name || "";
             } else if (j.status === "error") toast(j.message);
           });
         } catch (e) {
@@ -3031,6 +3029,11 @@
       $("createBtn").onclick = async () => {
         await creatorDefaultsReady;
         const state = formState();
+        if (!state.project_name) {
+          $("createStatus").textContent = "Podaj nazwę projektu, aby przejść dalej.";
+          $("projectName").focus();
+          return;
+        }
         if (!state.source_dir) {
           $("createStatus").textContent =
             "Wybierz folder ze zdjęciami lub wpisz jego ścieżkę.";
@@ -3877,7 +3880,7 @@
           time.type = "number";
           time.min = isTitleCard ? "0.5" : "2";
           time.max = isTitleCard ? "120" : "12";
-          time.step = ".5";
+          time.step = ".1";
           time.value = scene.duration_s ?? (isTitleCard ? 2.5 : 4);
           time.onchange = () => editScene({ action: "update", index: i, duration_s: Number(time.value) });
           const minHint = document.createElement("small");

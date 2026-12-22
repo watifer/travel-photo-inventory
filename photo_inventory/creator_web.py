@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import secrets
+import unicodedata
 import shutil
 import stat
 import subprocess
@@ -39,9 +40,38 @@ RENDER_TEST_DIR = "test_renders"
 RENDER_TEST_NAME_RE = re.compile(r"test_s(\d{3})-(\d{3})_(draft|final)\.mp4")
 
 
-def _render_output_name(project_id: str, profile: str) -> str:
-    """Deterministic MP4 name built from the project slug, e.g. `sample-trip_draft.mp4`."""
-    return f"{safe_project_id(project_id)}_{profile}.mp4"
+_MP4_TRANSLITERATION = str.maketrans({
+    "ą": "a", "ć": "c", "ę": "e", "ł": "l", "ń": "n", "ó": "o", "ś": "s", "ź": "z", "ż": "z",
+    "Ą": "A", "Ć": "C", "Ę": "E", "Ł": "L", "Ń": "N", "Ó": "O", "Ś": "S", "Ź": "Z", "Ż": "Z",
+})
+
+
+def _mp4_stem(title: str | None) -> str | None:
+    """ASCII file-name stem from a project name: Polish letters are transliterated before
+    special characters are removed, so "plaży" becomes "plazy" rather than "pla-y"."""
+    if not isinstance(title, str) or not title.strip():
+        return None
+    translated = title.strip().translate(_MP4_TRANSLITERATION)
+    ascii_text = unicodedata.normalize("NFKD", translated).encode("ascii", "ignore").decode("ascii")
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", ascii_text).strip("._-")[:80]
+    return stem or None
+
+
+def _render_output_name(project_id: str, profile: str, title: str | None = None) -> str:
+    """Deterministic MP4 name, e.g. `Plazy-w-Gdansku_draft.mp4` (from the project name) or
+    `sample-trip_draft.mp4` (from the project slug when no name is available)."""
+    stem = _mp4_stem(title) or safe_project_id(project_id)
+    return f"{stem}_{profile}.mp4"
+
+
+def _render_output_candidates(project_id: str, profile: str, title: str | None) -> list[str]:
+    """Names to look for, newest first: current name, slug-based name from earlier builds,
+    and the pre-project legacy `output_<profile>.mp4`. Existing files are never renamed."""
+    names = [_render_output_name(project_id, profile, title)]
+    for name in (_render_output_name(project_id, profile), _legacy_output_name(profile)):
+        if name not in names:
+            names.append(name)
+    return names
 
 
 def _legacy_output_name(profile: str) -> str:
@@ -624,11 +654,12 @@ class CreatorApp:
                 except (OSError, UnicodeError):
                     last = None
         preferred = preferred_profile if isinstance(preferred_profile, str) and preferred_profile in RENDER_PROFILES else None
+        title = self._output_title(folder)
         candidates = [last]
         if preferred:
-            candidates += [_render_output_name(project_id, preferred), _legacy_output_name(preferred)]
-        candidates += [_render_output_name(project_id, "final"), "output_final.mp4",
-                       _render_output_name(project_id, "draft"), "output_draft.mp4"]
+            candidates += _render_output_candidates(project_id, preferred, title)
+        for profile in ("final", "draft"):
+            candidates += _render_output_candidates(project_id, profile, title)
         for filename in candidates:
             if filename and Path(filename).name == filename and filename.casefold().endswith(".mp4"):
                 path = folder / filename
@@ -2481,7 +2512,7 @@ class CreatorApp:
                     credits_path=folder / "credits.yaml" if state.get("include_credits", True) else None,
                     include_credits=state.get("include_credits", True),
                     include_outro=state.get("include_outro", True),
-                    output_path=folder / _render_output_name(folder.name, profile),
+                    output_path=folder / _render_output_name(folder.name, profile, state.get("project_name")),
                     force=True, progress_callback=update,
                 )
                 path = Path(result["output"])
@@ -2752,12 +2783,19 @@ class CreatorApp:
         output = folder / output_name
         if output.is_symlink() or not output.is_file():
             raise ValueError("Nie znaleziono bezpiecznego pliku filmu.")
-        # The download name is the deterministic `<projekt>_<profil>.mp4`, even for legacy `output_*.mp4` files.
+        # The download name is the deterministic `<nazwa projektu>_<profil>.mp4`, even for legacy files.
         profile = "final" if output_name.endswith("final.mp4") else "draft"
-        return output, _render_output_name(project_id, profile)
+        return output, _render_output_name(project_id, profile, self._output_title(folder))
+
+    def _output_title(self, folder: Path) -> str:
+        try:
+            title = self._state(folder).get("project_name")
+        except (OSError, ValueError):
+            title = None
+        return title if isinstance(title, str) and title.strip() else folder.name
 
     def _profile_output_file(self, folder: Path, profile: str) -> Path | None:
-        for name in (_render_output_name(folder.name, profile), _legacy_output_name(profile)):
+        for name in _render_output_candidates(folder.name, profile, self._output_title(folder)):
             path = folder / name
             if path.is_file() and not path.is_symlink():
                 return path

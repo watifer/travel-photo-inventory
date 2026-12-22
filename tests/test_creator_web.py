@@ -1794,6 +1794,7 @@ class CreatorWebTests(unittest.TestCase):
             self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
             disposition = response.headers.get("Content-Disposition", "")
             self.assertIn("attachment", disposition)
+            # No project name is stored in this fixture, so the project slug is used.
             self.assertIn('filename="sample-trip_final.mp4"', disposition)
             self.assertEqual(response.read(), b"mock mp4")
         with self.assertRaises(HTTPError) as invalid:
