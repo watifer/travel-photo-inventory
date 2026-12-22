@@ -1172,6 +1172,7 @@ def _canonical_credit_heading(heading: str) -> str:
         "wystąpili": "Wystąpili",
         "miejsca / wyprawa": "Film realizowany był w",
         "film realizowany był w": "Film realizowany był w",
+        "lokalizacja": "Lokalizacja",
         "muzyka / inne": "Muzyka",
         "muzyka": "Muzyka",
     }
@@ -1193,7 +1194,7 @@ def _credits_rows(title: str, credits: CreditsData) -> tuple[CreditRow, ...]:
         normalized = heading.casefold()
         if heading:
             rows.append(CreditRow("heading", heading))
-        if normalized in {"wystąpili", "film realizowany był w"}:
+        if normalized in {"wystąpili", "film realizowany był w", "lokalizacja"}:
             for line in section.lines:
                 rows.extend(CreditRow("body", item) for item in _split_credit_items(line))
         elif normalized == "muzyka":

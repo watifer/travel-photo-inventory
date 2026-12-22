@@ -550,6 +550,62 @@ class CreatorWebTests(unittest.TestCase):
         load_index.assert_called_once()
         fake_embedder.encode_text.assert_called_once_with(["szukanie"])
 
+    def test_video_scene_alternatives_use_clip_end_and_insert_below_it(self):
+        video_id, second_video_id = "abcdef123456", "bcdef1234567"
+        manifest = self.app._manifest(self.project)
+        manifest["photos"] = [
+            {"photo_id": self.ids[0], "relative_path": "day/0.jpg", "preview_path": f"previews/{self.ids[0]}.jpg",
+             "media_type": "photo", "taken_at": "2026-06-01T12:00:02"},
+            {"photo_id": self.ids[1], "relative_path": "day/1.jpg", "preview_path": f"previews/{self.ids[1]}.jpg",
+             "media_type": "photo", "taken_at": "2026-06-01T12:01:00"},
+            {"photo_id": video_id, "relative_path": "day/clip.mp4", "preview_path": f"previews/{video_id}.jpg",
+             "media_type": "video", "duration_s": 60.0, "taken_at": "2026-06-01T12:00:00"},
+            {"photo_id": second_video_id, "relative_path": "day/clip2.mp4", "preview_path": f"previews/{second_video_id}.jpg",
+             "media_type": "video", "duration_s": 30.0, "taken_at": "2026-06-01T11:00:00"},
+        ]
+        self.write_json("manifest.json", manifest)
+        self.write_json("storyboard.json", {"title": "Test", "scenes": []})
+        self.app.edit_scene(self.project_id, {
+            "action": "add-video", "photo_id": video_id, "index": -1,
+            "clip_start_s": 0.0, "clip_end_s": 60.0,
+        })
+
+        # Default for a video base is its full length (12:01:00); an explicit fragment end
+        # of 5 s moves the base to 12:00:05, which puts the early frame first.
+        default_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id)["same_moment"]]
+        full_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id, base_offset_s=60.0)["same_moment"]]
+        early_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id, base_offset_s=5.0)["same_moment"]]
+        self.assertEqual(default_ids, full_ids)
+        self.assertEqual(default_ids, [self.ids[1], self.ids[0]])
+        self.assertEqual(early_ids, [self.ids[0], self.ids[1]])
+        self.assertNotIn(video_id, default_ids + early_ids)
+
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{video_id}?offset_s=5")
+        self.assertEqual(status, 200)
+        self.assertEqual([card["photo_id"] for card in json.loads(body)["photos"]], [self.ids[0], self.ids[1]])
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{video_id}?offset_s=nope")
+        self.assertEqual(status, 400)
+
+        # Insert a photo and a clip below the video scene: existing scene and order are kept.
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "add", "photo_id": self.ids[1], "index": 0, "caption": "",
+        })["storyboard"]["scenes"]
+        self.assertEqual([scene["photo_id"] for scene in scenes], [video_id, self.ids[1]])
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "add-video", "photo_id": second_video_id, "index": 0,
+            "clip_start_s": 0.0, "clip_end_s": 5.0,
+        })["storyboard"]["scenes"]
+        self.assertEqual([scene["photo_id"] for scene in scenes], [video_id, second_video_id, self.ids[1]])
+        self.assertEqual(scenes[0]["scene_type"], "video")
+
+        # Replacing a video scene: a photo becomes a photo scene; a clip becomes a clip scene.
+        scenes = self.app.edit_scene(self.project_id, {"action": "replace", "index": 0, "photo_id": self.ids[0]})["storyboard"]["scenes"]
+        self.assertEqual((scenes[0]["scene_type"], scenes[0]["photo_id"]), ("photo", self.ids[0]))
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "replace-video", "index": 0, "photo_id": video_id, "clip_start_s": 0.0, "clip_end_s": 5.0,
+        })["storyboard"]["scenes"]
+        self.assertEqual((scenes[0]["scene_type"], scenes[0]["photo_id"]), ("video", video_id))
+
     def test_ascii_query_stemming_uses_transliterated_suffixes(self):
         self.assertEqual(query_terms("zamków"), ["zamk"])
 
@@ -735,6 +791,94 @@ class CreatorWebTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.app.save_settings({"use_folder_tags": "yes"})
 
+    def test_settings_save_keeps_config_comments_and_refuses_to_overwrite_unreadable_yaml(self):
+        config = self.root / "config.yaml"
+        config.write_text(
+            "# Mój klucz modelu, nie kasować\n"
+            "model: stary-model  # zostaw ten komentarz\n"
+            "ai:\n"
+            "  # opcja folderów\n"
+            "  use_folder_tags: false\n",
+            encoding="utf-8",
+        )
+        self.app.save_settings({"use_folder_tags": True})
+        text = config.read_text(encoding="utf-8")
+        self.assertIn("# Mój klucz modelu, nie kasować", text)
+        self.assertIn("# zostaw ten komentarz", text)
+        self.assertIn("# opcja folderów", text)
+        self.assertIn("use_folder_tags: true", text)
+        self.assertIn("model: stary-model", text)
+        broken = "model: [unclosed\n"
+        config.write_text(broken, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "nie daje się odczytać"):
+            self.app.save_settings({"use_folder_tags": True})
+        self.assertEqual(config.read_text(encoding="utf-8"), broken)
+
+    def test_ui_contract_for_stage1_controls(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for expected in (
+            "Wstaw jako scenę nr",
+            "picker-insert-number",
+            "Lokalizacja",
+            "Odśwież zdjęcia i wyszukiwanie",
+            "refreshFolderForAlternatives",
+            "Zaskocz mnie",
+            "Chronologicznie",
+        ):
+            self.assertIn(expected, html)
+        self.assertNotIn("Film realizowany był w", html)
+        self.assertNotIn("Odśwież indeks ONNX", html)
+
+    def test_picker_layout_and_document_pip_contract(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for expected in (
+            "picker-search-row",
+            "picker-filter-row",
+            "picker-head",
+            "picker-foot",
+            "alt-panel-foot",
+            "documentPictureInPicture.requestWindow",
+            "scene-video-placeholder",
+            "video.disablePictureInPicture = documentPipSupported();",
+            "pip-toolbar",
+            "pip-range",
+            "Ustaw początek",
+            "Ustaw koniec",
+            "pagehide",
+        ):
+            self.assertIn(expected, html)
+        # Native PiP stays only as the fallback branch.
+        self.assertIn("video.requestPictureInPicture()", html)
+        self.assertLess(html.index("documentPictureInPicture?.requestWindow") if "documentPictureInPicture?.requestWindow" in html else html.index("documentPictureInPicture.requestWindow"), html.index("video.requestPictureInPicture()"))
+
+    def test_adding_media_at_scene_number_k_inserts_without_overwriting(self):
+        scenes = [
+            {"scene_type": "photo", "photo_id": pid, "caption": f"S{n}", "duration_s": 4.0, "facts_used": [], "uncertain": False}
+            for n, pid in enumerate(["000000000011", "000000000012", "000000000013"], start=1)
+        ]
+        new_id = "000000000014"
+        # Only the insertion position is under test; photo-membership validation is skipped here.
+        captured: list[list[dict]] = []
+
+        def fake_save(project_id, storyboard, **_kwargs):
+            captured.append(storyboard["scenes"])
+            return {"scenes": storyboard["scenes"]}
+
+        def photo_order_after(index):
+            current = [dict(scene) for scene in scenes]
+            with patch.object(self.app, "_read_json", return_value={"title": "Test", "scenes": current}), \
+                    patch.object(self.app, "save_storyboard", side_effect=fake_save), \
+                    patch.object(self.app, "_summary", return_value={}), \
+                    patch.object(self.app, "_manifest", return_value={"photos": []}):
+                self.app.edit_scene(self.project_id, {"action": "add", "photo_id": new_id, "index": index, "caption": ""})
+            return [scene["photo_id"] for scene in captured[-1]]
+
+        # Position k (1-based) maps to backend index k-2: the picker sends k-2.
+        self.assertEqual(photo_order_after(-1), [new_id, "000000000011", "000000000012", "000000000013"])  # k = 1
+        self.assertEqual(photo_order_after(0), ["000000000011", new_id, "000000000012", "000000000013"])  # k = 2
+        self.assertEqual(photo_order_after(1), ["000000000011", "000000000012", new_id, "000000000013"])  # k = 3
+        self.assertEqual(photo_order_after(2), ["000000000011", "000000000012", "000000000013", new_id])  # k = N+1, end
+
     def test_storyboard_feedback_describes_missing_active_scene_photos_first(self):
         self.app.save_storyboard(self.project_id, {"title": "Wyjazd", "scenes": [
             {"photo_id": self.ids[0], "caption": "Początek", "duration_s": 5},
@@ -856,7 +1000,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn("Najbliższe czasowo / wyniki wyszukiwania (żółta ramka)", html)
         self.assertIn("Wyczyść", html)
         self.assertIn("ONNX · wyszukiwanie po treści obrazu (wszystkie zdjęcia w projekcie)", html)
-        self.assertIn("Odśwież indeks ONNX", html)
+        self.assertIn("Odśwież zdjęcia i wyszukiwanie", html)
+        self.assertNotIn("Odśwież indeks ONNX", html)
         self.assertIn("/search?query=", html)
         self.assertIn('mediaFilter==="photo"?"&media_type=photo":""', compact(compact_script(html)))
         self.assertIn("Pokaż też już użyte", html)
@@ -870,7 +1015,8 @@ class CreatorWebTests(unittest.TestCase):
         self.assertIn('results.replaceChildren()', compact_js)
         self.assertNotIn("obraz↔obraz", html)
         self.assertIn("Wystąpili", html)
-        self.assertIn("Film realizowany był w", html)
+        self.assertIn("Lokalizacja", html)
+        self.assertNotIn("Film realizowany był w", html)
         self.assertIn("Muzyka", html)
         self.assertIn("id=\"creditOther\"", html)
         self.assertIn("Jeden utwór w linii", html)

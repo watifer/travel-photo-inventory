@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 import math
 import tempfile
 import unittest
@@ -165,6 +166,51 @@ class MomentAndGeoRankingTests(unittest.TestCase):
         }
         result = self.rank(photos, media_type="video")
         self.assertEqual([card["photo_id"] for card in result["same_moment"]], [video_id])
+
+    def test_video_base_window_is_timed_from_clip_end(self):
+        # The clip starts at 12:00:00. A fragment ending at 12:00:37.6 makes the
+        # later candidate (12:01:00) closer in time than the early one (12:00:02).
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2025-01-01T12:00:00Z", media_type="video"),
+            "000000000002": self._photo("000000000002", taken_at="2025-01-01T12:00:02Z"),
+            "000000000003": self._photo("000000000003", taken_at="2025-01-01T12:01:00Z"),
+        }
+        from_start = self.rank(photos)
+        from_end = self.rank(photos, base_offset_s=37.6)
+        self.assertEqual([card["photo_id"] for card in from_start["same_moment"]], ["000000000002", "000000000003"])
+        self.assertEqual([card["photo_id"] for card in from_end["same_moment"]], ["000000000003", "000000000002"])
+        for result in (from_start, from_end):
+            ids = [card["photo_id"] for card in result["same_moment"] + result["similar"]]
+            self.assertNotIn(self.base_id, ids)
+
+    def test_video_offset_keeps_naive_and_aware_times_on_their_own_axis(self):
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2025-01-01T12:00:00", media_type="video"),
+            "000000000002": self._photo("000000000002", taken_at="2025-01-01T12:01:00"),
+            "000000000003": self._photo("000000000003", taken_at="2025-01-01T12:01:00Z"),
+        }
+        result = self.rank(photos, base_offset_s=37.6)
+        self.assertEqual([card["photo_id"] for card in result["same_moment"]], ["000000000002"])
+
+    def test_video_offset_rejects_invalid_values(self):
+        photos = {self.base_id: self._photo(self.base_id, taken_at="2025-01-01T12:00:00Z", media_type="video")}
+        for value in (-1.0, float("nan"), float("inf"), 604801, True):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.rank(photos, base_offset_s=value)
+
+    def test_video_base_without_embedding_still_matches_text_and_time(self):
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2025-01-01T12:00:00Z", media_type="video"),
+            # Outside the same-moment window, so it can only arrive through the text match.
+            "000000000002": self._photo("000000000002", taken_at="2025-01-01T15:00:00Z"),
+        }
+        result = self.rank(
+            photos, query="wielbłąd", base_offset_s=5.0,
+            notes={"000000000002": "Wielbłąd na wydmie."},
+        )
+        self.assertEqual([card["photo_id"] for card in result["similar"]], ["000000000002"])
+        self.assertEqual(result["similar"][0]["match_source"], "lexical")
+        self.assertNotIn(self.base_id, [card["photo_id"] for card in result["similar"]])
 
     def test_time_ties_prefer_known_closer_gps_then_missing_gps(self):
         photos = {
@@ -356,6 +402,31 @@ class MomentAndGeoRankingTests(unittest.TestCase):
             [overflow_a, overflow_b, beyond_radius, missing_gps, later_id, outside_window, undated_id],
         )
         self.assertTrue(all("similarity" not in card for card in similar))
+
+    def test_empty_query_displays_frames_chronologically_not_by_distance_from_base(self):
+        # Base 15:18:22; an earlier frame (10:49) sits farther from the base than a
+        # later one (15:40). The panel must list them in time order, not by |delta|.
+        earlier, later = "000000000003", "000000000004"
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2026-12-02T15:18:22"),
+            earlier: self._photo(earlier, taken_at="2026-12-02T10:49:04"),
+            later: self._photo(later, taken_at="2026-12-02T15:40:00"),
+        }
+        result = self.rank(photos, vision_config={"same_moment_window_minutes": 5})
+        self.assertEqual([card["photo_id"] for card in result["similar"]], [earlier, later])
+
+    def test_empty_query_orders_timezone_aware_and_naive_times_on_one_timeline(self):
+        # The earlier frame carries an explicit offset (same wall clock, local zone);
+        # it must not be pushed behind the naive later frame.
+        earlier, later = "000000000003", "000000000004"
+        earlier_aware = datetime(2026, 12, 2, 10, 49, 4).astimezone().isoformat()
+        photos = {
+            self.base_id: self._photo(self.base_id, taken_at="2026-12-02T15:18:22"),
+            earlier: self._photo(earlier, taken_at=earlier_aware),
+            later: self._photo(later, taken_at="2026-12-02T15:40:00"),
+        }
+        result = self.rank(photos, vision_config={"same_moment_window_minutes": 5})
+        self.assertEqual([card["photo_id"] for card in result["similar"]], [earlier, later])
 
     def test_whitespace_query_is_identical_to_empty_query(self):
         photos = {
