@@ -773,6 +773,27 @@ class CreatorWebTests(unittest.TestCase):
         self.assertNotIn("Film realizowany był w", html)
         self.assertNotIn("Odśwież indeks ONNX", html)
 
+    def test_picker_layout_and_document_pip_contract(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for expected in (
+            "picker-search-row",
+            "picker-filter-row",
+            "picker-head",
+            "picker-foot",
+            "alt-panel-foot",
+            "documentPictureInPicture.requestWindow",
+            "pip-placeholder",
+            "pip-toolbar",
+            "pip-range",
+            "Ustaw początek",
+            "Ustaw koniec",
+            "pagehide",
+        ):
+            self.assertIn(expected, html)
+        # Native PiP stays only as the fallback branch.
+        self.assertIn("video.requestPictureInPicture()", html)
+        self.assertLess(html.index("documentPictureInPicture?.requestWindow") if "documentPictureInPicture?.requestWindow" in html else html.index("documentPictureInPicture.requestWindow"), html.index("video.requestPictureInPicture()"))
+
     def test_adding_media_at_scene_number_k_inserts_without_overwriting(self):
         scenes = [
             {"scene_type": "photo", "photo_id": pid, "caption": f"S{n}", "duration_s": 4.0, "facts_used": [], "uncertain": False}

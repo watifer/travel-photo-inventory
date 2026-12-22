@@ -737,6 +737,68 @@
       .alt-search-hint {
         grid-column: 1/-1;
       }
+      .alt-search.picker-search-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+        width: 100%;
+        min-width: 0;
+      }
+      .picker-search-row input {
+        flex: 1 1 240px;
+        min-width: 240px;
+        width: auto;
+      }
+      .picker-search-row .alt-search-hint {
+        flex-basis: 100%;
+      }
+      .picker-head,
+      .picker-foot,
+      .alt-panel-foot {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .picker-head {
+        justify-content: space-between;
+        margin-bottom: 8px;
+      }
+      .picker-head strong {
+        font-size: 1rem;
+      }
+      .picker-foot,
+      .alt-panel-foot {
+        justify-content: flex-end;
+        margin-top: 10px;
+      }
+      .picker-filter-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0;
+      }
+      .picker-filter-row .media-type-filters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+      }
+      .picker-insert-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+      }
+      .picker-insert-number {
+        width: 84px;
+        font: inherit;
+        padding: 6px 8px;
+        border: 1px solid #b9c6d2;
+        border-radius: 8px;
+      }
       .scene-card.just-added {
         animation: scene-highlight 2.7s ease-out;
       }
@@ -3365,18 +3427,98 @@
         if (audio) audio.value = scene.video_audio === "on" && media.has_audio ? "on" : "muted";
         refreshFilmSummary();
       }
-      function bindPictureInPictureButton(video, button) {
-        button.hidden = !document.pictureInPictureEnabled;
+      // Only one Document PiP window is open at a time (opening another one closes the first).
+      let activeDocumentPip = null;
+      const documentPipSupported = () => typeof window.documentPictureInPicture?.requestWindow === "function";
+      function bindPictureInPictureButton(video, button, controls = null) {
+        button.hidden = !(documentPipSupported() || document.pictureInPictureEnabled);
+        const labelFor = (open) => { button.textContent = open ? "Zamknij okno w oknie" : "Okno w oknie"; };
         button.onclick = async () => {
           try {
+            if (documentPipSupported()) {
+              const sameVideo = activeDocumentPip?.video === video;
+              if (activeDocumentPip) await activeDocumentPip.close();
+              if (!sameVideo) await openDocumentPip(video, labelFor, controls);
+              return;
+            }
+            // Fallback for browsers without Document Picture-in-Picture.
             if (document.pictureInPictureElement === video) await document.exitPictureInPicture();
             else await video.requestPictureInPicture();
           } catch (error) {
             showNotice(`Nie udało się otworzyć okna w oknie: ${error.message || "funkcja jest niedostępna"}`);
           }
         };
-        video.addEventListener("enterpictureinpicture", () => { button.textContent = "Zamknij okno w oknie"; });
-        video.addEventListener("leavepictureinpicture", () => { button.textContent = "Okno w oknie"; });
+        video.addEventListener("enterpictureinpicture", () => labelFor(true));
+        video.addEventListener("leavepictureinpicture", () => labelFor(false));
+      }
+      async function openDocumentPip(video, labelFor, controls) {
+        const win = await window.documentPictureInPicture.requestWindow({ width: 520, height: 430 });
+        const doc = win.document;
+        doc.title = "Podgląd klipu";
+        const style = doc.createElement("style");
+        style.textContent = `
+          html, body { margin: 0; height: 100%; background: #111; color: #f2f5f7; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+          body { display: flex; flex-direction: column; }
+          .pip-stage { flex: 1 1 auto; min-height: 0; display: flex; background: #000; }
+          .pip-stage video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+          .pip-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; background: #1b1f24; }
+          .pip-toolbar button { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid #4a5560; background: #2a3138; color: #fff; cursor: pointer; }
+          .pip-toolbar button:hover { background: #3a444d; }
+          .pip-range { margin-left: auto; font-variant-numeric: tabular-nums; color: #cfd8df; }
+        `;
+        doc.head.append(style);
+        // Leave a marker where the video lived on the scene card, so it can return there.
+        const placeholder = document.createComment("pip-placeholder");
+        video.before(placeholder);
+        const stage = doc.createElement("div");
+        stage.className = "pip-stage";
+        stage.append(video);
+        doc.body.append(stage);
+        let timer = null;
+        let closed = false;
+        const session = { video };
+        const restore = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(timer);
+          if (placeholder.isConnected) placeholder.replaceWith(video);
+          if (activeDocumentPip === session) activeDocumentPip = null;
+          labelFor(false);
+          if (!win.closed) win.close();
+        };
+        session.close = async () => restore();
+        activeDocumentPip = session;
+        win.addEventListener("pagehide", restore);
+        if (controls) {
+          const toolbar = doc.createElement("div");
+          toolbar.className = "pip-toolbar";
+          const addButton = (label, title, onClick) => {
+            const item = doc.createElement("button");
+            item.type = "button";
+            item.textContent = label;
+            item.title = title;
+            item.setAttribute("aria-label", title);
+            item.onclick = onClick;
+            return item;
+          };
+          const range = doc.createElement("span");
+          range.className = "pip-range";
+          const updateRange = () => {
+            const current = controls.range();
+            range.textContent = `${current.from} – ${current.to}`;
+          };
+          toolbar.append(
+            addButton("−1 s", "Cofnij podgląd o 1 sekundę", () => controls.nudge(-1)),
+            addButton("+1 s", "Przesuń podgląd o 1 sekundę do przodu", () => controls.nudge(1)),
+            addButton("Ustaw początek", "Ustaw początek fragmentu z podglądu", () => controls.setStart()),
+            addButton("Ustaw koniec", "Ustaw koniec fragmentu z podglądu", () => controls.setEnd()),
+            range,
+          );
+          doc.body.append(toolbar);
+          updateRange();
+          timer = setInterval(updateRange, 300);
+        }
+        labelFor(true);
       }
       function formatVideoTime(seconds) {
         const tenths = Math.max(0, Math.round((Number(seconds) || 0) * 10));
@@ -3571,7 +3713,6 @@
             pipButton.className = "btn secondary video-pip-button";
             pipButton.type = "button";
             pipButton.textContent = "Okno w oknie";
-            bindPictureInPictureButton(visual, pipButton);
             const nudgePreview = (delta) => {
               const duration = Number(media.duration_s) || Number(visual.duration) || 0;
               visual.currentTime = Math.min(duration, Math.max(0, (visual.currentTime || 0) + delta));
@@ -3590,6 +3731,12 @@
             forwardOneSecond.title = "Przesuń podgląd o 1 sekundę do przodu";
             forwardOneSecond.setAttribute("aria-label", "Przesuń podgląd o 1 sekundę do przodu");
             forwardOneSecond.onclick = () => nudgePreview(1);
+            bindPictureInPictureButton(visual, pipButton, {
+              nudge: nudgePreview,
+              setStart: () => setStart.click(),
+              setEnd: () => setEnd.click(),
+              range: () => ({ from: from.value, to: to.value }),
+            });
             previewButtons.append(backOneSecond, forwardOneSecond, setStart, setEnd, pipButton);
             const selectedSpan = document.createElement("div");
             selectedSpan.className = "muted video-selected-span";
@@ -4137,7 +4284,10 @@
             event.stopPropagation();
             panel.remove();
           };
-          panel.append(closeBottom);
+          const footBottom = document.createElement("div");
+          footBottom.className = "alt-panel-foot";
+          footBottom.append(closeBottom);
+          panel.append(footBottom);
           card?.append(panel);
         } catch (error) {
           humanError(error);
@@ -4145,6 +4295,10 @@
             `Nie udało się wczytać alternatyw: ${error.message || "błąd serwera"}`,
           );
         }
+      }
+      function closePhotoPicker() {
+        $("photoPicker").classList.add("hidden");
+        refreshPhotoPickerAfterRescan = null;
       }
       let photoPickerInsertNumber = null;
       let photoPickerRefresh = null;
@@ -4324,7 +4478,7 @@
             else renderChronology();
           };
           const toolbar = document.createElement("div");
-          toolbar.className = "alt-search";
+          toolbar.className = "alt-search picker-search-row";
           const input = document.createElement("input");
           input.type = "search";
           input.maxLength = 200;
@@ -4388,10 +4542,31 @@
             photoPickerInsertNumber = Number.isFinite(parsed) ? parsed : null;
           };
           insertLabel.append(insertInput);
-          toolbar.append(insertLabel, input, buttons, showUsedLabel, mediaTypeFilters, hint);
+          toolbar.append(input, buttons, showUsedLabel, hint);
+          const filterRow = document.createElement("div");
+          filterRow.className = "picker-filter-row";
+          filterRow.append(mediaTypeFilters, insertLabel);
+          const head = document.createElement("div");
+          head.className = "picker-head";
+          const headTitle = document.createElement("strong");
+          headTitle.textContent = "＋ Dodaj zdjęcie lub wideo z folderu";
+          const closeTop = document.createElement("button");
+          closeTop.type = "button";
+          closeTop.className = "btn ghost picker-close";
+          closeTop.textContent = "Zamknij";
+          closeTop.onclick = closePhotoPicker;
+          head.append(headTitle, closeTop);
           const results = document.createElement("div");
           results.className = "photo-picker-results";
-          picker.append(toolbar, results);
+          const foot = document.createElement("div");
+          foot.className = "picker-foot";
+          const closeBottomPicker = document.createElement("button");
+          closeBottomPicker.type = "button";
+          closeBottomPicker.className = "btn ghost picker-close";
+          closeBottomPicker.textContent = "Zamknij";
+          closeBottomPicker.onclick = closePhotoPicker;
+          foot.append(closeBottomPicker);
+          picker.append(head, toolbar, filterRow, results, foot);
           syncPickerInsertInput();
           const hiddenIds = () => includeUsed ? [] : activeScenarioPhotoIds();
           const renderGrid = (photos) => {
