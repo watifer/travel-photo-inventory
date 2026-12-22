@@ -20,6 +20,9 @@ class SpeechWindow:
     start_s: float
     end_s: float
     clip_path: Path
+    # Latest moment the narration may end: the next scene's outgoing transition minus the
+    # tail margin. Stored in the render timeline so a faster voice can be remuxed in place.
+    max_end_s: float | None = None
 
     @property
     def duration_s(self) -> float:
@@ -135,7 +138,9 @@ def fit_voiceover_timeline(
             outgoing_start = outgoing.offset_frame / fps if outgoing else plan.duration_s
             if end_s + tail_margin_s > outgoing_start + 1e-8:
                 raise RenderError(f"Nie udało się zsynchronizować lektora w scenie {scene.scene_order}.")
-            windows.append(SpeechWindow(scene.scene_order, start_s, end_s, Path()))
+            windows.append(SpeechWindow(
+                scene.scene_order, start_s, end_s, Path(), max_end_s=outgoing_start - tail_margin_s,
+            ))
         return plan, adjusted, windows, list(extensions.values())
     raise RenderError("Nie udało się ustabilizować osi czasu lektora po wydłużeniu kadrów.")
 

@@ -1014,6 +1014,7 @@ class CreatorApp:
             "active_job_id": active_job_id,
             "last_rendered_output": self._project_output(project_id),
             "render_tests": self._render_tests(folder, storyboard, render_timing),
+            **self._remux_summary(folder, state),
             "state": state,
             "storyboard": storyboard,
             "concepts": concepts,
@@ -2859,6 +2860,119 @@ class CreatorApp:
             })
         return sorted(items, key=lambda item: (item["scene_start"], item["profile"]))
 
+    def _remux_output_path(self, folder: Path, profile: str, state: dict[str, Any]) -> Path:
+        """The deterministic MP4 that full renders write; the fast remux only works on this file."""
+        return folder / _render_output_name(folder.name, profile, state.get("project_name"))
+
+    def _remux_status_for(self, folder: Path, state: dict[str, Any], profile: str) -> tuple[bool, str]:
+        from .render import RenderError
+        from .voiceover_remux import remux_status
+        config_path = folder / "creator_render_config.yaml"
+        try:
+            return remux_status(
+                project_dir=folder,
+                output_file=self._remux_output_path(folder, profile, state),
+                profile_name=profile,
+                config_path=config_path if config_path.is_file() else self.config_path,
+                config=self._render_config_for(folder, state),
+                include_intro=state.get("include_intro", True),
+                include_credits=state.get("include_credits", True),
+                include_outro=state.get("include_outro", True),
+                narration_mode=state.get("narration_mode", "subtitles"),
+            )
+        except (RenderError, OSError, ValueError, KeyError, TypeError) as exc:
+            return False, f"Szybka podmiana lektora jest niedostępna: {exc}"
+
+    def _remux_summary(self, folder: Path, state: dict[str, Any]) -> dict[str, Any]:
+        ready: dict[str, bool] = {}
+        reason: dict[str, str] = {}
+        for profile in RENDER_PROFILES:
+            ready[profile], reason[profile] = self._remux_status_for(folder, state, profile)
+        return {"voiceover_remux_ready": ready, "voiceover_remux_reason": reason}
+
+    def start_voiceover_remux(self, project_id: str, payload: dict[str, Any]) -> str:
+        """Swap only the narration of the finished MP4 for this profile (no video re-encode)."""
+        profile = payload.get("profile", "draft")
+        if not isinstance(profile, str) or profile not in RENDER_PROFILES:
+            raise ValueError("Wybierz jedną z jakości filmu.")
+        folder = self._project_dir(project_id)
+        state = self._state(folder)
+        ready, reason = self._remux_status_for(folder, state, profile)
+        if not ready:
+            raise ValueError(reason)
+        output = self._remux_output_path(folder, profile, state)
+        music_path = state.get("music_path") or None
+
+        def do_remux(update):
+            from .voiceover_remux import remux_voiceover_audio
+            self._write_project_render_files(folder, state)
+            result = remux_voiceover_audio(
+                project_dir=folder,
+                output_file=output,
+                profile_name=profile,
+                config_path=folder / "creator_render_config.yaml",
+                tts_config_path=self.config_path,
+                music_path=music_path,
+                include_intro=state.get("include_intro", True),
+                include_credits=state.get("include_credits", True),
+                include_outro=state.get("include_outro", True),
+                progress_callback=lambda done, total, message: update(done, total, message),
+                output_stream=io.StringIO(),
+                tts_backend=getattr(self, "tts_backend", None),
+            )
+            self.last_rendered_outputs[project_id] = output.name
+            self._write_text_atomic(folder / ".creator_last_output", output.name)
+            return result
+        return self._start_job(
+            "Podmieniam lektora w gotowym filmie (bez renderu wideo)…", do_remux,
+            project_id=project_id, job_type="render",
+        )
+
+    def scene_tts_preview(self, project_id: str, payload: dict[str, Any]) -> bytes:
+        """Audition or re-record the narration of ONE scene. At most one TTS request per call.
+
+        Text comes from `caption` when given (the UI's unsaved edit), otherwise from the
+        storyboard scene at `scene_index`, which must be a photo scene with a caption.
+        """
+        from .tts import is_spoken_scene, prepare_tts_clip, project_cache_dir
+        folder = self._project_dir(project_id)
+        force_refresh = payload.get("force_refresh", False)
+        if not isinstance(force_refresh, bool):
+            raise ValueError("Parametr force_refresh musi być wartością logiczną.")
+        caption = payload.get("caption")
+        if caption is not None:
+            if not isinstance(caption, str) or not caption.strip():
+                raise ValueError("Podpis sceny jest pusty — lektor nie ma czego przeczytać.")
+            text = caption.strip()[:600]
+        else:
+            index = payload.get("scene_index")
+            if isinstance(index, bool) or not isinstance(index, int):
+                raise ValueError("Podaj numer sceny albo podpis, który ma zostać odtworzony.")
+            storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+            scenes = storyboard.get("scenes") if isinstance(storyboard, dict) else None
+            if not isinstance(scenes, list) or not 1 <= index <= len(scenes):
+                raise ValueError("Nie ma takiej sceny w scenariuszu.")
+            scene = scenes[index - 1]
+            if not isinstance(scene, dict) or not is_spoken_scene(scene):
+                raise ValueError("Ta scena nie ma podpisu, więc lektor nie ma czego przeczytać.")
+            text = scene["caption"].strip()
+        catalog = self._tts_voice_catalog()
+        voice_id = payload.get("voice_id") or self._tts_default_voice_id()
+        speed = payload.get("voice_speed", payload.get("speed", "normal"))
+        if not isinstance(voice_id, str) or voice_id not in catalog or speed not in {"slow", "normal", "fast"}:
+            raise ValueError("Wybierz prawidłowy głos i tempo lektora.")
+        self._assert_project_idle(project_id)
+        clip = prepare_tts_clip(
+            text,
+            cache_dir=project_cache_dir(folder),
+            voice_id=voice_id,
+            speed=speed,
+            config_path=self.config_path,
+            backend=getattr(self, "tts_backend", None),
+            force_refresh=force_refresh,
+        )
+        return clip.path.read_bytes()
+
     def start_render_test(self, project_id: str, payload: dict[str, Any]) -> str:
         from .render import select_preview_scenes
         profile = payload.get("profile", "draft")
@@ -3248,6 +3362,15 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             path = unquote(urlsplit(self.path).path)
             try:
                 data = self.body()
+                if re.fullmatch(r"/api/projects/[^/]+/scene-tts-preview", path):
+                    with app._jobs_lock:
+                        render_active = bool(app.active_render_jobs)
+                    if render_active:
+                        self.json_response(HTTPStatus.CONFLICT, {"error": "Trwa generowanie filmu — odsłuch lektora jest tymczasowo zablokowany."})
+                        return
+                    project_id = path.split("/")[3]
+                    self.send_bytes(200, app.scene_tts_preview(project_id, data), "audio/wav")
+                    return
                 if path == "/api/tts/preview":
                     with app._jobs_lock:
                         render_active = bool(app.active_render_jobs)
@@ -3299,6 +3422,9 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/project/[^/]+/render-tests/[^/]+/delete", path):
                     parts = path.strip("/").split("/")
                     result = app.delete_render_test(parts[2], parts[4])
+                elif re.fullmatch(r"/api/projects/[^/]+/render-remux-voiceover", path):
+                    project_id = path.split("/")[3]
+                    result = {"job_id": app.start_voiceover_remux(project_id, data)}
                 elif re.fullmatch(r"/api/project/[^/]+/(prepare|describe|concepts|storyboard|render)", path):
                     parts = path.strip("/").split("/")
                     result = {"job_id": app.start_ai_job(parts[2], parts[3], data)}

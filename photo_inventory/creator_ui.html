@@ -1550,6 +1550,8 @@
             </section>
             <p id="renderSummary"></p>
             <button class="btn large" id="renderBtn">Generuj film MP4</button>
+            <button class="btn secondary" id="remuxVoiceoverBtn" disabled>⚡ Podmień tylko lektora (bez renderu wideo)</button>
+            <p class="help" id="remuxVoiceoverHint" aria-live="polite"></p>
             <div class="progress-track">
               <div class="progress-bar" id="renderBar"></div>
             </div>
@@ -1937,6 +1939,73 @@
         pendingDeleteProject = null;
         closePhotoLightbox();
       }
+      function buildVoiceAuditionRow(scene, index, captionField) {
+        const row = document.createElement("div");
+        row.className = "row voice-audition-row";
+        row.style.gap = "8px";
+        row.style.flexWrap = "wrap";
+        const listen = document.createElement("button");
+        listen.type = "button";
+        listen.className = "btn secondary";
+        listen.textContent = "▶ Odsłuchaj lektora";
+        const redo = document.createElement("button");
+        redo.type = "button";
+        redo.className = "btn secondary";
+        redo.textContent = "↻ Nagraj ponownie";
+        const status = document.createElement("span");
+        status.className = "muted";
+        status.setAttribute("aria-live", "polite");
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.preload = "none";
+        audio.classList.add("hidden");
+        let inFlight = false;
+        const refresh = () => {
+          const hasText = captionField.value.trim().length > 0;
+          listen.disabled = inFlight || !hasText || !!project?.busy;
+          redo.disabled = listen.disabled;
+        };
+        const run = async (forceRefresh) => {
+          const text = captionField.value.trim();
+          if (inFlight || !text || !project) return;
+          inFlight = true;
+          refresh();
+          status.textContent = forceRefresh ? "Nagrywam nowe ujęcie lektora…" : "Przygotowuję lektora…";
+          try {
+            const blob = await apiAudio(
+              "/api/projects/" + encodeURIComponent(project.project_id) + "/scene-tts-preview",
+              {
+                scene_index: index + 1,
+                caption: text,
+                voice_id: $("voiceId").value,
+                voice_speed: $("voiceSpeed").value,
+                force_refresh: forceRefresh,
+              },
+            );
+            // A data URL keeps the page inside its CSP, like the voice preview above.
+            audio.src = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(new Error("Nie udało się odczytać nagrania lektora."));
+              reader.readAsDataURL(blob);
+            });
+            audio.classList.remove("hidden");
+            status.textContent = forceRefresh ? "Nowe ujęcie gotowe." : "Lektor gotowy.";
+            audio.play().catch(() => {});
+          } catch (error) {
+            status.textContent = error.message || "Nie udało się przygotować lektora dla tej sceny.";
+          } finally {
+            inFlight = false;
+            refresh();
+          }
+        };
+        listen.onclick = () => run(false);
+        redo.onclick = () => run(true);
+        captionField.addEventListener("input", refresh);
+        refresh();
+        row.append(listen, redo, status, audio);
+        return row;
+      }
       function humanError(e) {
         const text =
           e.status === 409
@@ -1978,13 +2047,28 @@
           }[stage] || "Nowy projekt"
         );
       }
+      let videoVersion = 0;
       function updateDownloadLink() {
         if (project)
           $("downloadVideo").href =
             "/api/projects/" +
             encodeURIComponent(project.project_id) +
             "/download?profile=" +
-            encodeURIComponent(selectedProfile);
+            encodeURIComponent(selectedProfile) +
+            (videoVersion ? "&v=" + videoVersion : "");
+      }
+      function syncRemuxButton() {
+        const button = $("remuxVoiceoverBtn");
+        const hint = $("remuxVoiceoverHint");
+        if (!button || !hint) return;
+        const ready = project?.voiceover_remux_ready?.[selectedProfile] === true;
+        const reason = project?.voiceover_remux_reason?.[selectedProfile] || "";
+        button.disabled = !project || !!project.busy || !ready;
+        hint.textContent = !project
+          ? ""
+          : ready
+            ? "Zmieni tylko ścieżkę dźwiękową gotowego filmu w tej jakości; obraz zostanie skopiowany bez ponownego kodowania."
+            : reason || "Szybka podmiana lektora jest niedostępna dla tego filmu.";
       }
       function normalizeModelName(name) {
         return String(name || "")
@@ -2186,6 +2270,7 @@
         );
         $("renderBtn").disabled = busy;
         $("renderTestBtn").disabled = busy;
+        syncRemuxButton();
         if (busy)
           $("busyNotice").textContent =
             project.busy_message || "Trwa zadanie w projekcie — edycja będzie dostępna po zakończeniu.";
@@ -3157,7 +3242,8 @@
       $("rescanStep1Btn").onclick = () => rescanProject($("rescanStep1Btn"));
       $("rescanStep2Btn").onclick = () => rescanProject($("rescanStep2Btn"));
       function showTaskButton(button, id, label) {
-        const isRender = button.id === "renderBtn",
+        const isRemux = button.id === "remuxVoiceoverBtn";
+        const isRender = button.id === "renderBtn" || isRemux,
           isRenderTest = button.id === "renderTestBtn",
           isFeedback = button.id === "sendFeedback";
         const status = isRender
@@ -3216,9 +3302,11 @@
                 if (isRender) {
                   $("openVideo").classList.remove("hidden");
                   $("downloadVideo").classList.remove("hidden");
+                  if (isRemux) videoVersion = Date.now();
                   updateDownloadLink();
-                  status.textContent =
-                    "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
+                  status.textContent = isRemux
+                    ? `Lektor podmieniony (klipów: ${j.result?.clip_count ?? "?"}, przyspieszonych scen: ${j.result?.sped_up_count ?? 0}). Obraz bez zmian; link pobierania odświeżony.`
+                    : "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
                 } else if (isRenderTest) {
                   renderRenderTests(project.render_tests);
                   status.textContent = "Szybki test gotowy. Odtworzysz go lub pobierzesz z listy poniżej.";
@@ -3899,7 +3987,9 @@
             preserveLabel.append(preserveCheckbox, document.createTextNode(" Zachowaj pełne zdjęcie (tło rozmyte)"));
             body.append(preserveLabel);
           }
-          body.append(caption, time, minHint, actions);
+          const isPhotoScene = !isTitleCard && !isVideo;
+          if (isPhotoScene) body.append(caption, buildVoiceAuditionRow(scene, i, caption), time, minHint, actions);
+          else body.append(caption, time, minHint, actions);
           card.append(visual, body);
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
@@ -5024,6 +5114,7 @@
               .querySelectorAll("[data-profile]")
               .forEach((x) => x.classList.toggle("selected", x === b));
             updateDownloadLink();
+            syncRemuxButton();
           }),
       );
       $("renderTestBtn").onclick = async () => {
@@ -5098,6 +5189,24 @@
           root.append(li);
         }
       }
+      $("remuxVoiceoverBtn").onclick = async () => {
+        if (!project || $("remuxVoiceoverBtn").disabled) return;
+        const button = $("remuxVoiceoverBtn");
+        try {
+          await saveState();
+          const label = "Podmieniam lektora w gotowym filmie…";
+          const started = await api(
+            "/api/projects/" + encodeURIComponent(project.project_id) + "/render-remux-voiceover",
+            { profile: selectedProfile },
+          );
+          project.busy = true;
+          project.busy_message = label;
+          syncActions();
+          showTaskButton(button, started.job_id, label);
+        } catch (error) {
+          humanError(error);
+        }
+      };
       $("renderBtn").onclick = async () => {
         document.querySelectorAll("video").forEach((video) => video.pause());
         const saved = await editScene({
