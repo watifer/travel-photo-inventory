@@ -1135,6 +1135,21 @@ class CreatorApp:
             and by_id[photo_id].get("media_type", "photo") != "video"
         }
 
+    @staticmethod
+    def _alternative_base_offset(media: dict[str, Any], supplied: float | None) -> float | None:
+        """Photos keep their EXIF time; video bases default to the full clip length."""
+        if media.get("media_type") != "video":
+            return None
+        if supplied is not None:
+            return supplied
+        duration = media.get("duration_s")
+        if (
+            isinstance(duration, bool) or not isinstance(duration, (int, float))
+            or not math.isfinite(float(duration)) or duration < 0
+        ):
+            return 0.0
+        return float(duration)
+
     def alternatives(
         self,
         project_id: str,
@@ -1142,6 +1157,7 @@ class CreatorApp:
         query: str | None = None,
         *,
         exclude_ids: list[str] | None = None,
+        base_offset_s: float | None = None,
     ) -> dict[str, Any]:
         """Return same-moment cards plus chronological or query-ranked alternatives."""
         if query is not None and (not isinstance(query, str) or len(query) > 200):
@@ -1183,9 +1199,11 @@ class CreatorApp:
             embeddings = {}
             query_embedding = None
             index_available = False
+        offset_s = self._alternative_base_offset(by_id[photo_id], base_offset_s)
         excluded = self._resolve_used_photo_ids(folder, by_id, exclude_ids)
         result = rank_alternatives(
             project_id, photo_id, folder, by_id, moments, query,
+            base_offset_s=offset_s,
             embeddings=embeddings, query_embedding=query_embedding, vision_config=vision_config,
             exclude_ids=excluded,
             max_per_burst=(vision_config.get("text_max_per_burst_alternatives", 2) if query else 1),
@@ -1681,15 +1699,22 @@ class CreatorApp:
                 if 0 <= target < len(scenes):
                     scenes[index], scenes[target] = scenes[target], scenes[index]
             elif action == "replace":
-                if scenes[index].get("scene_type", "photo") != "photo":
-                    raise ValueError("Tę scenę można podmienić tylko innym zdjęciem.")
+                current_type = scenes[index].get("scene_type", "photo")
+                if current_type not in {"photo", "video"}:
+                    raise ValueError("Tę scenę można podmienić tylko zdjęciem albo klipem wideo.")
                 new_photo_id = operation.get("photo_id")
-                if new_photo_id != scenes[index].get("photo_id"):
-                    scenes[index].pop("preserve_full_frame", None)
-                scenes[index]["photo_id"] = new_photo_id
+                if current_type == "video":
+                    media = next((item for item in self._manifest(folder)["photos"] if item.get("photo_id") == new_photo_id), None)
+                    if not media or media.get("media_type", "photo") != "photo":
+                        raise ValueError("Nie znaleziono zdjęcia w projekcie.")
+                    scenes[index] = {"scene_type": "photo", "photo_id": new_photo_id, "caption": "", "duration_s": 4.0, "facts_used": [], "uncertain": False}
+                else:
+                    if new_photo_id != scenes[index].get("photo_id"):
+                        scenes[index].pop("preserve_full_frame", None)
+                    scenes[index]["photo_id"] = new_photo_id
             elif action == "replace-video":
-                if scenes[index].get("scene_type", "photo") != "photo":
-                    raise ValueError("Klip może zastąpić tylko scenę zdjęciową.")
+                if scenes[index].get("scene_type", "photo") not in {"photo", "video"}:
+                    raise ValueError("Klip może zastąpić tylko scenę zdjęciową albo inny klip.")
                 photo_id = operation.get("photo_id")
                 media = next((item for item in self._manifest(folder)["photos"] if item.get("photo_id") == photo_id), None)
                 if not media or media.get("media_type", "photo") != "video":
@@ -2868,8 +2893,18 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     supplied_excludes = [] if include_used else query_params.get("exclude_ids")
                     if supplied_excludes is not None and len(supplied_excludes) > 1000:
                         raise ValueError("Za dużo identyfikatorów wykluczonych zdjęć.")
+                    offset_values = query_params.get("offset_s", [])
+                    if len(offset_values) > 1:
+                        raise ValueError("Podaj jeden czas końca fragmentu.")
+                    base_offset_s = None
+                    if offset_values and offset_values[0].strip():
+                        try:
+                            base_offset_s = float(offset_values[0])
+                        except ValueError:
+                            raise ValueError("Nieprawidłowy czas końca fragmentu.") from None
                     alternatives = app.alternatives(
                         project_id, photo_id, query=query_values[0], exclude_ids=supplied_excludes,
+                        base_offset_s=base_offset_s,
                     )
                     result = {"photos": alternatives["same_moment"], "similar_photos": alternatives["similar"], "matching_mode": alternatives["matching_mode"], "index_available": alternatives["index_available"]}
                 elif re.fullmatch(r"/api/project/[^/]+/photos/search", path):

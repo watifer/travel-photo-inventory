@@ -3784,14 +3784,17 @@
               addVideoToStoryboard(media, i, startAt, endAt);
             };
             body.append(title, label, videoNote, rangeFields, previewButtons, selectedSpan, audioLabel, audioHint);
-            buttons.push(["+ Kolejny fragment", "video-fragment"]);
-            buttons.push(["+ Plansza poniżej", "add-title-card"], ["Usuń", "delete"]);
             body.append(actions);
             card.append(visual, body);
             $("scenes").append(card);
+            // Arrow reorder buttons first, then the clip actions, in the same style as photo cards.
             actions.append(...buttons.slice(0, 2).map(([text, action]) => makeSceneAction(text, action, i)));
-            const fragmentButton = addFragment;
-            actions.append(fragmentButton, makeSceneAction("+ Plansza poniżej", "add-title-card", i), makeSceneAction("Usuń", "delete", i));
+            actions.append(
+              addFragment,
+              makeSceneAction("Inne ujęcia z tego momentu", "alternatives", i, scene),
+              makeSceneAction("+ Plansza poniżej", "add-title-card", i),
+              makeSceneAction("Usuń", "delete", i),
+            );
             return;
           }
           if (!isTitleCard) buttons.push(["Inne ujęcia z tego momentu", "alternatives"]);
@@ -3833,7 +3836,10 @@
         button.className = "btn secondary";
         button.textContent = text;
         button.onclick = () => {
-          if (action === "alternatives") showAlternatives(index, scene?.photo_id);
+          if (action === "alternatives") {
+            const clipEnd = scene?.scene_type === "video" ? scene.clip_end_s : null;
+            showAlternatives(index, scene?.photo_id, false, clipEnd);
+          }
           else if (action === "delete") {
             if (window.confirm(`Czy na pewno usunąć Scenę ${index + 1}?`)) editScene({ action, index });
           } else editScene({ action, index });
@@ -3911,15 +3917,16 @@
         );
         const keepPanel = !!oldCard?.querySelector(".alt-panel");
         const anchorTop = oldCard?.getBoundingClientRect().top ?? null;
+        const clipEndS = isVideo ? Math.min(Number(photo.duration_s), Number(project.video_default_clip_s) || 5) : null;
         const result = await editScene({
           action: isVideo ? "replace-video" : "replace",
           index,
           photo_id: photo.photo_id,
-          ...(isVideo ? { clip_start_s: 0, clip_end_s: Math.min(Number(photo.duration_s), Number(project.video_default_clip_s) || 5), video_audio: "muted" } : {}),
+          ...(isVideo ? { clip_start_s: 0, clip_end_s: clipEndS, video_audio: "muted" } : {}),
           allow_duplicate: allowUsed,
         });
         if (!result) return;
-        if (keepPanel) await showAlternatives(index, photo.photo_id);
+        if (keepPanel) await showAlternatives(index, photo.photo_id, false, clipEndS);
         const newCard = $("scenes").querySelector(
           `[data-scene-index="${index}"]`,
         );
@@ -3940,6 +3947,10 @@
         if (includeUsed) params.set("include_used", "1");
         const suffix = params.toString();
         return suffix ? `${url}${url.includes("?") ? "&" : "?"}${suffix}` : url;
+      }
+      function withBaseOffset(url, baseOffsetS) {
+        if (baseOffsetS === null || baseOffsetS === undefined || !Number.isFinite(Number(baseOffsetS))) return url;
+        return `${url}${url.includes("?") ? "&" : "?"}offset_s=${encodeURIComponent(String(Number(baseOffsetS)))}`;
       }
       function makeAlternativeCard(photo, index, kind, allowUsed = false) {
         const item = document.createElement("div");
@@ -4018,6 +4029,7 @@
         basePhotoId = null,
         getExcludeIds = () => activeScenarioPhotoIds(),
         allowUsed = false,
+        baseOffsetS = null,
       ) {
         const group = document.createElement("section");
         group.className = `alt-group ${kind}`;
@@ -4113,7 +4125,7 @@
               ? "?query=" + encodeURIComponent(value.trim())
               : "";
             const response = await api(
-              withExcludedPhotos(endpoint + suffix, getExcludeIds(), allowUsed), null, "GET",
+              withBaseOffset(withExcludedPhotos(endpoint + suffix, getExcludeIds(), allowUsed), baseOffsetS), null, "GET",
             );
             hint.textContent = response.matching_mode === "Kolejność czasowa (czas i GPS)"
               ? "Najbliższe czasowo · kolejność według czasu i GPS"
@@ -4146,7 +4158,7 @@
         renderResults(items);
         panel.append(group);
       }
-      async function showAlternatives(index, photoId, includeUsed = false) {
+      async function showAlternatives(index, photoId, includeUsed = false, baseOffsetS = null) {
         const card = $("scenes").querySelector(`[data-scene-index="${index}"]`);
         const existing = card?.querySelector(".alt-panel");
         if (existing) {
@@ -4160,7 +4172,7 @@
             "/alternatives/" +
             encodeURIComponent(photoId);
           const r = await api(
-            withExcludedPhotos(alternativesUrl, includeUsed ? [] : activeScenarioPhotoIds(index), includeUsed),
+            withBaseOffset(withExcludedPhotos(alternativesUrl, includeUsed ? [] : activeScenarioPhotoIds(index), includeUsed), baseOffsetS),
             null,
             "GET",
           );
@@ -4198,7 +4210,7 @@
           showUsed.checked = includeUsed;
           showUsed.onchange = () => {
             panel.remove();
-            showAlternatives(index, photoId, showUsed.checked);
+            showAlternatives(index, photoId, showUsed.checked, baseOffsetS);
           };
           showUsedLabel.append(showUsed, document.createTextNode(" Pokaż też już użyte"));
           const hasOnnxIndex = Boolean(r.index_available);
@@ -4238,7 +4250,7 @@
                 if (job.status === "done") {
                   panel.remove();
                   try {
-                    await showAlternatives(index, photoId, showUsed.checked);
+                    await showAlternatives(index, photoId, showUsed.checked, baseOffsetS);
                     toast([folderSummary, "Indeks zdjęć zapisany lokalnie."].filter(Boolean).join(" "));
                   } finally {
                     if (project) {
@@ -4291,6 +4303,7 @@
             photoId,
             () => includeUsed ? [] : activeScenarioPhotoIds(index),
             includeUsed,
+            baseOffsetS,
           );
           const closeBottom = document.createElement("button");
           closeBottom.className = "btn ghost alt-panel-close-bottom";

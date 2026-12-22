@@ -5,7 +5,7 @@ import json
 import math
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -266,6 +266,7 @@ def rank_alternatives(
     result_limit: int = 12,
     media_type: str = "all",
     max_per_burst: int | None = None,
+    base_offset_s: float | None = None,
 ) -> dict[str, Any]:
     """Return same-moment cards plus chronological recommendations or query matches."""
     query = query.strip() if isinstance(query, str) else ""
@@ -288,6 +289,15 @@ def rank_alternatives(
     max_per_burst = max(1, int(max_per_burst or 1))
     exclude_set = set(exclude_ids or ())
     base_taken_at = _parse_taken_at(base_photo.get("taken_at")) if isinstance(base_photo, dict) else None
+    if base_offset_s is not None:
+        # Video bases are timed from the end of the selected clip (taken_at + offset).
+        if (
+            isinstance(base_offset_s, bool) or not isinstance(base_offset_s, (int, float))
+            or not math.isfinite(float(base_offset_s)) or not 0 <= float(base_offset_s) <= 604800
+        ):
+            raise ValueError("Czas końca fragmentu musi mieścić się w zakresie 0–604800 s.")
+        if base_taken_at is not None:
+            base_taken_at = base_taken_at + timedelta(seconds=float(base_offset_s))
     base_coordinates = _coordinates_for_photo(base_photo)
     distance_by_id: dict[str, float | None] = {}
 

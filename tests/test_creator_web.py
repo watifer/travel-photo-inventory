@@ -550,6 +550,62 @@ class CreatorWebTests(unittest.TestCase):
         load_index.assert_called_once()
         fake_embedder.encode_text.assert_called_once_with(["szukanie"])
 
+    def test_video_scene_alternatives_use_clip_end_and_insert_below_it(self):
+        video_id, second_video_id = "abcdef123456", "bcdef1234567"
+        manifest = self.app._manifest(self.project)
+        manifest["photos"] = [
+            {"photo_id": self.ids[0], "relative_path": "day/0.jpg", "preview_path": f"previews/{self.ids[0]}.jpg",
+             "media_type": "photo", "taken_at": "2026-06-01T12:00:02"},
+            {"photo_id": self.ids[1], "relative_path": "day/1.jpg", "preview_path": f"previews/{self.ids[1]}.jpg",
+             "media_type": "photo", "taken_at": "2026-06-01T12:01:00"},
+            {"photo_id": video_id, "relative_path": "day/clip.mp4", "preview_path": f"previews/{video_id}.jpg",
+             "media_type": "video", "duration_s": 60.0, "taken_at": "2026-06-01T12:00:00"},
+            {"photo_id": second_video_id, "relative_path": "day/clip2.mp4", "preview_path": f"previews/{second_video_id}.jpg",
+             "media_type": "video", "duration_s": 30.0, "taken_at": "2026-06-01T11:00:00"},
+        ]
+        self.write_json("manifest.json", manifest)
+        self.write_json("storyboard.json", {"title": "Test", "scenes": []})
+        self.app.edit_scene(self.project_id, {
+            "action": "add-video", "photo_id": video_id, "index": -1,
+            "clip_start_s": 0.0, "clip_end_s": 60.0,
+        })
+
+        # Default for a video base is its full length (12:01:00); an explicit fragment end
+        # of 5 s moves the base to 12:00:05, which puts the early frame first.
+        default_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id)["same_moment"]]
+        full_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id, base_offset_s=60.0)["same_moment"]]
+        early_ids = [card["photo_id"] for card in self.app.alternatives(self.project_id, video_id, base_offset_s=5.0)["same_moment"]]
+        self.assertEqual(default_ids, full_ids)
+        self.assertEqual(default_ids, [self.ids[1], self.ids[0]])
+        self.assertEqual(early_ids, [self.ids[0], self.ids[1]])
+        self.assertNotIn(video_id, default_ids + early_ids)
+
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{video_id}?offset_s=5")
+        self.assertEqual(status, 200)
+        self.assertEqual([card["photo_id"] for card in json.loads(body)["photos"]], [self.ids[0], self.ids[1]])
+        status, _type, body = self.request(f"/api/project/{self.project_id}/alternatives/{video_id}?offset_s=nope")
+        self.assertEqual(status, 400)
+
+        # Insert a photo and a clip below the video scene: existing scene and order are kept.
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "add", "photo_id": self.ids[1], "index": 0, "caption": "",
+        })["storyboard"]["scenes"]
+        self.assertEqual([scene["photo_id"] for scene in scenes], [video_id, self.ids[1]])
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "add-video", "photo_id": second_video_id, "index": 0,
+            "clip_start_s": 0.0, "clip_end_s": 5.0,
+        })["storyboard"]["scenes"]
+        self.assertEqual([scene["photo_id"] for scene in scenes], [video_id, second_video_id, self.ids[1]])
+        self.assertEqual(scenes[0]["scene_type"], "video")
+
+        # Replacing a video scene: a photo becomes a photo scene; a clip becomes a clip scene.
+        scenes = self.app.edit_scene(self.project_id, {"action": "replace", "index": 0, "photo_id": self.ids[0]})["storyboard"]["scenes"]
+        self.assertEqual((scenes[0]["scene_type"], scenes[0]["photo_id"]), ("photo", self.ids[0]))
+        scenes = self.app.edit_scene(self.project_id, {
+            "action": "replace-video", "index": 0, "photo_id": video_id, "clip_start_s": 0.0, "clip_end_s": 5.0,
+        })["storyboard"]["scenes"]
+        self.assertEqual((scenes[0]["scene_type"], scenes[0]["photo_id"]), ("video", video_id))
+
     def test_ascii_query_stemming_uses_transliterated_suffixes(self):
         self.assertEqual(query_terms("zamków"), ["zamk"])
 
