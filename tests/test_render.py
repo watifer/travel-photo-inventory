@@ -403,12 +403,17 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(defaults.last_scene_fade_out_s, 2.0)
         self.assertEqual(defaults.pre_credits_black_s, 1.0)
         self.assertEqual(defaults.outro_duration_s, 3.0)
-        self.assertEqual(defaults.music_fade_out_s, 3.0)
+        self.assertEqual(defaults.music_fade_out_s, 4.0)
 
+        # music_fade_out_s is independent of outro_duration_s.
         linked_fade_config = self.root / "linked-fade.yaml"
         linked_fade_config.write_text("render:\n  outro_duration_s: 4.2\n", encoding="utf-8")
         linked_settings, _profiles, _config_dir = load_render_config(linked_fade_config)
-        self.assertEqual(linked_settings.music_fade_out_s, 4.2)
+        self.assertEqual(linked_settings.music_fade_out_s, 4.0)
+        explicit_fade_config = self.root / "explicit-fade.yaml"
+        explicit_fade_config.write_text("render:\n  outro_duration_s: 4.2\n  music_fade_out_s: 2.5\n", encoding="utf-8")
+        explicit_fade_settings, _profiles, _config_dir = load_render_config(explicit_fade_config)
+        self.assertEqual(explicit_fade_settings.music_fade_out_s, 2.5)
 
         transition_config = self.root / "transitions.yaml"
         transition_config.write_text(
@@ -1900,7 +1905,8 @@ class RendererTests(unittest.TestCase):
         self.assertIn("1920", graph)
         self.assertIn("zoompan=", graph)
         self.assertIn("setpts=PTS-STARTPTS,format=yuv444p,scale=3840:2160", graph)
-        self.assertIn("d=150:s=1920x1080:fps=30,settb=1/30,setsar=1,format=yuv444p", graph)
+        # Scene 1 has a 42-character caption: subtitles auto-extend it from 4.0 s to 5.0 s (+1.0 s transition).
+        self.assertIn("d=180:s=1920x1080:fps=30,settb=1/30,setsar=1,format=yuv444p", graph)
         scene_source = next(line for line in graph.splitlines() if "zoompan=" in line)
         self.assertLess(scene_source.index("setpts=PTS-STARTPTS"), scene_source.index("zoompan="))
         self.assertNotIn(",scale=1920:1080", scene_source)
@@ -1927,8 +1933,9 @@ class RendererTests(unittest.TestCase):
         self.assertIn("fade=t=in:st=0:d=1.500000:color=black", graph)
         self.assertIn("fade=t=out:st=3.000000:d=2.000000:color=black", graph)
         self.assertEqual(graph.count("fade=t=in:st=1.150000:d=0.350000:alpha=1"), 2)
-        self.assertIn("fade=t=out:st=3.500000:d=0.350000:alpha=1", graph)
-        self.assertIn("fade=t=out:st=4.500000:d=0.350000:alpha=1", graph)
+        # Scene 1 caption now lasts 5.0 s (auto-extended), so both captions fade out at 4.5 s.
+        self.assertNotIn("fade=t=out:st=3.500000:d=0.350000:alpha=1", graph)
+        self.assertEqual(graph.count("fade=t=out:st=4.500000:d=0.350000:alpha=1"), 2)
         self.assertIn("y='1080-(1080+overlay_h)*t/", graph)
         self.assertIn("pre_credits_black.png", " ".join(str(item) for item in command))
         self.assertEqual(graph.count("fps=fps=30"), 19)

@@ -980,6 +980,12 @@
           position: static;
         }
       }
+          .render-test-box { border-top: 1px solid currentColor; margin: 16px 0; padding-top: 12px; }
+      .render-test-box h3 { margin: 0 0 6px; }
+      .render-test-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 10px; }
+      .render-test-item { display: grid; gap: 6px; }
+      .render-test-video { width: 360px; max-width: 100%; }
+      .scene-min-hint { display: block; }
     </style>
   </head>
   <body>
@@ -1525,6 +1531,23 @@
             <p class="status" style="margin-top: 0; margin-bottom: 12px;">
               Odznacz początek lub koniec, jeśli renderujesz część filmu do późniejszego połączenia.
             </p>
+            <section class="render-test-box" aria-labelledby="renderTestTitle">
+              <h3 id="renderTestTitle">Szybki test (~30 s)</h3>
+              <p class="status" style="margin-top: 0;">
+                Krótki podgląd ok. 30 s od wybranej sceny, bez intro, napisów końcowych i THE END. Używa bieżących ustawień narracji, muzyki i jakości draft. Pliki trafiają do folderu test_renders.
+              </p>
+              <div class="row" style="gap: 12px; flex-wrap: wrap; align-items: center;">
+                <label class="row" style="margin: 0;"
+                  >Od sceny nr <input id="renderTestStart" type="number" min="1" step="1" value="1" style="width: 90px;"
+                /></label>
+                <button class="btn secondary" id="renderTestBtn">Wygeneruj test 30 s</button>
+              </div>
+              <div class="progress-track">
+                <div class="progress-bar" id="renderTestBar"></div>
+              </div>
+              <div class="status" id="renderTestStatus" aria-live="polite"></div>
+              <ul class="render-test-list" id="renderTestList"></ul>
+            </section>
             <p id="renderSummary"></p>
             <button class="btn large" id="renderBtn">Generuj film MP4</button>
             <div class="progress-track">
@@ -2162,6 +2185,7 @@
           (id) => ($(id).disabled = busy),
         );
         $("renderBtn").disabled = busy;
+        $("renderTestBtn").disabled = busy;
         if (busy)
           $("busyNotice").textContent =
             project.busy_message || "Trwa zadanie w projekcie — edycja będzie dostępna po zakończeniu.";
@@ -3131,17 +3155,22 @@
       $("rescanStep2Btn").onclick = () => rescanProject($("rescanStep2Btn"));
       function showTaskButton(button, id, label) {
         const isRender = button.id === "renderBtn",
+          isRenderTest = button.id === "renderTestBtn",
           isFeedback = button.id === "sendFeedback";
         const status = isRender
           ? $("renderStatus")
-          : isFeedback
-            ? $("feedbackStatus")
-            : $("taskStatus");
+          : isRenderTest
+            ? $("renderTestStatus")
+            : isFeedback
+              ? $("feedbackStatus")
+              : $("taskStatus");
         const bar = isRender
           ? $("renderBar")
-          : isFeedback
-            ? $("feedbackBar")
-            : $("progressBar");
+          : isRenderTest
+            ? $("renderTestBar")
+            : isFeedback
+              ? $("feedbackBar")
+              : $("progressBar");
         button.disabled = true;
         if (isFeedback) bar.classList.add("indeterminate");
         status.textContent = label;
@@ -3187,6 +3216,9 @@
                   updateDownloadLink();
                   status.textContent =
                     "Film gotowy. Możesz go odtworzyć albo pobrać na dysk.";
+                } else if (isRenderTest) {
+                  renderRenderTests(project.render_tests);
+                  status.textContent = "Szybki test gotowy. Odtworzysz go lub pobierzesz z listy poniżej.";
                 } else if (isFeedback) {
                   status.textContent = j.message ||
                     "Poprawiony scenariusz zapisano. Możesz wysłać kolejną poprawkę.";
@@ -3428,12 +3460,15 @@
         let total = 0;
         let titleCards = 0;
         let videoCount = 0;
+        renderRenderTests(project?.render_tests || []);
         for (const scene of scenes) {
           const isTitleCard = scene.scene_type === "title_card";
           const isVideo = scene.scene_type === "video";
           if (isTitleCard) titleCards += 1;
           if (isVideo) videoCount += 1;
-          total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
+          // min_reading_s is set by the server only in subtitles mode for captioned photos.
+          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, Number(scene.min_reading_s) || 0);
+          total += sceneSeconds || (isTitleCard ? 2.5 : 0);
         }
         const count = scenes.length;
         const sceneLabel = polishCount(count, "scena", "sceny", "scen");
@@ -3613,7 +3648,8 @@
             videoCount += 1;
             if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
           }
-          total += Number(scene.duration_s) || (isTitleCard ? 2.5 : 0);
+          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, Number(scene.min_reading_s) || 0);
+          total += sceneSeconds || (isTitleCard ? 2.5 : 0);
           const card = document.createElement("article");
           card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "") + (isVideo ? " video-scene-card" : "");
           card.dataset.sceneIndex = String(i);
@@ -3844,6 +3880,11 @@
           time.step = ".5";
           time.value = scene.duration_s ?? (isTitleCard ? 2.5 : 4);
           time.onchange = () => editScene({ action: "update", index: i, duration_s: Number(time.value) });
+          const minHint = document.createElement("small");
+          minHint.className = "status scene-min-hint";
+          if (Number(scene.min_reading_s) > 0) {
+            minHint.textContent = `Przy napisach min. ${Number(scene.min_reading_s).toFixed(1).replace(".", ",")} s (auto)`;
+          }
           body.append(title, label);
           if (!isTitleCard && !isVideo && project?.state?.landscape_fit === "fill" && scene.crop_eligible === true) {
             const preserveLabel = document.createElement("label");
@@ -3855,7 +3896,7 @@
             preserveLabel.append(preserveCheckbox, document.createTextNode(" Zachowaj pełne zdjęcie (tło rozmyte)"));
             body.append(preserveLabel);
           }
-          body.append(caption, time, actions);
+          body.append(caption, time, minHint, actions);
           card.append(visual, body);
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
@@ -4982,6 +5023,78 @@
             updateDownloadLink();
           }),
       );
+      $("renderTestBtn").onclick = async () => {
+        const total = (project?.storyboard?.scenes || []).length;
+        const start = Number($("renderTestStart").value);
+        if (!total) {
+          showNotice("Najpierw utwórz scenariusz, żeby przygotować szybki test.");
+          return;
+        }
+        if (!Number.isInteger(start) || start < 1 || start > total) {
+          showNotice(`Podaj numer sceny od 1 do ${total}.`);
+          return;
+        }
+        try {
+          await saveState();
+          startTask("/render-test", $("renderTestBtn"), "Przygotowuję szybki test…", {
+            profile: "draft",
+            start_scene: start,
+          });
+        } catch (error) {
+          humanError(error);
+        }
+      };
+      function renderRenderTests(items) {
+        const root = $("renderTestList");
+        if (!root) return;
+        root.replaceChildren();
+        if (!items || !items.length) {
+          const empty = document.createElement("li");
+          empty.className = "empty";
+          empty.textContent = "Nie ma jeszcze szybkich testów w tym projekcie.";
+          root.append(empty);
+          return;
+        }
+        for (const item of items) {
+          const li = document.createElement("li");
+          li.className = "render-test-item";
+          const label = document.createElement("strong");
+          const mb = (Number(item.size_bytes) / 1048576).toFixed(1);
+          label.textContent = `Sceny ${item.scene_start}–${item.scene_end} · ${item.profile} · ${fmt(item.duration_s)} · ${mb} MB`;
+          const video = document.createElement("video");
+          video.controls = true;
+          video.preload = "none";
+          video.src = item.url;
+          video.className = "render-test-video";
+          const actions = document.createElement("div");
+          actions.className = "row";
+          const download = document.createElement("a");
+          download.className = "btn secondary";
+          download.href = item.url;
+          download.download = item.name;
+          download.textContent = "Pobierz";
+          const remove = document.createElement("button");
+          remove.className = "btn secondary";
+          remove.textContent = "Usuń";
+          remove.onclick = async () => {
+            if (!window.confirm(`Usunąć test „${item.name}”? Film w projekcie nie zostanie zmieniony.`)) return;
+            try {
+              await api(
+                "/api/project/" + encodeURIComponent(project.project_id) + "/render-tests/" + encodeURIComponent(item.name) + "/delete",
+                {},
+              );
+              await refreshProject();
+              renderRenderTests(project.render_tests);
+              toast("Usunięto test");
+            } catch (error) {
+              humanError(error);
+            }
+          };
+          actions.append(download, remove);
+          li.append(label, video, actions);
+          root.append(li);
+        }
+      }
       $("renderBtn").onclick = async () => {
         document.querySelectorAll("video").forEach((video) => video.pause());
         const saved = await editScene({
