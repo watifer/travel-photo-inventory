@@ -1182,6 +1182,19 @@
                 dla jednej, a przy pustym polu „Kto był” — styl bezosobowy.
               </div>
             </div>
+            <div class="field">
+              <label for="storyStyle">Styl narracji</label
+              ><select id="storyStyle">
+                <option value="warm">Ciepły · serdeczny</option>
+                <option value="humorous">Z humorem · lekki dowcip</option>
+                <option value="adventurous">Przygodowy · dynamiczny</option>
+                <option value="documentary">Dokumentalny · rzeczowy</option>
+              </select>
+              <div class="help">
+                Ton opowiadania: ciepły, z humorem, przygodowy albo dokumentalny. Działa przy pomysłach, scenariuszu,
+                „Popraw przez AI” i przeglądzie zdjęć. Nie zmienia faktów, nazw ani dat z notatek.
+              </div>
+            </div>
             <div class="field hidden" id="focusWrap">
               <label for="focusPerson">Kto jest bohaterem?</label
               ><input
@@ -1195,8 +1208,12 @@
             <label for="notes">Kilka słów o wyjeździe (opcjonalnie)</label
             ><textarea
               id="notes"
-              placeholder="Nazwy miejsc, osoby, zabawne sytuacje — zwykły tekst wystarczy."
+              placeholder="Np. Rano Dolina Pięciu Stawów, po południu schronisko. Z nami Ania i Piotr. Zdjęcie z tabliczką to Morskie Oko."
             ></textarea>
+            <div class="help">
+              Wpisz konkretne fakty: nazwy miejsc, osoby, kolejność dnia i kotwice do zdjęć (np. „zdjęcie z tabliczką to Morskie Oko”).
+              Humor i klimat wybierzesz w „Styl narracji”.
+            </div>
           </div>
           <div class="card" style="box-shadow: none">
             <h3>Tytuł i napisy końcowe</h3>
@@ -1409,7 +1426,14 @@
                 ＋ Dodaj zdjęcie lub wideo z folderu</button
               ><button class="btn secondary" id="aiFeedback">
                 Popraw przez AI
+              </button><button class="btn secondary hidden" id="aiUndoCount">
+                ↩ Cofnij poprawkę AI (0)
               </button>
+            </div>
+            <div id="aiUndoBar" class="row hidden">
+              <span class="help">Poprawka AI została zapisana. Możesz ją cofnąć.</span>
+              <button class="btn secondary" id="aiUndoLast">↩ Cofnij ostatnią poprawkę AI</button>
+              <button class="btn secondary" id="aiUndoDismiss">Zatwierdź (ukryj)</button>
             </div>
             <div id="photoPicker" class="hidden"></div>
             <div id="feedbackBox" class="hidden">
@@ -2402,6 +2426,7 @@
           ordering_mode: $("ordering").value,
           focus_person: $("focusPerson").value.trim(),
           narrator_mode: $("narratorMode").value,
+          story_style: $("storyStyle").value,
           duration_preset:
             document.querySelector("[data-length].selected")?.dataset.length ||
             "standard",
@@ -2429,6 +2454,7 @@
       function applyState(s) {
         $("projectHeading").textContent = s.project_name || project.title;
         $("pace").value = s.pace || "naturalne";
+        $("storyStyle").value = s.story_style || "warm";
         $("ordering").value = s.ordering_mode || "auto";
         $("focusPerson").value = s.focus_person || "";
         $("narratorMode").value = s.narrator_mode || "auto";
@@ -2744,6 +2770,7 @@
         aiVideoOptionTouched = false;
         $("includeCredits").dispatchEvent(new Event("change"));
         $("pace").value = "naturalne";
+        $("storyStyle").value = "warm";
         $("focusPerson").value = "";
         $("narratorMode").value = "auto";
         $("ordering").value = "auto";
@@ -3050,6 +3077,7 @@
           const mediaList = await api(`/api/project/${encodeURIComponent(project.project_id)}/photos`, null, "GET");
           allPhotos = mediaList.photos || [];
           syncProjectMediaUi();
+          renderAiUndo();
         }
       }
       async function rescanProject(button, statusNode = null, onRefreshed = null) {
@@ -3135,6 +3163,7 @@
               if (refreshError) {
                 status.textContent = `Zadanie zakończone, ale nie udało się odświeżyć projektu: ${refreshError.message || "błąd połączenia"}`;
               } else {
+                if (isFeedback) $("aiUndoBar").classList.remove("hidden");
                 if (button.id === "regenConcepts") {
                   project.state.selected_concept = null;
                   renderConcepts(project.concepts, {
@@ -3234,6 +3263,7 @@
               ordering_mode: $("ordering").value,
               focus_person: $("focusPerson").value,
               narrator_mode: $("narratorMode").value,
+              story_style: $("storyStyle").value,
               participants: $("creditPeople").value.trim(),
               answers: savedQuestionAnswerText(),
             },
@@ -3375,6 +3405,7 @@
               ordering_mode: $("ordering").value,
               focus_person: $("focusPerson").value,
               narrator_mode: $("narratorMode").value,
+              story_style: $("storyStyle").value,
               participants: $("creditPeople").value.trim(),
               min_scenes: Number($("minScenes").value),
               max_scenes: Number($("maxScenes").value),
@@ -4871,6 +4902,37 @@
           humanError(e);
         }
       };
+      function renderAiUndo() {
+        const button = $("aiUndoCount");
+        const count = Number(project?.state?.ai_undo_count || 0);
+        button.classList.toggle("hidden", count <= 0);
+        button.textContent = `↩ Cofnij poprawkę AI (${count})`;
+        button.disabled = !!project?.busy;
+      }
+      async function undoAiStoryboard() {
+        if (!project?.project_id || project.busy) return;
+        if (
+          project.state?.ai_manual_edit_since_ai &&
+          !confirm("Po ostatniej poprawce AI wprowadzono ręczne zmiany w scenach. Cofnięcie przywróci poprzednią wersję scenariusza i nadpisze te zmiany. Kontynuować?")
+        ) return;
+        try {
+          await flushSave();
+          const result = await api(
+            "/api/projects/" + encodeURIComponent(project.project_id) + "/storyboard/undo-ai",
+            {},
+          );
+          await refreshProject();
+          if (project.storyboard) renderEditor(project.storyboard);
+          $("aiUndoBar").classList.add("hidden");
+          $("feedbackStatus").textContent = "Przywrócono poprzednią wersję scenariusza.";
+          renderAiUndo();
+        } catch (e) {
+          humanError(e);
+        }
+      }
+      $("aiUndoLast").onclick = () => undoAiStoryboard();
+      $("aiUndoCount").onclick = () => undoAiStoryboard();
+      $("aiUndoDismiss").onclick = () => $("aiUndoBar").classList.add("hidden");
       $("aiFeedback").onclick = () => {
         const box = $("feedbackBox");
         const opening = box.classList.contains("hidden");
@@ -4899,6 +4961,7 @@
           focus_person:
             project.storyboard.focus_person || $("focusPerson").value,
           narrator_mode: $("narratorMode").value,
+          story_style: $("storyStyle").value,
           participants: $("creditPeople").value.trim(),
           min_scenes: Number($("minScenes").value),
           max_scenes: Number($("maxScenes").value),

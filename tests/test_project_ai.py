@@ -33,6 +33,7 @@ from photo_inventory.ai.pipeline import (
     STORYBOARD_SCHEMA,
     VISUAL_REVIEW_ANSWERS_MAX_CHARS,
     VISUAL_REVIEW_FACTS_MAX_CHARS,
+    STORY_STYLE_DIRECTIVES,
     VISUAL_REVIEW_SYSTEM_INSTRUCTION,
     VISION_NOTES_SCHEMA,
     AiInvalidJsonError,
@@ -3058,6 +3059,26 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("TRYB DRY-RUN", output.getvalue())
         self.assertNotIn("Krok 2 (Vision): włączony", output.getvalue())
 
+    def test_story_style_directive_reaches_stage_one_system_instruction(self):
+        ids = self.write_project(3, with_vision_notes=True)
+        config = self._write_visual_review_config(extra=2)
+        stage_one = self._stage_one_visual_story(ids)
+        seen_instructions = []
+
+        def generate(kwargs, _call):
+            seen_instructions.append(kwargs["config"].system_instruction)
+            return SimpleNamespace(text=json.dumps(stage_one))
+
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            run_storyboard(
+                "test-project", config_path=config, facts_path=self.facts, project_dir=self.project,
+                min_scenes=2, max_scenes=3, execute=True, client=FakeClient(generate),
+                stream=io.StringIO(), no_visual_review=True, story_style="humorous", force=True,
+            )
+        self.assertEqual(len(seen_instructions), 1)
+        self.assertIn(STORY_STYLE_DIRECTIVES["humorous"], seen_instructions[0])
+        self.assertNotIn(STORY_STYLE_DIRECTIVES["warm"], seen_instructions[0])
+
     def test_storyboard_visual_review_oversamples_uses_alias_schema_and_saves_diagnostics(self):
         ids = self.write_project(5, with_vision_notes=True)
         config = self._write_visual_review_config(extra=2)
@@ -3107,7 +3128,8 @@ class AiPipelineTests(unittest.TestCase):
             self.assertNotIn("C:/private/photos", review_text)
             self.assertNotIn("latitude_decimal_degrees", review_text)
             config_object = kwargs["config"]
-            self.assertEqual(config_object.system_instruction, VISUAL_REVIEW_SYSTEM_INSTRUCTION)
+            self.assertTrue(config_object.system_instruction.startswith(VISUAL_REVIEW_SYSTEM_INSTRUCTION))
+            self.assertIn(STORY_STYLE_DIRECTIVES["warm"], config_object.system_instruction)
             complete_payload = "\n".join([config_object.system_instruction, *part_text])
             for internal_trace in ("Commit", "PR #", "EKSPERYMENT"):
                 self.assertNotIn(internal_trace.casefold(), complete_payload.casefold())
