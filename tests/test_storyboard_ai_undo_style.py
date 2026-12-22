@@ -16,6 +16,7 @@ from PIL import Image
 
 from photo_inventory.ai.pipeline import (
     EDIT_STYLE_OVERRIDE_RULE,
+    NARRATION_STYLE_RULES,
     STORY_STYLE_DIRECTIVES,
     STORY_STYLES,
     VISUAL_REVIEW_SYSTEM_INSTRUCTION,
@@ -282,6 +283,52 @@ class StoryStylePromptTests(unittest.TestCase):
 
     def test_edit_override_rule_is_still_separate_from_style(self):
         self.assertNotIn("ZAUFANA INSTRUKCJA STYLU", EDIT_STYLE_OVERRIDE_RULE)
+
+
+class StyleToneCalibrationTests(unittest.TestCase):
+    """First-pass tone: humour must be an active requirement, not a permission."""
+
+    def test_humorous_directive_actively_requires_punchlines_and_warmth(self):
+        directive = STORY_STYLE_DIRECTIVES["humorous"]
+        self.assertIn("To wiodący ton", directive)
+        self.assertIn("celną puentą", directive)
+        self.assertIn("ciepłą autoironią", directive)
+        self.assertIn("W większości scen", directive)
+        self.assertIn("Unikaj dosłownego opisywania kadru", directive)
+        self.assertNotIn("Dopuszczalny", directive)
+        self.assertIn("Nie zmyślaj obiektów", directive)
+        self.assertIn("nie kpij z ludzi", directive)
+
+    def test_warm_and_adventurous_are_active_and_not_passive(self):
+        warm = STORY_STYLE_DIRECTIVES["warm"]
+        self.assertIn("CIEPŁY", warm)
+        self.assertIn("wiodący ton", warm)
+        self.assertIn("Nie pisz urzędowym sprawozdaniem", warm)
+        self.assertNotIn("mów spokojnie", warm.casefold())
+        adventurous = STORY_STYLE_DIRECTIVES["adventurous"]
+        self.assertIn("PRZYGODOWY", adventurous)
+        self.assertIn("mocna, krótka puenta", adventurous)
+        self.assertIn("Nie opisuj kadru po kolei", adventurous)
+
+    def test_documentary_stays_factual_and_contrasts_with_others(self):
+        documentary = STORY_STYLE_DIRECTIVES["documentary"]
+        self.assertIn("DOKUMENTALNY", documentary)
+        self.assertIn("bez żartów", documentary)
+
+    def test_narration_rules_separate_invented_facts_from_commentary(self):
+        self.assertIn("Zakaz zmyślania dotyczy twardych faktów", NARRATION_STYLE_RULES)
+        self.assertIn("nie wymyślaj obiektów, osób, miejsc, potraw ani wydarzeń", NARRATION_STYLE_RULES)
+        self.assertIn("żartobliwa puenta", NARRATION_STYLE_RULES)
+        self.assertIn("zakaz dosłownego opisywania kadru jest silny", NARRATION_STYLE_RULES)
+        self.assertNotIn("neutralny, prawdziwy podpis", NARRATION_STYLE_RULES)
+
+    def test_visual_review_forbids_flattening_humour_to_literal_description(self):
+        instruction = VISUAL_REVIEW_SYSTEM_INSTRUCTION
+        self.assertIn("Zakaz domysłów dotyczy wyłącznie faktów i widocznej zawartości kadru", instruction)
+        self.assertIn("nie dopisuj obiektów, zwierząt, osób, miejsc ani wydarzeń", instruction)
+        self.assertIn("NIE spłaszczaj żartobliwych puent", instruction)
+        self.assertIn("do dosłownego, suchego opisu kadru", instruction)
+        self.assertIn("korekta dotyczy faktu, nie tonu", instruction)
 
 
 class CreatorUiContractTests(unittest.TestCase):
