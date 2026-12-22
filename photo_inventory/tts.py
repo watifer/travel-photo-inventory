@@ -842,7 +842,14 @@ def prepare_tts_clip(
     ffmpeg_path: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
     rate_limiter: RequestRateLimiter | None = None,
+    force_refresh: bool = False,
 ) -> PreparedClip:
+    """Return the cached clip for this text and voice, generating it when needed.
+
+    `force_refresh=True` asks the TTS provider for a new take even when the base clip is
+    cached. The new base clip replaces the cached one atomically and every derived tempo
+    variant of the same text is dropped, so later renders and remuxes use the new take.
+    """
     active = config or load_tts_config(config_path)
     normalized = normalize_text(text)
     voices, speeds = active.voices or VOICE_PRESETS, active.speeds or SPEED_PRESETS
@@ -858,12 +865,12 @@ def prepare_tts_clip(
             normalized, cache_dir=cache, voice_id=voice_id, speed=speed, config=active,
             backend=backend, api_key_loader=api_key_loader, ffmpeg_path=ffmpeg_path,
         )
-        if preflight.final_cached:
+        if preflight.final_cached and not force_refresh:
             duration, rate = _duration(final)
             return PreparedClip(final, key, True, False, duration, rate)
         cache.mkdir(parents=True, exist_ok=True)
         generated = False
-        if not preflight.base_cached:
+        if force_refresh or not preflight.base_cached:
             if progress_callback:
                 progress_callback("Generuję nowy klip lektora…")
             api_key = preflight.api_key
@@ -917,6 +924,13 @@ def prepare_tts_clip(
             samples = trim_and_normalize(samples, sample_rate, config=active)
             _write_wav_atomic(base, samples, sample_rate)
             generated = True
+            if force_refresh:
+                # Tempo variants were cut from the previous take; remove them so they are rebuilt.
+                for stale in cache.glob(f"{key}_atempo_*.wav"):
+                    try:
+                        stale.unlink()
+                    except FileNotFoundError:
+                        pass
         if final != base:
             executable = preflight.ffmpeg_path or ffmpeg_path or shutil.which("ffmpeg")
             if not executable:

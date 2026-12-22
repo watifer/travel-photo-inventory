@@ -2734,6 +2734,53 @@ class _FfmpegProcessGroup:
                 pass
 
 
+def _write_render_timeline(
+    *,
+    output_file: Path,
+    profile: str,
+    config: RenderConfig,
+    tts_config: Any,
+    plan: Any,
+    scenes: list[RenderScene],
+    storyboard_scenes: list[dict[str, Any]],
+    voice_windows: list[Any],
+    speech_clips: dict[int, Any],
+    music_path: Any,
+    title: str,
+    subtitle: str | None,
+    year: str | None,
+    limit: int | None,
+    output_stream: TextIO,
+) -> None:
+    """Record the timeline next to a full MP4 so the narration can be replaced without re-encoding.
+
+    A partial (`--limit`) render removes any older timeline: it no longer describes the file.
+    Failing to write the timeline never fails the render; the fast remux is then just unavailable.
+    """
+    from .voiceover_remux import (
+        build_timeline_document, remove_timeline, subtitles_timeline_document,
+        visual_fingerprint, write_timeline_atomic,
+    )
+
+    try:
+        if limit is not None:
+            remove_timeline(output_file)
+        elif config.narration_mode == "voiceover":
+            document = build_timeline_document(
+                output_file=output_file, profile_name=profile, config=config, tts_config=tts_config,
+                voice_id=config.voice_id, voice_speed=config.voice_speed, plan=plan, scenes=scenes,
+                storyboard_scenes=storyboard_scenes, voice_windows=voice_windows,
+                speech_clips=speech_clips, music_path=str(music_path) if music_path is not None else None,
+                visual=visual_fingerprint(config, title=title, subtitle=subtitle, year=year),
+            )
+            write_timeline_atomic(output_file, document)
+        else:
+            write_timeline_atomic(output_file, subtitles_timeline_document(output_file=output_file, profile_name=profile))
+    except (OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
+        remove_timeline(output_file)
+        print(f"Ostrzeżenie: nie zapisano osi czasu lektora ({type(exc).__name__}); szybka podmiana będzie niedostępna.", file=output_stream, flush=True)
+
+
 def _execute_ffmpeg(
     command: list[str],
     *,
@@ -3077,7 +3124,10 @@ def run_render(
             tail_margin_s=tts_config.tail_margin_s,
         )
         voice_windows = [
-            SpeechWindow(window.scene_order, window.start_s, window.end_s, speech_clips[window.scene_order].path)
+            SpeechWindow(
+                window.scene_order, window.start_s, window.end_s, speech_clips[window.scene_order].path,
+                max_end_s=window.max_end_s,
+            )
             for window in voice_windows
         ]
     else:
@@ -3431,6 +3481,13 @@ def run_render(
                     f"Nie można zastąpić pliku MP4 {output_file.name}; zamknij go w odtwarzaczu lub innym programie i spróbuj ponownie."
                 ) from exc
             report_progress(f"Render zakończony — {len(scenes)}/{len(scenes)} scen.", plan.total_frames)
+            if preview_start_scene is None:
+                _write_render_timeline(
+                    output_file=output_file, profile=profile, config=config, tts_config=tts_config,
+                    plan=plan, scenes=scenes, storyboard_scenes=storyboard_scenes,
+                    voice_windows=voice_windows, speech_clips=speech_clips, music_path=music_path,
+                    title=title, subtitle=subtitle, year=year, limit=limit, output_stream=output_stream,
+                )
     finally:
         # If FFmpeg failed, do not leave a partial output beside the project.
         try:
