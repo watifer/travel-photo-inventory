@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 from PIL import Image
 
-from photo_inventory.creator_web import CreatorApp, _legacy_output_name, _render_output_name, create_server
+from photo_inventory.creator_web import CreatorApp, _legacy_output_name, _mp4_stem, _render_output_name, create_server
 from photo_inventory.render import (
     AudioTrack,
     MusicPlan,
@@ -250,6 +250,39 @@ class RenderTestHttpTests(unittest.TestCase):
                              headers={"X-Creator-Token": self.token, "Content-Type": "application/json"}), timeout=4) as response:
             self.assertEqual(json.loads(response.read())["deleted"], "test_s001-001_draft.mp4")
         self.assertFalse((self.tests_dir / "test_s001-001_draft.mp4").exists())
+
+
+class Mp4NameTransliterationTests(unittest.TestCase):
+    def test_polish_letters_are_transliterated_before_special_characters_are_removed(self):
+        self.assertEqual(_mp4_stem("plaży"), "plazy")
+        self.assertEqual(_mp4_stem("Plaża w Gdańsku"), "Plaza-w-Gdansku")
+        self.assertEqual(_mp4_stem("Zażółć gęślą jaźń"), "Zazolc-gesla-jazn")
+        self.assertEqual(_mp4_stem("ĄĆĘŁŃÓŚŹŻ"), "ACELNOSZZ")
+        self.assertEqual(_render_output_name("x", "draft", "Wyjazd do Łodzi"), "Wyjazd-do-Lodzi_draft.mp4")
+
+    def test_empty_name_falls_back_to_project_slug(self):
+        self.assertIsNone(_mp4_stem("   "))
+        self.assertEqual(_render_output_name("sample-trip", "final", None), "sample-trip_final.mp4")
+        self.assertEqual(_render_output_name("sample-trip", "final", "  "), "sample-trip_final.mp4")
+
+    def test_existing_mp4_files_are_still_found_after_the_rename(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / "photos").mkdir()
+        app = CreatorApp(root)
+        folder = app.project_root / "plazy-trip"
+        folder.mkdir(parents=True)
+        app._save_state(folder, {"project_name": "plaży"})
+        # 1) file from the slug-based build, 2) pre-project legacy file
+        (folder / "plazy-trip_draft.mp4").write_bytes(b"slug build")
+        self.assertEqual(app._profile_output_file(folder, "draft").name, "plazy-trip_draft.mp4")
+        (folder / "plazy-trip_draft.mp4").unlink()
+        (folder / "output_draft.mp4").write_bytes(b"legacy")
+        self.assertEqual(app._profile_output_file(folder, "draft").name, "output_draft.mp4")
+        path, filename = app.download_video("plazy-trip", "draft")
+        self.assertEqual(filename, "plazy_draft.mp4")
+        self.assertEqual(path.read_bytes(), b"legacy")
 
 
 if __name__ == "__main__":
