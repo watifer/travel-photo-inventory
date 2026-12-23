@@ -12,10 +12,12 @@ from unittest.mock import patch
 
 from photo_inventory.ai.config import load_film_facts
 from photo_inventory.ai.pipeline import (
+    VIDEO_COMMENT_MISS_PREFIX,
     VIDEO_COMMENTS_RULE,
     _feedback_requests_video_comments,
     _video_comment_scope,
     _merge_visual_review_items,
+    _revision_storyboard_view,
     _sanitize_ai_video_comments,
     _story_prompt,
     _validate_schema_property_ordering,
@@ -367,6 +369,79 @@ class CommentScopeRegressionTests(unittest.TestCase):
                                include_videos=False, feedback="Dodaj dwa komentarze do wideo w scenie 5.")
         self.assertIn("rozłóż je równomiernie", prompt)
         self.assertIn("sceny 5", prompt)
+
+
+class RevisionHardeningTests(unittest.TestCase):
+    """Stage 4C follow-up: quiet fact IDs, synonyms for comment requests, visible comment misses."""
+
+    def test_unknown_fact_ids_are_dropped_without_scene_warning(self):
+        scene = {"scene_order": 1, "scene_type": "photo", "photo_id": PHOTO_ID, "caption": "Podpis.",
+                 "duration_s": 4.5, "facts_used": ["F1", "F7"], "uncertain": False}
+        result = _validate([scene], allowed_photo_ids={PHOTO_ID}, allowed_fact_ids=frozenset({"F1"}))
+        self.assertEqual(result["scenes"][0]["facts_used"], ["F1"])
+        self.assertNotIn("warnings", result["scenes"][0])
+        self.assertNotIn("_validation_warnings", result)
+
+    def test_revision_view_keeps_only_defined_fact_ids_and_adds_clip_length(self):
+        existing = {"scenes": [
+            {"scene_order": 1, "scene_type": "photo", "photo_id": PHOTO_ID, "caption": "x", "duration_s": 4,
+             "facts_used": ["F1", "F5"], "warnings": [{"field": "facts_used", "message": "Nieznane"}]},
+            _video_scene(30.9, 37.6, scene_ref="S1"),
+        ]}
+        view = _revision_storyboard_view(existing, frozenset({"F1"}))
+        self.assertEqual(view["scenes"][0]["facts_used"], ["F1"])
+        self.assertNotIn("warnings", view["scenes"][0])
+        self.assertEqual(view["scenes"][1]["clip_len_s"], 6.7)
+
+    def test_prompt_tells_model_to_return_no_facts_when_notes_define_none(self):
+        existing = {"scenes": [{"scene_order": 1, "scene_type": "photo", "photo_id": PHOTO_ID, "caption": "x",
+                                "duration_s": 4, "facts_used": ["F5"]}]}
+        prompt = _story_prompt("podróż", "ciepło", load_film_facts(None), [], min_scenes=1, max_scenes=5,
+                               feedback="Popraw podpisy.", existing_storyboard=existing)
+        self.assertIn("zwracaj facts_used: []", prompt)
+        self.assertNotIn("F5", prompt)
+
+    def test_comment_request_synonyms_are_recognised(self):
+        self.assertEqual(_video_comment_scope("Dodaj opis lektora w klipie."), (True, None))
+        self.assertEqual(_video_comment_scope("Zmień tekst w filmie."), (True, None))
+        self.assertEqual(_video_comment_scope("Dodaj komentarz do filmu w scenie 16."), (False, frozenset({16})))
+        self.assertEqual(_video_comment_scope("Popraw opisy zdjęć."), (False, None))
+
+    def test_existing_clips_can_get_comments_when_new_clips_are_disabled(self):
+        existing = {"scenes": [_video_scene(30.9, 37.6, scene_ref="S1")]}
+        prompt = _story_prompt("podróż", "ciepło", load_film_facts(None), [], min_scenes=1, max_scenes=5,
+                               include_videos=False, feedback="Dodaj komentarz do wideo w scenie 1.",
+                               existing_storyboard=existing)
+        self.assertNotIn("nowych komentarzy wideo", prompt)
+        self.assertIn("komentarze do istniejących klipów są dozwolone", prompt)
+        self.assertIn('"clip_len_s":6.7', prompt)
+
+    def test_explicit_request_without_model_comments_reports_a_miss(self):
+        refs = {"S1": {**_video_scene(30.9, 37.6, comments=[]), "scene_ref": "S1",
+                       "_media_duration_s": 60.0, "_media_has_audio": False}}
+        result = _validate([_video_scene(30.9, 37.6, scene_ref="S1", comments=[])],
+                           existing_video_refs=refs, comment_feedback="Dodaj komentarz do wideo w scenie 1.")
+        misses = [w for w in result.get("_validation_warnings", []) if w.startswith(VIDEO_COMMENT_MISS_PREFIX)]
+        self.assertEqual(len(misses), 1)
+        self.assertIn("sceny 1", misses[0])
+
+    def test_no_miss_notice_for_short_clip_or_without_request(self):
+        refs = {"S1": {**_video_scene(30.9, 35.0, comments=[]), "scene_ref": "S1",
+                       "_media_duration_s": 60.0, "_media_has_audio": False}}
+        short = _validate([_video_scene(30.9, 35.0, scene_ref="S1", comments=[])],
+                          existing_video_refs=refs, comment_feedback="Dodaj komentarz do wideo w scenie 1.")
+        self.assertFalse(any(w.startswith(VIDEO_COMMENT_MISS_PREFIX) for w in short.get("_validation_warnings", [])))
+        refs["S1"] = {**_video_scene(30.9, 37.6, comments=[]), "scene_ref": "S1",
+                      "_media_duration_s": 60.0, "_media_has_audio": False}
+        quiet = _validate([_video_scene(30.9, 37.6, scene_ref="S1", comments=[])], existing_video_refs=refs,
+                          comment_feedback="Zmień podpisy w scenie 2.")
+        self.assertFalse(any(w.startswith(VIDEO_COMMENT_MISS_PREFIX) for w in quiet.get("_validation_warnings", [])))
+
+    def test_job_completion_mentions_comment_misses(self):
+        from photo_inventory.creator_web import _storyboard_job_completion
+        message = _storyboard_job_completion({"scene_count": 3, "comment_warnings": ["AI nie dodało komentarzy do sceny 16 (klip 6.7 s)."]})
+        self.assertIn("AI nie dodało komentarzy do sceny 16", message)
+        self.assertNotIn("AI nie dodało", _storyboard_job_completion({"scene_count": 3}))
 
 
 if __name__ == "__main__":

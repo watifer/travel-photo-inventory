@@ -4076,7 +4076,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertEqual(result["scenes"][0]["facts_used"], [])
         self.assertEqual(
             [warning["field"] for warning in result["scenes"][0]["warnings"]],
-            ["caption", "facts_used"],
+            ["caption"],  # unknown fact IDs are dropped silently, no technical scene warning
         )
         prompt = _story_prompt(
             "wyjazd", "ciepły", FilmFacts("Byliśmy w Omanie.", frozenset(), None, None),
@@ -4087,7 +4087,7 @@ class AiPipelineTests(unittest.TestCase):
         self.assertIn("ostrzeżenie", prompt)
         self.assertIn("nie blokuj storyboardu", prompt)
         self.assertIn("caption", result["scenes"][0]["warnings"][0]["field"])
-        self.assertEqual(result["scenes"][0]["warnings"][1]["field"], "facts_used")
+        self.assertNotIn("facts_used", [warning["field"] for warning in result["scenes"][0]["warnings"]])
 
     def test_storyboard_normalizes_new_opening_title_card_but_preserves_existing_one(self):
         photo_id = "0123456789ab"

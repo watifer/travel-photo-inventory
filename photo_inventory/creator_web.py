@@ -201,6 +201,15 @@ def _clean_visual_review_diagnostics(value: Any) -> dict[str, Any] | None:
 
 
 def _storyboard_job_completion(result: Any) -> str:
+    """Completion text: the Vision/fallback status plus any missing-comment notices."""
+    message = _storyboard_base_completion(result)
+    notes = result.get("comment_warnings") if isinstance(result, dict) else None
+    if isinstance(notes, list) and notes:
+        message = f"{message} " + " ".join(str(note) for note in notes)
+    return message
+
+
+def _storyboard_base_completion(result: Any) -> str:
     """Tell Creator users whether the saved storyboard used Vision or its fallback."""
     if not isinstance(result, dict):
         return "Gotowe."
@@ -2501,6 +2510,8 @@ class CreatorApp:
                 response = {"scene_count": result.get("scene_count", 0)}
                 if isinstance(result.get("visual_review"), dict):
                     response["visual_review"] = result["visual_review"]
+                if isinstance(result.get("comment_warnings"), list):
+                    response["comment_warnings"] = [str(item)[:240] for item in result["comment_warnings"][:5]]
                 return response
             return self._start_job(
                 "Przygotowuję storyboard…", do_storyboard,
