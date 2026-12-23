@@ -46,6 +46,7 @@ from .config import (
     resolve_topic_tone,
 )
 from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
+from ..video_comments import normalize_comments
 from .style_metrics import compute_style_metrics
 from .vision_audit import (
     audit_vision_notes,
@@ -1374,6 +1375,9 @@ def _print_storyboard_plan(
         print(f"Wynik lokalny: {target}", file=stream)
 
 
+VIDEO_COMMENTS_RULE = """KOMENTARZE WIDEO (pole comments wyłącznie na scenach video; caption klipu zawsze pusty): comments to krótkie zdania mówione, które pojawiają się w czasie klipu. Źródła treści w kolejności ważności: (1) vision_notes trzech klatek klipu (tryptyk z około 15%, 50% i 85% długości) oraz twarde fakty użytkownika i place_label — nie zmyślaj obiektów, osób ani zdarzeń, których nie widać; (2) plansza title_card bezpośrednio przed klipem — rozwiń jej myśl albo dodaj lekki komentarz, nigdy nie powtarzaj jej tekstu dosłownie; (3) poprzedzające zdjęcie i jego podpis, jeśli nie ma planszy między nimi i ujęcia są powiązane; (4) następne zdjęcie — najniższy priorytet, tylko gdy wyraźnie należy do tego samego momentu. Pisz 4–12 słów, zgodnie z ZAUFANĄ INSTRUKCJĄ STYLU i narrator_voice. Liczba komentarzy zależy od clip_dur = clip_end_s - clip_start_s: poniżej 8 s — 0; 8–18 s — najwyżej 1; 18–32 s — najwyżej 2 (drugi tylko przy realnej zmianie ujęcia lub drugiej myśli); od 32 s — najwyżej 3. at_s to sekunda oryginalnego pliku wideo w zakresie clip_start_s–clip_end_s, nigdy sam początek klipu: pierwszy komentarz co najmniej 1.5 s po clip_start_s, odstęp między komentarzami co najmniej 8 s, ostatni co najmniej 5 s przed clip_end_s. Istniejące comments scen video z existing_storyboard_to_revise zachowaj dokładnie tak jak są, chyba że feedback wyraźnie prosi o dodanie, zmianę lub usunięcie komentarzy wideo."""
+
+
 def _story_prompt(
     topic: str,
     tone: str,
@@ -1441,9 +1445,10 @@ def _story_prompt(
             "Jeśli nowy klip należy do odizolowanego epizodu z innego dnia bez towarzyszących zdjęć, a jego vision_notes nie pasują do sąsiednich scen ani aktywnego beatu, pomiń go albo wyraźnie oddziel title_card jako osobny epilog, zamiast wciskać w niepowiązany akt. Sama inna data lub epizod nie dyskwalifikuje klipu, gdy wybrana koncepcja celowo zakłada kontrast tematyczny albo układ nieliniowy. "
             "Dla każdego nowego klipu ustaw clip_start_s=0.0 i clip_end_s=min(media.duration_s, video_default_clip_s); zawsze video_audio=muted, caption=\"\" i facts_used=[]. Klip nie ma napisów ani lektora; zdanie przed klipem domknij w całości. Wielokrotne nieciągłe cięcia jednego photo_id są dozwolone. "
         )
+        video_guidance += VIDEO_COMMENTS_RULE + " "
     else:
         video_guidance = (
-            "Nie dodawaj nowych scen wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy i video_audio; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
+            "Nie dodawaj nowych scen wideo ani nowych komentarzy wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy, video_audio i comments; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
         )
     return (
         action + voiceover_guidance + video_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
@@ -2040,6 +2045,72 @@ def _sort_chronological_scenes(
     return result
 
 
+# Stage 4C: AI-proposed video comments. Limits, offsets and spacing are enforced in
+# Python as well as described to the model; manual comments are never passed through here.
+VIDEO_COMMENT_FIRST_AFTER_START_S = 1.5
+VIDEO_COMMENT_MIN_GAP_S = 8.0
+VIDEO_COMMENT_TAIL_S = 5.0
+VIDEO_COMMENT_SHORT_TAIL_S = 3.5
+VIDEO_COMMENT_REQUEST_RE = re.compile(r"koment|napis", re.IGNORECASE)
+
+
+def _feedback_requests_video_comments(feedback: Any) -> bool:
+    """True when the user's revision text explicitly asks to add, change or remove video comments."""
+    return isinstance(feedback, str) and bool(VIDEO_COMMENT_REQUEST_RE.search(feedback))
+
+
+def video_comment_limit(clip_dur_s: float, *, requested: bool = False) -> int:
+    """Maximum AI comments for a clip of the given length (0 / 1 / 2 / 3)."""
+    if clip_dur_s < 5.5:
+        return 0
+    if clip_dur_s < 8.0:
+        return 1 if requested else 0
+    if clip_dur_s < 18.0:
+        return 1
+    if clip_dur_s < 32.0:
+        return 2
+    return 3
+
+
+def _sanitize_ai_video_comments(
+    raw: Any,
+    *,
+    clip_start_s: float,
+    clip_end_s: float,
+    requested: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically place AI comment proposals inside the clip's safe window.
+
+    Times are seconds in the original file. Each comment is moved to at least
+    clip_start + 1.5 s, kept at least 8 s after the previous one, and kept
+    before clip_end minus the tail margin. Comments that cannot fit are dropped.
+    """
+    clip_dur = float(clip_end_s) - float(clip_start_s)
+    limit = video_comment_limit(clip_dur, requested=requested)
+    if limit == 0:
+        return []
+    try:
+        proposals = normalize_comments(raw)
+    except ValueError:
+        return []
+    tail = VIDEO_COMMENT_SHORT_TAIL_S if clip_dur < 8.0 else VIDEO_COMMENT_TAIL_S
+    earliest = float(clip_start_s) + VIDEO_COMMENT_FIRST_AFTER_START_S
+    latest = float(clip_end_s) - tail
+    if latest < earliest:
+        return []
+    kept: list[dict[str, Any]] = []
+    for item in proposals:
+        at = min(max(item["at_s"], earliest), latest)
+        if kept:
+            at = max(at, kept[-1]["at_s"] + VIDEO_COMMENT_MIN_GAP_S)
+        if at > latest:
+            continue
+        kept.append({"at_s": round(at, 3), "text": item["text"]})
+        if len(kept) >= limit:
+            break
+    return kept
+
+
 def _validate_storyboard(
     response: dict[str, Any],
     *,
@@ -2055,6 +2126,8 @@ def _validate_storyboard(
     existing_storyboard_to_revise: dict[str, Any] | None = None,
     concept_beats: list[dict[str, Any]] | None = None,
     ordering_mode: str = "auto",
+    video_comments_requested: bool = False,
+    trusted_video_bounds: bool = False,
 ) -> dict[str, Any]:
     title = response.get("title")
     scenes = response.get("scenes")
@@ -2164,9 +2237,19 @@ def _validate_storyboard(
             if not math.isfinite(source_duration) or source_duration <= 0:
                 continue
             default_end = min(source_duration, max(min(1.0, source_duration), float(video_default_clip_s)))
+            # Stage 2 re-validates scenes that Stage 1 already checked. Their clip bounds
+            # (possibly manual) must survive; they are not fresh AI suggestions.
+            trusted_bounds = False
+            if referenced is None and trusted_video_bounds:
+                trusted_start, trusted_end = scene.get("clip_start_s"), scene.get("clip_end_s")
+                if (finite_bound(trusted_start) and finite_bound(trusted_end)
+                        and 0 <= float(trusted_start) < float(trusted_end) <= source_duration
+                        and float(trusted_end) - float(trusted_start) + 1e-9 >= min(1.0, source_duration)):
+                    start, end = float(trusted_start), float(trusted_end)
+                    trusted_bounds = True
             if referenced is not None:
                 start, end = referenced.get("clip_start_s"), referenced.get("clip_end_s")
-            else:
+            elif not trusted_bounds:
                 # Fresh AI suggestions always start at the clip head; the user
                 # can choose the interesting section in the editor afterward.
                 start, end = 0.0, default_end
@@ -2195,6 +2278,35 @@ def _validate_storyboard(
             if matched_ref is not None:
                 validated_scene["_matched_scene_ref"] = matched_ref
                 used_refs.add(matched_ref)
+            try:
+                model_comments = normalize_comments(scene.get("comments")) if "comments" in scene else []
+            except ValueError:
+                model_comments = []
+                validation_warnings.append(f"Scena wideo {photo_id}: pominięto nieprawidłowe komentarze z odpowiedzi modelu.")
+            manual_comments: list[dict[str, Any]] = []
+            if referenced is not None:
+                try:
+                    manual_comments = normalize_comments(referenced.get("comments"))
+                except ValueError:
+                    manual_comments = []
+            if trusted_bounds:
+                # Stage 2: comments were already validated in Stage 1 and must pass through unchanged.
+                comments = model_comments
+            elif referenced is not None and manual_comments and not video_comments_requested:
+                # Manual work survives a revision unless the user asked for comment changes.
+                comments = manual_comments
+                if "comments" in scene and model_comments != manual_comments:
+                    validation_warnings.append(
+                        f"Scena wideo {photo_id}: zachowano ręczne komentarze użytkownika (feedback nie dotyczy komentarzy)."
+                    )
+            elif referenced is not None and video_comments_requested and "comments" not in scene:
+                comments = manual_comments
+            else:
+                comments = _sanitize_ai_video_comments(
+                    model_comments, clip_start_s=start, clip_end_s=end, requested=video_comments_requested,
+                )
+            if comments:
+                validated_scene["comments"] = comments
         else:
             if not isinstance(photo_id, str) or photo_id not in allowed_photo_ids or photo_id in used_photo_ids:
                 continue
@@ -3272,6 +3384,7 @@ def run_storyboard(
         existing_storyboard_to_revise=existing_storyboard,
         concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
         ordering_mode=ordering_mode,
+        video_comments_requested=_feedback_requests_video_comments(feedback_text),
     )
     media_by_id = {
         item.get("photo_id"): item for item in all_photos
@@ -3492,6 +3605,7 @@ def run_storyboard(
                                 allowed_video_media=allowed_videos,
                                 include_videos=include_videos,
                                 video_default_clip_s=video_default_clip_s,
+                                trusted_video_bounds=True,
                                 allowed_moment_ids=_moment_ids(moments_document),
                                 concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
                                 ordering_mode=ordering_mode,
