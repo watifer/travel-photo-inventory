@@ -95,6 +95,21 @@ STORYBOARD_RESPONSE_SCHEMA = {
                     "clip_start_s": {"type": "number"},
                     "clip_end_s": {"type": "number"},
                     "video_audio": {"type": "string", "enum": ["muted"]},
+                    # Stage 4C: short timed comments, meaningful only on scene_type == "video".
+                    "comments": {
+                        "type": "array",
+                        "maxItems": 3,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "at_s": {"type": "number"},
+                                "text": {"type": "string", "maxLength": 300},
+                            },
+                            "required": ["at_s", "text"],
+                            "additionalProperties": False,
+                            "propertyOrdering": ["at_s", "text"],
+                        },
+                    },
                     "scene_ref": {"type": "string"},
                     "uncertain": {"type": "boolean"},
                     "warnings": {
@@ -113,7 +128,7 @@ STORYBOARD_RESPONSE_SCHEMA = {
                 },
                 "required": ["scene_order", "photo_id"],
                 "additionalProperties": False,
-                "propertyOrdering": ["scene_order", "scene_type", "beat_index", "photo_id", "caption", "duration_s", "clip_start_s", "clip_end_s", "video_audio", "scene_ref", "uncertain", "warnings", "facts_used"],
+                "propertyOrdering": ["scene_order", "scene_type", "beat_index", "photo_id", "caption", "duration_s", "clip_start_s", "clip_end_s", "video_audio", "comments", "scene_ref", "uncertain", "warnings", "facts_used"],
             },
         },
     },
