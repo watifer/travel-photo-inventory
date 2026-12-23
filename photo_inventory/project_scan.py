@@ -268,16 +268,20 @@ def _gps_payload(metadata: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Dot-decimal pairs ("23.1, 56.2"). Comma-decimal pairs need two decimals and are
+# covered by _DECIMAL_COORDINATE_PAIR_RE, so Polish durations like "8,3 s" or
+# counts like "2, 4" do not look like coordinates.
 _COORDINATE_PAIR_RE = re.compile(
-    r"(?<![\w.])[+-]?\d{1,3}(?:\.\d+)?\s*[,;]\s*[+-]?\d{1,3}(?:\.\d+)?(?![\w.])"
+    r"(?<![\w.])[+-]?\d{1,3}\.\d+\s*[,;]\s*[+-]?\d{1,3}\.\d+(?![\w.])"
 )
 _DMS_COORDINATE_RE = re.compile(r"(?i)\d{1,3}\s*[°º]\s*\d{1,2}[^\n,;]*[NS].*\d{1,3}\s*[°º]\s*\d{1,2}[^\n,;]*[EW]")
 _DECIMAL_COORDINATE_PAIR_RE = re.compile(
     r"(?<![\w.])[+-]?\d{1,3}[.,]\d{2,}\s*(?:[,;|/]\s*|\s+)"
     r"[+-]?\d{1,3}[.,]\d{2,}(?![\w.])"
 )
+# Hemisphere letters are case-sensitive: lowercase "s" and "w" are Polish words for seconds and "in".
 _HEMISPHERE_COORDINATE_RE = re.compile(
-    r"(?i)(?:"
+    r"(?:"
     r"\b[NS]\s*[+-]?\d{1,3}(?:[.,]\d+)?\s*°?\s*[EW]\s*[+-]?\d{1,3}(?:[.,]\d+)?|"
     r"\b[+-]?\d{1,3}(?:[.,]\d+)?\s*°?\s*[NS]\b.{0,40}"
     r"\b[+-]?\d{1,3}(?:[.,]\d+)?\s*°?\s*[EW]\b"

@@ -3146,8 +3146,13 @@ def run_storyboard(
     existing_video_refs: dict[str, dict[str, Any]] = {}
     feedback_text = feedback.strip() if isinstance(feedback, str) else ""
     if feedback_text:
-        if len(feedback_text) > 2000 or _contains_private_location_data(feedback_text):
-            raise AiError("Feedback jest za długi albo zawiera współrzędne/ścieżkę; usuń je przed wysłaniem.")
+        if len(feedback_text) > 2000:
+            raise AiError("Feedback jest za długi (maks. 2000 znaków); skróć go przed wysłaniem.")
+        if _contains_private_location_data(feedback_text):
+            raise AiError(
+                "Feedback wygląda na współrzędne GPS albo ścieżkę na dysku (np. 54.0897 albo pełna ścieżka do folderu); "
+                "opisz miejsce słowami zamiast liczb i ścieżek."
+            )
         target_path = folder / "storyboard.json"
         try:
             existing_storyboard = json.loads(target_path.read_text(encoding="utf-8"))
