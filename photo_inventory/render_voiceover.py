@@ -23,6 +23,9 @@ class SpeechWindow:
     # Latest moment the narration may end: the next scene's outgoing transition minus the
     # tail margin. Stored in the render timeline so a faster voice can be remuxed in place.
     max_end_s: float | None = None
+    # "narration" windows look their clip up by scene_order; "comment" windows (Stage 4B) carry
+    # their own clip_path because a video scene can have several comments.
+    kind: str = "narration"
 
     @property
     def duration_s(self) -> float:
@@ -191,7 +194,7 @@ def compose_voiceover_track(
     sample_count = max(1, round(duration_s * sample_rate))
     mix = [0] * sample_count
     for window in windows:
-        clip_path = Path(clips_by_scene[window.scene_order])
+        clip_path = Path(window.clip_path) if window.kind == "comment" else Path(clips_by_scene[window.scene_order])
         samples, rate = _read_pcm_mono(clip_path)
         samples = _resample_linear(samples, rate, sample_rate)
         offset = round(window.start_s * sample_rate)
@@ -415,6 +418,7 @@ def build_voiceover_mux_command(
     duck_expression: str = "",
     video_audio_path: Path | None = None,
     video_duck_expression: str = "",
+    video_audio_speech_duck_expression: str = "",
 ) -> tuple[list[str], str]:
     """Mux 0–3 final audio sources through one limiter and preserve xfade audio overlap."""
     command = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", str(video_path)]
@@ -452,7 +456,12 @@ def build_voiceover_mux_command(
             f"asetpts=PTS-STARTPTS,volume={config.video_audio_volume:.6f},apad,"
             f"atrim=duration={duration_s:.9f}[videoaudio]"
         )
-        active_labels.append("videoaudio")
+        if video_audio_speech_duck_expression:
+            # Narration and timed comments lower the clip's own sound, not only the music.
+            graph.append(f"[videoaudio]volume='{video_audio_speech_duck_expression}':eval=frame[videoaudioduck]")
+            active_labels.append("videoaudioduck")
+        else:
+            active_labels.append("videoaudio")
 
     music_label: str | None = None
     if music is not None and music_indexes:
@@ -511,7 +520,8 @@ def build_voiceover_mux_command(
     graph_text = ";\n".join(graph)
     filter_script.parent.mkdir(parents=True, exist_ok=True)
     filter_script.write_text(graph_text, encoding="utf-8", newline="\n")
-    command.extend(["-filter_complex_script", str(filter_script), "-map", "0:v:0"])
+    # File-backed option of current FFmpeg; `_execute_ffmpeg` falls back to the older name.
+    command.extend(["-/filter_complex", str(filter_script), "-map", "0:v:0"])
     if active_labels:
         command.extend(["-map", "[aout]"])
     else:

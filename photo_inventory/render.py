@@ -24,6 +24,8 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, TextIO
 
+from .video_comments import COMMENT_FADE_S
+
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps, ImageStat
 
 MANIFEST_SCHEMA = "photo-story-manifest-v1"
@@ -134,6 +136,8 @@ class RenderScene:
     video_audio: str = "muted"
     has_audio: bool = False
     preserve_full_frame: bool = False
+    # Stage 4B: all (at_s, text) comments of a video scene, sorted; out-of-clip ones are skipped.
+    comments: tuple[tuple[float, str], ...] = ()
 
     @property
     def orientation(self) -> str:
@@ -232,6 +236,8 @@ class SegmentAsset:
     primary: Path
     secondary: Path | None = None
     is_video: bool = False
+    # Stage 4B: (png, start_s, end_s) subtitle comments for a video clip, in clip-relative seconds.
+    overlays: tuple[tuple[Path, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -682,6 +688,14 @@ def _load_project(
             else:
                 cleaned.pop("preserve_full_frame", None)
             maximum_duration = 120.0
+        if scene_type == "video":
+            from .video_comments import normalize_comments
+            try:
+                cleaned["comments"] = normalize_comments(scene.get("comments"))
+            except ValueError as exc:
+                raise RenderError(f"Scena wideo {order}: {exc}") from exc
+        else:
+            cleaned.pop("comments", None)
         if not isinstance(caption, str) or len(caption.strip()) > 500:
             raise RenderError(f"caption dla sceny {order} musi być tekstem o długości do 500 znaków.")
         if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 0 < float(duration) <= maximum_duration:
@@ -1749,6 +1763,7 @@ def _inspect_scenes(
                 image_width=width, image_height=height, scene_type="video",
                 clip_start_s=scene["clip_start_s"], clip_end_s=scene["clip_end_s"],
                 video_audio=scene["video_audio"], has_audio=scene["has_audio"],
+                comments=_comment_pairs(scene.get("comments") or []),
             ))
         else:
             width, height = inspect_image(image_path)
@@ -2108,6 +2123,8 @@ def _build_filter_graph(
                 graph.append(",".join(scene_filters) + f"[{clip}]")
             elif scene.scene_type == "video":
                 clip_duration = scene.duration_s
+                # With comment overlays the picture is labelled first, then overlaid below.
+                base_label = f"vbase{index}" if asset.overlays else clip
                 visual = f"[{primary}:v]setpts=PTS-STARTPTS,fps=fps={fps},settb=1/{fps},"
                 if scene.image_height > scene.image_width and config.portrait_background == "blur":
                     blur_w = max(160, (width // 6) // 2 * 2)
@@ -2130,9 +2147,25 @@ def _build_filter_graph(
                     visual += f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=bicubic,crop={width}:{height},"
                 visual += (
                     f"trim=duration={clip_duration:.9f},tpad=stop_mode=clone:stop_duration={max(0, render_frames - _round_frames(clip_duration, fps)) / fps:.9f},"
-                    f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv420p,{color_metadata}[{clip}]"
+                    f"fps=fps={fps},trim=end_frame={render_frames},settb=1/{fps},setsar=1,format=yuv420p,{color_metadata}[{base_label}]"
                 )
                 graph.append(visual)
+                previous_label = base_label
+                for overlay_number, (_overlay_path, overlay_start_s, overlay_end_s) in enumerate(asset.overlays):
+                    overlay_input = indexes[1 + overlay_number]
+                    fade_s = min(COMMENT_FADE_S, (overlay_end_s - overlay_start_s) / 2)
+                    overlay_label = f"cmt{index}_{overlay_number}"
+                    is_last = overlay_number == len(asset.overlays) - 1
+                    out_label = clip if is_last else f"vcmt{index}_{overlay_number}"
+                    graph.append(
+                        f"[{overlay_input}:v]format=rgba,fade=t=in:st={overlay_start_s:.6f}:d={fade_s:.6f}:alpha=1,"
+                        f"fade=t=out:st={overlay_end_s - fade_s:.6f}:d={fade_s:.6f}:alpha=1[{overlay_label}]"
+                    )
+                    graph.append(
+                        # No `shortest=1`: it drops the last frame of the clip. The main input ends the segment.
+                        f"[{previous_label}][{overlay_label}]overlay=x=0:y=0:format=auto[{out_label}]"
+                    )
+                    previous_label = out_label
             else:
                 if segment.motion_index is None:
                     raise RenderError("Scena zdjęciowa nie ma globalnego indeksu ruchu Ken Burns.")
@@ -2421,6 +2454,10 @@ def build_ffmpeg_command(
             indexes.append(input_index)
             command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(asset.secondary)])
             input_index += 1
+        for overlay_path, _overlay_start, _overlay_end in asset.overlays:
+            indexes.append(input_index)
+            command.extend(["-loop", "1", "-framerate", str(plan.profile.fps), "-i", str(overlay_path)])
+            input_index += 1
         input_indexes.append(tuple(indexes))
     audio_indexes: list[int] = []
     if music is not None:
@@ -2545,6 +2582,39 @@ def render_title_card_png(text: str, path: Path, *, width: int, height: int, fon
     image.close()
 
 
+def _comment_pairs(comments: list[dict[str, Any]]) -> tuple[tuple[float, str], ...]:
+    from .video_comments import comment_pairs
+    return comment_pairs(comments)
+
+
+def _comment_overlays(
+    scene: "RenderScene", index: int, config: "RenderConfig", width: int, height: int,
+    font_path: Path, temporary_dir: Path,
+) -> tuple[tuple[Path, float, float], ...]:
+    """Render one caption PNG per visible video comment, with the photo caption renderer.
+
+    The adaptive style needs a background frame, which a video comment does not have, so it
+    falls back to the cinema style for these overlays.
+    """
+    from .video_comments import active_comments, caption_window
+    clip_s = scene.clip_end_s - scene.clip_start_s
+    active = active_comments(scene.comments, scene.clip_start_s, scene.clip_end_s)
+    style = "cinema" if config.caption_style == "adaptive" else config.caption_style
+    overlays: list[tuple[Path, float, float]] = []
+    for position, (number, rel_s, text) in enumerate(active):
+        next_rel_s = active[position + 1][1] if position + 1 < len(active) else None
+        window = caption_window(
+            rel_s, next_rel_s, clip_s, text,
+            chars_per_s=config.subtitle_chars_per_s, tail_s=config.subtitle_tail_s,
+        )
+        if window is None:
+            continue
+        path = temporary_dir / f"segment-{index:03d}-comment-{number:02d}.png"
+        render_caption_png(text, path, width=width, height=height, font_path=font_path, style=style)
+        overlays.append((path, window[0], window[1]))
+    return tuple(overlays)
+
+
 def _prepare_assets(
     plan: RenderPlan,
     *,
@@ -2575,7 +2645,11 @@ def _prepare_assets(
             assert segment.scene.image_path is not None
             # Prepared photos are per-render temporary assets, never shared cache entries.
             if segment.scene.scene_type == "video":
-                assets.append(SegmentAsset(segment.scene.image_path, is_video=True))
+                # Comments burn in only in subtitles mode; in voiceover mode they are narration.
+                overlays = () if config.narration_mode == "voiceover" else _comment_overlays(
+                    segment.scene, index, config, width, height, font_path, temporary_dir,
+                )
+                assets.append(SegmentAsset(segment.scene.image_path, is_video=True, overlays=overlays))
                 continue
             cache_key = prepared_frame_cache_key(
                 segment.scene.image_path, width, height,
@@ -2981,6 +3055,34 @@ def _prepare_voiceover_clips(
     return clips
 
 
+def _comment_speech_jobs(scenes: list[Any]) -> list[Any]:
+    """One TTS job per active video comment, keyed by (scene_order, comment number)."""
+    from types import SimpleNamespace
+    from .video_comments import active_comments
+    jobs: list[Any] = []
+    for scene in scenes:
+        if scene.scene_type != "video":
+            continue
+        for number, _rel_s, text in active_comments(scene.comments, scene.clip_start_s, scene.clip_end_s):
+            jobs.append(SimpleNamespace(scene_order=(scene.scene_order, number), caption=text))
+    return jobs
+
+
+def _comment_speech_slots(plan: Any) -> list[Any]:
+    """Where every active comment may be spoken on the render timeline (also used by remux)."""
+    from .video_comments import speech_slots
+    slots: list[Any] = []
+    for segment in plan.segments:
+        scene = segment.scene
+        if segment.kind != "scene" or scene is None or scene.scene_type != "video":
+            continue
+        slots.extend(speech_slots(
+            scene.scene_order, segment.start_frame / plan.profile.fps,
+            scene.clip_start_s, scene.clip_end_s, scene.comments,
+        ))
+    return slots
+
+
 def run_render(
     project_id: str,
     *,
@@ -3068,6 +3170,7 @@ def run_render(
     music = _load_audio_tracks(music_path, ffprobe, config.music_crossfade_s) if music_path is not None else None
     speech_clips: dict[int, Any] = {}
     speech_durations: dict[int, float] = {}
+    comment_clips: dict[tuple[int, int], Any] = {}
     voice_windows: list[Any] = []
     scene_extensions: list[Any] = []
     voice_cached_count = 0
@@ -3076,7 +3179,8 @@ def run_render(
     if config.narration_mode == "voiceover":
         from .tts import is_spoken_scene
         spoken_scenes = [scene for scene in scenes if is_spoken_scene(scene)]
-        if spoken_scenes:
+        comment_jobs = _comment_speech_jobs(scenes)
+        if spoken_scenes or comment_jobs:
             from .tts import load_tts_config, preflight_tts_clip, project_cache_dir
             tts_config = load_tts_config(tts_config_path or config_path)
             cache_dir = project_cache_dir(folder)
@@ -3108,6 +3212,18 @@ def run_render(
                     progress_callback=progress_callback,
                 ))
                 speech_durations.update({order: clip.duration_s for order, clip in speech_clips.items()})
+                if comment_jobs:
+                    comment_clips.update(_prepare_voiceover_clips(
+                        comment_jobs,
+                        tts_config=tts_config,
+                        cache_dir=cache_dir,
+                        voice_id=config.voice_id,
+                        voice_speed=config.voice_speed,
+                        backend=tts_backend,
+                        ffmpeg=ffmpeg,
+                        output_stream=output_stream,
+                        progress_callback=progress_callback,
+                    ))
                 voice_cached_count = sum(item.cached for item in speech_clips.values())
                 voice_generated_count = len(speech_clips) - voice_cached_count
             else:
@@ -3237,12 +3353,21 @@ def run_render(
                         fade_up_s=config.video_audio_duck_fade_up_s,
                         merge_gap_s=0.0,
                     )
-            if config.narration_mode == "voiceover" and voice_windows:
+            # Narration and timed video comments share one voice track and one set of duck windows.
+            comment_windows: list[Any] = []
+            if config.narration_mode == "voiceover" and comment_clips:
+                from .video_comments import place_comment_speech
+                comment_windows = place_comment_speech(
+                    _comment_speech_slots(plan), comment_clips, ffmpeg=ffmpeg, temp_dir=temporary_dir,
+                    sample_rate=tts_config.sample_rate if tts_config else 24_000,
+                )
+            speech_windows = [*voice_windows, *comment_windows]
+            if config.narration_mode == "voiceover" and speech_windows:
                 from .render_voiceover import compose_voiceover_track
                 voiceover_track_path = temporary_dir / "voiceover_track.wav"
                 compose_voiceover_track(
                     {scene_order: clip.path for scene_order, clip in speech_clips.items()},
-                    voice_windows,
+                    speech_windows,
                     duration_s=plan.duration_s,
                     output_path=voiceover_track_path,
                     sample_rate=tts_config.sample_rate if tts_config else 24_000,
@@ -3429,9 +3554,9 @@ def run_render(
                 mux_output.unlink(missing_ok=True)
                 audio_filter_script = temporary_dir / "voiceover-filter-complex.txt"
                 duck_expression = ""
-                if voice_windows and music is not None and tts_config is not None:
+                if speech_windows and music is not None and tts_config is not None:
                     duck_expression = build_duck_envelope(
-                        voice_windows,
+                        speech_windows,
                         duck_level=tts_config.duck_level,
                         fade_down_s=tts_config.duck_fade_down_s,
                         fade_up_s=tts_config.duck_fade_up_s,
@@ -3444,6 +3569,16 @@ def run_render(
                                 transition_s=plan.transition_frames / render_profile.fps,
                             )
                         ),
+                    )
+                # Speech (narration or comment) also lowers the clip's own sound, not only the music.
+                video_audio_speech_duck = ""
+                if speech_windows and video_audio_track_path is not None:
+                    video_audio_speech_duck = build_duck_envelope(
+                        speech_windows,
+                        duck_level=config.video_audio_duck_level,
+                        fade_down_s=config.video_audio_duck_fade_down_s,
+                        fade_up_s=config.video_audio_duck_fade_up_s,
+                        merge_gap_s=0.0,
                     )
                 mux_command, _audio_graph = build_voiceover_mux_command(
                     ffmpeg,
@@ -3458,6 +3593,7 @@ def run_render(
                     duck_expression=duck_expression,
                     video_audio_path=video_audio_track_path,
                     video_duck_expression=video_duck_expression,
+                    video_audio_speech_duck_expression=video_audio_speech_duck,
                 )
                 mux_stage = "Końcowy miks lektora, dźwięku wideo i muzyki"
                 temp_output = mux_output
@@ -3485,7 +3621,7 @@ def run_render(
                 _write_render_timeline(
                     output_file=output_file, profile=profile, config=config, tts_config=tts_config,
                     plan=plan, scenes=scenes, storyboard_scenes=storyboard_scenes,
-                    voice_windows=voice_windows, speech_clips=speech_clips, music_path=music_path,
+                    voice_windows=speech_windows, speech_clips=speech_clips, music_path=music_path,
                     title=title, subtitle=subtitle, year=year, limit=limit, output_stream=output_stream,
                 )
     finally:

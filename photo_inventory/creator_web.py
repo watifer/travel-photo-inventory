@@ -31,6 +31,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from .ai.config import load_api_key, normalize_model_name
 from .ai.style_metrics import METRIC_NAMES
 from .core import _is_link_or_junction as _core_is_link_or_junction
+from .video_comments import normalize_comments
 from . import merge as _merge
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
@@ -1626,7 +1627,11 @@ class CreatorApp:
                     raise ValueError("video_audio musi mieć wartość muted albo on.")
                 if not media.get("has_audio", False):
                     audio = "muted"
-                video_fields = {"clip_start_s": start, "clip_end_s": end, "video_audio": audio}
+                try:
+                    comments = normalize_comments(scene.get("comments"))
+                except ValueError as exc:
+                    raise ValueError(f"Scena wideo {index}: {exc}") from exc
+                video_fields = {"clip_start_s": start, "clip_end_s": end, "video_audio": audio, "comments": comments}
                 minimum, maximum = 0, float(media_duration)
             else:
                 media = by_id.get(photo_id)
@@ -1870,6 +1875,11 @@ class CreatorApp:
                     for key in ("clip_start_s", "clip_end_s", "video_audio"):
                         if key in operation:
                             scenes[index][key] = operation[key]
+                    if "comments" in operation:
+                        try:
+                            scenes[index]["comments"] = normalize_comments(operation["comments"])
+                        except ValueError as exc:
+                            raise ValueError(f"Scena wideo {index + 1}: {exc}") from exc
                     if "clip_start_s" in operation or "clip_end_s" in operation:
                         start, end = scenes[index].get("clip_start_s"), scenes[index].get("clip_end_s")
                         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) for value in (start, end)):
