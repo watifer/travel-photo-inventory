@@ -1378,6 +1378,32 @@ def _print_storyboard_plan(
 VIDEO_COMMENTS_RULE = """KOMENTARZE WIDEO (pole comments wyłącznie na scenach video; caption klipu zawsze pusty): comments to krótkie zdania mówione, które pojawiają się w czasie klipu. Źródła treści w kolejności ważności: (1) vision_notes trzech klatek klipu (tryptyk z około 15%, 50% i 85% długości) oraz twarde fakty użytkownika i place_label — nie zmyślaj obiektów, osób ani zdarzeń, których nie widać; (2) plansza title_card bezpośrednio przed klipem — rozwiń jej myśl albo dodaj lekki komentarz, nigdy nie powtarzaj jej tekstu dosłownie; (3) poprzedzające zdjęcie i jego podpis, jeśli nie ma planszy między nimi i ujęcia są powiązane; (4) następne zdjęcie — najniższy priorytet, tylko gdy wyraźnie należy do tego samego momentu. Pisz 4–12 słów, zgodnie z ZAUFANĄ INSTRUKCJĄ STYLU i narrator_voice. Liczba komentarzy zależy od clip_dur = clip_end_s - clip_start_s: poniżej 8 s — 0; 8–18 s — najwyżej 1; 18–32 s — najwyżej 2 (drugi tylko przy realnej zmianie ujęcia lub drugiej myśli); od 32 s — najwyżej 3. at_s to sekunda oryginalnego pliku wideo w zakresie clip_start_s–clip_end_s, nigdy sam początek klipu: pierwszy komentarz co najmniej 1.5 s po clip_start_s, odstęp między komentarzami co najmniej 8 s, ostatni co najmniej 5 s przed clip_end_s. Istniejące comments scen video z existing_storyboard_to_revise zachowaj dokładnie tak jak są, chyba że feedback wyraźnie prosi o dodanie, zmianę lub usunięcie komentarzy wideo."""
 
 
+def _revision_storyboard_view(storyboard: Any, allowed_fact_ids: frozenset[str]) -> Any:
+    """Prompt copy of the storyboard being revised.
+
+    Fact IDs that the current notes do not define are dropped, so the model does not copy
+    stale F1..F8 from an earlier run. Video scenes get their real clip length in clip_len_s.
+    Technical per-scene warnings are not sent back to the model.
+    """
+    if not isinstance(storyboard, dict) or not isinstance(storyboard.get("scenes"), list):
+        return storyboard
+    scenes: list[dict[str, Any]] = []
+    for scene in storyboard["scenes"]:
+        if not isinstance(scene, dict):
+            continue
+        view = {key: value for key, value in scene.items() if key != "warnings"}
+        if isinstance(scene.get("facts_used"), list):
+            view["facts_used"] = [
+                value for value in scene["facts_used"] if isinstance(value, str) and value in allowed_fact_ids
+            ]
+        start, end = scene.get("clip_start_s"), scene.get("clip_end_s")
+        if (scene.get("scene_type") == "video" and isinstance(start, (int, float))
+                and isinstance(end, (int, float)) and not isinstance(start, bool) and not isinstance(end, bool)):
+            view["clip_len_s"] = round(float(end) - float(start), 2)
+        scenes.append(view)
+    return {**storyboard, "scenes": scenes}
+
+
 def _story_prompt(
     topic: str,
     tone: str,
@@ -1419,7 +1445,7 @@ def _story_prompt(
         ),
         "answers_to_questions": answers,
         "user_feedback": feedback,
-        "existing_storyboard_to_revise": existing_storyboard,
+        "existing_storyboard_to_revise": _revision_storyboard_view(existing_storyboard, facts.ids),
         "pace": pace,
         "ordering_mode": ordering_mode,
         "focus_person": focus_person,
@@ -1437,6 +1463,8 @@ def _story_prompt(
         "W aktywnym trybie lektora podpisy mają brzmieć naturalnie czytane na głos; unikaj skrótów, ukośników i nawiasów. "
         if narration_mode == "voiceover" else ""
     )
+    _scope_wide, _scope_scenes = _video_comment_scope(feedback)
+    requested_video_comments = bool(_scope_wide or _scope_scenes)
     if include_videos:
         video_guidance = (
             "Włączone include_videos daje prawo, nie obowiązek, proponowania nowych klipów z puli; 0 nowych scen video jest w pełni dopuszczalne, gdy żaden klip nie pasuje. "
@@ -1448,21 +1476,27 @@ def _story_prompt(
         video_guidance += VIDEO_COMMENTS_RULE + " "
     else:
         video_guidance = (
-            "Nie dodawaj nowych scen wideo ani nowych komentarzy wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy, video_audio i comments; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
+            ("Nie dodawaj nowych scen wideo ani nowych komentarzy wideo. " if not requested_video_comments
+             else "Nie dodawaj nowych scen wideo; komentarze do istniejących klipów są dozwolone, bo feedback o nie prosi. ")
+            + "Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy, video_audio i comments; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
         )
     comment_scope_guidance = ""
     scope_wide, scope_scenes = _video_comment_scope(feedback)
     if scope_scenes or scope_wide:
         target = ("sceny " + ", ".join(str(number) for number in sorted(scope_scenes))) if scope_scenes else "wszystkie klipy"
         comment_scope_guidance = (
-            f"Jawna prośba o komentarze wideo dotyczy: {target}. Dla tych klipów dopuszczalne są do 2 komentarzy "
-            "od 12 s długości klipu i do 3 od 24 s; odstęp między startami co najmniej 5.5 s, a ostatni komentarz "
+            f"Jawna prośba o komentarze wideo dotyczy: {target}. Realną długość istniejących klipów podaje "
+            "clip_len_s w existing_storyboard_to_revise. Dla tych klipów dopuszczalny jest 1 komentarz od 5.5 s, "
+            "do 2 od 12 s długości klipu i do 3 od 24 s; odstęp między startami co najmniej 5.5 s, a ostatni komentarz "
             "co najmniej 3.5 s przed clip_end_s. Dla klipu ok. 12–20 s, gdy użytkownik prosi o dwa komentarze, "
             "rozłóż je równomiernie: pierwszy ok. clip_start_s + 1.5 s, drugi ok. połowy klipu; oba bardzo zwięzłe "
             "(4–8 słów). Pozostałe sceny video zachowaj z comments bez zmian. "
         )
+    facts_guidance = (
+        "" if facts.ids else "Brak identyfikatorów [F#] w notatkach: zwracaj facts_used: [] we wszystkich scenach. "
+    )
     return (
-        action + voiceover_guidance + video_guidance + comment_scope_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + comment_scope_guidance + facts_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
@@ -2064,8 +2098,10 @@ VIDEO_COMMENT_TAIL_S = 5.0
 # Explicit user requests for video comments allow denser placement.
 VIDEO_COMMENT_REQUEST_MIN_GAP_S = 5.5
 VIDEO_COMMENT_REQUEST_TAIL_S = 3.5
-VIDEO_COMMENT_REQUEST_RE = re.compile(r"koment|napis", re.IGNORECASE)
-VIDEO_WORD_RE = re.compile(r"wideo|video|klip", re.IGNORECASE)
+VIDEO_COMMENT_REQUEST_RE = re.compile(r"koment|napis|opis|lektor|narracj|tekst", re.IGNORECASE)
+VIDEO_WORD_RE = re.compile(r"wideo|video|klip|film|nagran", re.IGNORECASE)
+# Prefix of the user-visible notice when an explicit comment request yields no comments.
+VIDEO_COMMENT_MISS_PREFIX = "AI nie dodało komentarzy"
 SCENE_NUMBERS_RE = re.compile(r"\bscen\w*\s+(\d{1,3}(?:\s*(?:,|i|oraz|lub)\s*\d{1,3})*)", re.IGNORECASE)
 
 
@@ -2375,6 +2411,13 @@ def _validate_storyboard(
                 comments = _sanitize_ai_video_comments(
                     model_comments, clip_start_s=start, clip_end_s=end, requested=video_wide_change,
                 )
+            if (referenced is not None and change_here and not comments and end - start >= 5.5
+                    and (video_scene_changes is not None or video_wide_change)):
+                validation_warnings.append(
+                    f"{VIDEO_COMMENT_MISS_PREFIX} do sceny "
+                    f"{scene_number if scene_number is not None else order} (klip {end - start:.1f} s); "
+                    "ponów poprawkę dla tej sceny, jeśli chcesz komentarze."
+                )
             if comments:
                 validated_scene["comments"] = comments
         else:
@@ -2391,7 +2434,7 @@ def _validate_storyboard(
             facts_used = scene.get("facts_used", [])
             if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
                 facts_used = []
-            unknown_facts = sorted(set(facts_used) - set(allowed_fact_ids))
+            # Unknown fact IDs are dropped silently; they are not user-facing warnings.
             facts_used = list(dict.fromkeys(value for value in facts_used if value in allowed_fact_ids))
             warnings: list[dict[str, str]] = []
             raw_warnings = scene.get("warnings", [])
@@ -2399,8 +2442,6 @@ def _validate_storyboard(
                 for warning in raw_warnings[:5]:
                     if isinstance(warning, dict) and warning.get("field") in {"caption", "facts_used", "photo_id", "duration_s", "scene_order"} and isinstance(warning.get("message"), str) and warning["message"].strip():
                         warnings.append({"field": warning["field"], "message": warning["message"].strip()[:240]})
-            if unknown_facts:
-                warnings.append({"field": "facts_used", "message": f"Nieznane identyfikatory faktów pominięto: {', '.join(unknown_facts)[:160]}."})
             validated_scene = {"scene_order": order, "scene_type": "photo", "photo_id": photo_id,
                                "caption": caption.strip()[:500] if isinstance(caption, str) else "",
                                "duration_s": float(duration), "uncertain": uncertain, "facts_used": facts_used}
@@ -3828,8 +3869,10 @@ def run_storyboard(
             ]
     else:
         storyboard = stage_one
-    for warning in storyboard.pop("_validation_warnings", []):
+    validation_messages = storyboard.pop("_validation_warnings", [])
+    for warning in validation_messages:
         print(f"Ostrzeżenie: {warning}", file=output)
+    comment_warnings = [item for item in validation_messages if item.startswith(VIDEO_COMMENT_MISS_PREFIX)]
     if feedback_text and existing_video_refs:
         scenes_now = list(storyboard["scenes"])
         matched_refs = {scene.get("_matched_scene_ref") for scene in scenes_now if isinstance(scene.get("_matched_scene_ref"), str)}
@@ -3904,6 +3947,7 @@ def run_storyboard(
         "storyboard_preview": str(preview_path),
         "style_metrics": style_metrics,
         **({"visual_review": visual_review_diagnostics} if visual_review_diagnostics is not None else {}),
+        **({"comment_warnings": comment_warnings} if comment_warnings else {}),
     }
 
 
