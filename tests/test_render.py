@@ -1193,7 +1193,7 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(backend.calls[0][3], "", "the built-in Bodi preset sends clean narration without a style prefix")
         self.assertEqual(len(commands), 2, "Video encode then exactly one final audio mix")
         self.assertIn("-an", commands[0])
-        self.assertIn("-filter_complex_script", commands[1])
+        self.assertIn("-/filter_complex", commands[1])
         self.assertIn("-map", commands[1])
         caption.assert_not_called()
         self.assertIn("Sceny wydłużone:", log.getvalue())
@@ -1292,8 +1292,9 @@ class RendererTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stderr=b"")
 
         def fake_ffmpeg(command, **_kwargs):
-            if "-filter_complex_script" in command:
-                script = Path(command[command.index("-filter_complex_script") + 1])
+            # Only the final audio mix maps [aout]; the video encode also uses -/filter_complex.
+            if "-/filter_complex" in command and "[aout]" in command:
+                script = Path(command[command.index("-/filter_complex") + 1])
                 final_graphs.append((narration_mode, command[:], script.read_text(encoding="utf-8")))
             Path(command[-1]).write_bytes(b"fake-mp4")
 
@@ -1786,7 +1787,7 @@ class RendererTests(unittest.TestCase):
             )
         self.assertEqual(len(commands), 2)
         self.assertTrue(stdout_stream.closed)
-        self.assertIn("-filter_complex_script", commands[1])
+        self.assertIn("-filter_complex_script", commands[1], "the retry must fall back to the older flag")
         self.assertIn("-progress", commands[1])
         self.assertIn("-nostats", commands[1])
         self.assertEqual(progress, [{"frame": "7", "speed": "1.5x", "progress": "end"}])

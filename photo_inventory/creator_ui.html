@@ -512,6 +512,13 @@
       .video-preview-actions .btn {
         font-size: 0.82rem;
       }
+      .video-comments { margin-top: 10px; padding: 10px; border: 1px dashed #c9b98f; border-radius: 10px; display: grid; gap: 8px; }
+      .video-comments-list { display: grid; gap: 8px; }
+      .video-comment-row { display: grid; grid-template-columns: auto auto 1fr; gap: 6px 8px; align-items: center; padding: 8px; border-radius: 8px; background: rgba(0, 0, 0, 0.03); }
+      .video-comment-row .voice-audition-row, .video-comment-row .comment-warning { grid-column: 1 / -1; }
+      .video-comment-row .comment-remove { justify-self: end; }
+      .comment-time { width: 6.5em; font-variant-numeric: tabular-nums; }
+      .comment-warning:not(:empty) { color: #9a5b00; }
       .video-selected-span {
         margin: 5px 0;
       }
@@ -1948,6 +1955,17 @@
         pendingDeleteProject = null;
         closePhotoLightbox();
       }
+      // The active voice is the one chosen in step 3 (the same one the renders use).
+      function auditionListenLabel() {
+        return `▶ Odsłuchaj (${$("voiceId").value || VOICE_PREFERRED_ID})`;
+      }
+      document.addEventListener("DOMContentLoaded", () => {
+        $("voiceId").addEventListener("change", () => {
+          document.querySelectorAll(".voice-audition-listen").forEach((button) => {
+            button.textContent = auditionListenLabel();
+          });
+        });
+      });
       function buildVoiceAuditionRow(scene, index, captionField) {
         const row = document.createElement("div");
         row.className = "row voice-audition-row";
@@ -1956,7 +1974,7 @@
         const listen = document.createElement("button");
         listen.type = "button";
         listen.className = "btn secondary voice-audition-listen";
-        listen.textContent = `▶ Odsłuchaj (${$("voiceId").value || VOICE_PREFERRED_ID})`;
+        listen.textContent = auditionListenLabel();
         const redo = document.createElement("button");
         redo.type = "button";
         redo.className = "btn secondary";
@@ -3699,6 +3717,7 @@
           .pip-toolbar button { font: inherit; padding: 6px 10px; border-radius: 8px; border: 1px solid #4a5560; background: #2a3138; color: #fff; cursor: pointer; }
           .pip-toolbar button:hover { background: #3a444d; }
           .pip-range { margin-left: auto; font-variant-numeric: tabular-nums; color: #cfd8df; }
+          .pip-note { flex-basis: 100%; min-height: 1.2em; color: #9fe3b1; }
         `;
         doc.head.append(style);
         // Keep the scene card's layout: a same-sized placeholder takes the video's place until it returns.
@@ -3740,6 +3759,9 @@
             item.onclick = onClick;
             return item;
           };
+          const note = doc.createElement("span");
+          note.className = "pip-note";
+          note.setAttribute("aria-live", "polite");
           const range = doc.createElement("span");
           range.className = "pip-range";
           const updateRange = () => {
@@ -3751,7 +3773,13 @@
             addButton("+1 s", "Przesuń podgląd o 1 sekundę do przodu", () => controls.nudge(1)),
             addButton("Ustaw początek", "Ustaw początek fragmentu z podglądu", () => controls.setStart()),
             addButton("Ustaw koniec", "Ustaw koniec fragmentu z podglądu", () => controls.setEnd()),
+            addButton("+ Komentarz tu", "Pauzuje wideo i dodaje komentarz w tym momencie", () => {
+              if (!controls.addComment) return;
+              note.textContent = controls.addComment();
+              window.focus();
+            }),
             range,
+            note,
           );
           doc.body.append(toolbar);
           updateRange();
@@ -3784,6 +3812,190 @@
         }
         if (values[1] >= 60 || values[2] >= 60) return NaN;
         return values[0] * 3600 + values[1] * 60 + values[2];
+      }
+      // Stage 4B: timed comments on a video scene. `at_s` is clip-file time (the same clock as Od/Do).
+      const VIDEO_COMMENT_MAX_CHARS = 300;
+      const VIDEO_COMMENT_COLLISION_S = 1;
+      function formatCommentTime(seconds) {
+        const tenths = Math.max(0, Math.round((Number(seconds) || 0) * 10));
+        const minutes = Math.floor(tenths / 600);
+        const secs = (tenths % 600) / 10;
+        return `${String(minutes).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+      }
+      function commentRowWarnings(draft, scene) {
+        const start = Number(scene.clip_start_s) || 0;
+        const end = Number(scene.clip_end_s) || start;
+        const warnings = draft.map(() => []);
+        draft.forEach((item, k) => {
+          if (!(item.at_s >= start && item.at_s < end)) {
+            warnings[k].push(`Poza fragmentem ${formatVideoTime(start)}–${formatVideoTime(end)}: ten komentarz nie zostanie użyty.`);
+          }
+        });
+        const filled = draft.map((item, k) => ({ at: item.at_s, k })).filter((entry) => draft[entry.k].text.trim());
+        filled.sort((a, b) => a.at - b.at);
+        for (let p = 1; p < filled.length; p++) {
+          const before = filled[p - 1];
+          const after = filled[p];
+          if (after.at - before.at < VIDEO_COMMENT_COLLISION_S) {
+            const message = `Kolizja: mniej niż ${VIDEO_COMMENT_COLLISION_S} s od innego komentarza.`;
+            warnings[before.k].push(message);
+            warnings[after.k].push(message);
+          }
+        }
+        return warnings;
+      }
+      function buildVideoCommentsSection(scene, index, media, visual) {
+        const section = document.createElement("div");
+        section.className = "video-comments";
+        section.dataset.sceneIndex = String(index);
+        const title = document.createElement("b");
+        title.textContent = "Komentarze w trakcie wideo (opcjonalnie)";
+        const hint = document.createElement("div");
+        hint.className = "muted";
+        hint.textContent = $("narrationMode").value === "voiceover"
+          ? "Lektor czyta komentarz w tym momencie. Nie wydłuża klipu, więc zbyt długi tekst trzeba skrócić."
+          : "Napisy pojawiają się na ekranie w tym momencie. Nie wydłużają klipu.";
+        const list = document.createElement("div");
+        list.className = "video-comments-list";
+        const addButton = document.createElement("button");
+        addButton.type = "button";
+        addButton.className = "btn secondary video-comment-add";
+        addButton.textContent = "+ Komentarz w tym momencie";
+        const status = document.createElement("div");
+        status.className = "muted video-comments-status";
+        status.setAttribute("aria-live", "polite");
+        const sortDraft = () => draft.sort((a, b) => a.at_s - b.at_s);
+        let draft = (Array.isArray(scene.comments) ? scene.comments : [])
+          .map((comment) => ({ at_s: Number(comment.at_s) || 0, text: String(comment.text || "") }));
+        sortDraft();
+        let pendingFocus = null;
+        let saving = false;
+        let queued = false;
+        const payload = () => draft
+          .filter((item) => item.text.trim())
+          .map((item) => ({ at_s: Math.round(item.at_s * 1000) / 1000, text: item.text.trim() }));
+        // Saves run one at a time; an edit made while saving is written right after it.
+        const commit = async () => {
+          if (saving) {
+            queued = true;
+            return;
+          }
+          saving = true;
+          try {
+            do {
+              queued = false;
+              status.textContent = "Zapisywanie komentarzy…";
+              // Wait for another scene edit (Od/Do, audio) instead of silently dropping this save.
+              while (sceneEditInFlight) await new Promise((resolve) => setTimeout(resolve, 300));
+              try {
+                const result = await editScene({ action: "update", index, comments: payload() });
+                status.textContent = result ? "Komentarze zapisane." : "Nie zapisano — spróbuj ponownie za chwilę.";
+              } catch (error) {
+                status.textContent = error.message || "Nie udało się zapisać komentarzy.";
+              }
+            } while (queued);
+          } finally {
+            saving = false;
+          }
+        };
+        const seekPreview = (seconds) => {
+          const duration = Number(media.duration_s) || Number(visual.duration) || 0;
+          visual.currentTime = Math.min(Math.max(0, Number(seconds) || 0), duration || Infinity);
+        };
+        const addAtPreview = (pause) => {
+          const duration = Number(media.duration_s) || Number(visual.duration) || 0;
+          if (pause && typeof visual.pause === "function") visual.pause();
+          const current = Math.max(0, Number(visual.currentTime) || 0);
+          const limit = duration ? Math.max(0, duration - 0.05) : current;
+          const at = Math.round(Math.min(current, limit) * 10) / 10;
+          const item = { at_s: at, text: "" };
+          draft.push(item);
+          sortDraft();
+          pendingFocus = item;
+          renderRows();
+          return at;
+        };
+        const renderRows = () => {
+          list.replaceChildren();
+          // Read the clip bounds from the current storyboard: Od/Do edits update the card in place.
+          const current = project?.storyboard?.scenes?.[index] || scene;
+          const warnings = commentRowWarnings(draft, current);
+          draft.forEach((item, k) => {
+            const row = document.createElement("div");
+            row.className = "video-comment-row";
+            row.dataset.commentIndex = String(k);
+            const time = document.createElement("input");
+            time.type = "text";
+            time.className = "comment-time";
+            time.value = formatCommentTime(item.at_s);
+            time.setAttribute("aria-label", `Czas komentarza ${k + 1} w pliku wideo (mm:ss.d)`);
+            time.onchange = () => {
+              const seconds = parseVideoTime(time.value);
+              if (!Number.isFinite(seconds) || seconds < 0) {
+                showNotice("Podaj czas komentarza w formacie mm:ss.d, np. 01:12.5.");
+                time.value = formatCommentTime(item.at_s);
+                return;
+              }
+              item.at_s = Math.round(seconds * 10) / 10;
+              sortDraft();
+              renderRows();
+              commit();
+            };
+            const seek = document.createElement("button");
+            seek.type = "button";
+            seek.className = "btn ghost comment-seek";
+            seek.textContent = "⏵ Skocz";
+            seek.title = "Przewiń podgląd do tego momentu";
+            seek.setAttribute("aria-label", `Przewiń podgląd do komentarza ${k + 1}`);
+            seek.onclick = () => seekPreview(item.at_s);
+            const text = document.createElement("input");
+            text.type = "text";
+            text.className = "comment-text";
+            text.maxLength = VIDEO_COMMENT_MAX_CHARS;
+            text.placeholder = "Tekst komentarza";
+            text.value = item.text;
+            text.setAttribute("aria-label", `Tekst komentarza ${k + 1}`);
+            text.oninput = () => { item.text = text.value; };
+            text.onchange = () => {
+              item.text = text.value;
+              commit();
+            };
+            const audition = buildVoiceAuditionRow(scene, index, text);
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn ghost comment-remove";
+            remove.textContent = "Usuń";
+            remove.onclick = () => {
+              draft.splice(k, 1);
+              renderRows();
+              commit();
+            };
+            const warning = document.createElement("div");
+            warning.className = "muted comment-warning";
+            warning.textContent = warnings[k].join(" ");
+            row.append(time, seek, text, audition, remove, warning);
+            list.append(row);
+            if (pendingFocus === item) {
+              pendingFocus = null;
+              text.focus();
+            }
+          });
+          if (!draft.length) {
+            const empty = document.createElement("div");
+            empty.className = "muted";
+            empty.textContent = "Brak komentarzy. Ustaw podgląd w wybranym momencie i dodaj komentarz.";
+            list.append(empty);
+          }
+        };
+        addButton.onclick = () => addAtPreview(false);
+        renderRows();
+        section.append(title, hint, list, addButton, status);
+        // Used by the Document PiP toolbar: pause, add here, and say so in the PiP window.
+        section.addCommentHere = () => {
+          const at = addAtPreview(true);
+          return `Dodano komentarz w ${formatCommentTime(at)}. Wpisz tekst w karcie sceny.`;
+        };
+        return section;
       }
       function renderEditor(storyboard) {
         if (!storyboard?.scenes) return;
@@ -3971,11 +4183,13 @@
             forwardOneSecond.title = "Przesuń podgląd o 1 sekundę do przodu";
             forwardOneSecond.setAttribute("aria-label", "Przesuń podgląd o 1 sekundę do przodu");
             forwardOneSecond.onclick = () => nudgePreview(1);
+            const commentsSection = buildVideoCommentsSection(scene, i, media, visual);
             bindPictureInPictureButton(visual, pipButton, {
               nudge: nudgePreview,
               setStart: () => setStart.click(),
               setEnd: () => setEnd.click(),
               range: () => ({ from: from.value, to: to.value }),
+              addComment: () => commentsSection.addCommentHere(),
             });
             previewButtons.append(backOneSecond, forwardOneSecond, setStart, setEnd, pipButton);
             const selectedSpan = document.createElement("div");
@@ -4006,7 +4220,7 @@
               const endAt = Math.min(Number(media.duration_s), startAt + Math.max(Number(project.video_default_clip_s) || 5, minLength));
               addVideoToStoryboard(media, i, startAt, endAt);
             };
-            body.append(title, label, videoNote, rangeFields, previewButtons, selectedSpan, audioLabel, audioHint);
+            body.append(title, label, videoNote, rangeFields, previewButtons, selectedSpan, audioLabel, audioHint, commentsSection);
             body.append(actions);
             card.append(visual, body);
             $("scenes").append(card);
@@ -4093,10 +4307,10 @@
       }
       async function editScene(operation) {
         const targetScene = project?.storyboard?.scenes?.[operation.index];
-        const videoOnlyFields = new Set(["action", "index", "clip_start_s", "clip_end_s", "video_audio"]);
+        const videoOnlyFields = new Set(["action", "index", "clip_start_s", "clip_end_s", "video_audio", "comments"]);
         const updateInPlace = operation.action === "update" && targetScene?.scene_type === "video" &&
           Object.keys(operation).every((key) => videoOnlyFields.has(key)) &&
-          Object.keys(operation).some((key) => ["clip_start_s", "clip_end_s", "video_audio"].includes(key));
+          Object.keys(operation).some((key) => ["clip_start_s", "clip_end_s", "video_audio", "comments"].includes(key));
         if (sceneEditInFlight) {
           toast(
             "Trwa zapisywanie poprzedniej zmiany sceny. Spróbuj ponownie za chwilę.",
@@ -4111,7 +4325,10 @@
             operation,
           );
           project.storyboard = r.storyboard;
-          if (updateInPlace) updateVideoSceneCard(operation.index);
+          // Comment edits keep the card as it is: a rebuild would drop rows the user is still typing into.
+          const commentsOnly = operation.action === "update" && Object.keys(operation).every((key) => ["action", "index", "comments"].includes(key));
+          if (commentsOnly) { /* keep the card and its draft rows */ }
+          else if (updateInPlace) updateVideoSceneCard(operation.index);
           else renderEditor(project.storyboard);
           return r;
         } catch (e) {

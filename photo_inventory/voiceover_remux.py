@@ -72,6 +72,44 @@ def _sorted_by_order(items: Iterable[Any], key: str = "scene_order") -> dict[int
     return {getattr(item, key): item for item in items}
 
 
+def _comment_entries(windows: Iterable[Any], scene_order: int) -> list[dict[str, Any]]:
+    """Where a video scene's timed comments were spoken on the film's clock (Stage 4B)."""
+    placed = sorted(
+        (w for w in windows if getattr(w, "kind", "narration") == "comment" and w.scene_order == scene_order),
+        key=lambda window: window.start_s,
+    )
+    return [
+        {
+            "start_s": round(window.start_s, 6),
+            "end_s": round(window.end_s, 6),
+            "max_end_s": round(window.max_end_s, 6) if window.max_end_s is not None else None,
+        }
+        for window in placed
+    ]
+
+
+def attach_storyboard_comments(plan: Any, storyboard_scenes: list[dict[str, Any]]) -> None:
+    """Give the remux plan the CURRENT comments from the storyboard.
+
+    Comments are narration, not picture, so editing them never needs a full render. Their
+    positions come from the stored timeline (`start_frame`), which the picture still matches.
+    """
+    from .video_comments import comment_pairs, normalize_comments
+    by_order = {scene.get("scene_order"): scene for scene in storyboard_scenes if isinstance(scene, dict)}
+    updated = []
+    for segment in plan.segments:
+        scene = segment.scene
+        if segment.kind != "scene" or scene is None or scene.scene_type != "video":
+            updated.append(segment)
+            continue
+        try:
+            comments = normalize_comments((by_order.get(scene.scene_order) or {}).get("comments"))
+        except ValueError as exc:
+            raise VoiceoverRemuxError(f"Scena {scene.scene_order}: {exc}") from exc
+        updated.append(replace(segment, scene=replace(scene, comments=comment_pairs(comments))))
+    plan.segments = updated
+
+
 def build_timeline_document(
     *,
     output_file: Path,
@@ -95,7 +133,8 @@ def build_timeline_document(
         for segment in plan.segments
         if segment.kind == "scene" and segment.scene is not None
     }
-    windows = _sorted_by_order(voice_windows)
+    voice_windows = list(voice_windows)
+    windows = _sorted_by_order(w for w in voice_windows if getattr(w, "kind", "narration") == "narration")
     stat = output_file.stat()
     entries: list[dict[str, Any]] = []
     for index, (scene, source) in enumerate(zip(scenes, storyboard_scenes), start=1):
@@ -123,6 +162,7 @@ def build_timeline_document(
             "has_audio": bool(scene.has_audio),
             "speech_start_s": speech_start_s,
             "speech_max_s": speech_max_s,
+            "comments": _comment_entries(voice_windows, scene.scene_order),
         }
         entries.append(entry)
     return {
@@ -546,13 +586,39 @@ def remux_voiceover_audio(
             spoken, clips, ffmpeg=ffmpeg, temp_dir=temp_dir, sample_rate=tts_config.sample_rate,
         )
         plan = plan_for_remux(timeline, source_root, _resolve_original_path)
+        attach_storyboard_comments(plan, settings.storyboard_scenes)
         fps = plan.profile.fps
+        comment_scenes = [
+            segment.scene for segment in plan.segments
+            if segment.kind == "scene" and segment.scene is not None and segment.scene.comments
+        ]
+        comment_clips: dict[tuple[int, int], Any] = {}
+        if comment_scenes:
+            from .render import _comment_speech_jobs
+            comment_clips = _prepare_voiceover_clips(
+                _comment_speech_jobs(comment_scenes),
+                tts_config=tts_config,
+                cache_dir=cache_dir,
+                voice_id=config.voice_id,
+                voice_speed=config.voice_speed,
+                backend=tts_backend,
+                ffmpeg=ffmpeg,
+                output_stream=stream,
+                progress_callback=progress_callback,
+            )
+        from .render import _comment_speech_slots
+        from .video_comments import place_comment_speech
+        comment_windows = place_comment_speech(
+            _comment_speech_slots(plan), comment_clips,
+            ffmpeg=ffmpeg, temp_dir=temp_dir, sample_rate=tts_config.sample_rate,
+        ) if comment_clips else []
+        speech_windows = [*voice_windows, *comment_windows]
         voice_track = None
-        if voice_windows:
+        if speech_windows:
             voice_track = temp_dir / "voiceover_track.wav"
             compose_voiceover_track(
                 {window.scene_order: window.clip_path for window in voice_windows},
-                voice_windows,
+                speech_windows,
                 duration_s=plan.duration_s,
                 output_path=voice_track,
                 sample_rate=tts_config.sample_rate,
@@ -571,9 +637,9 @@ def remux_voiceover_audio(
         ]
         music = _load_audio_tracks(music_path, ffprobe, config.music_crossfade_s) if music_path else None
         duck_expression = ""
-        if voice_windows and music is not None:
+        if speech_windows and music is not None:
             duck_expression = build_duck_envelope(
-                voice_windows,
+                speech_windows,
                 duck_level=tts_config.duck_level,
                 fade_down_s=tts_config.duck_fade_down_s,
                 fade_up_s=tts_config.duck_fade_up_s,
@@ -590,6 +656,15 @@ def remux_voiceover_audio(
         if music is not None and video_audio_track is not None and video_windows:
             video_duck_expression = build_duck_envelope(
                 video_windows,
+                duck_level=config.video_audio_duck_level,
+                fade_down_s=config.video_audio_duck_fade_down_s,
+                fade_up_s=config.video_audio_duck_fade_up_s,
+                merge_gap_s=0.0,
+            )
+        video_audio_speech_duck = ""
+        if speech_windows and video_audio_track is not None:
+            video_audio_speech_duck = build_duck_envelope(
+                speech_windows,
                 duck_level=config.video_audio_duck_level,
                 fade_down_s=config.video_audio_duck_fade_down_s,
                 fade_up_s=config.video_audio_duck_fade_up_s,
@@ -612,6 +687,7 @@ def remux_voiceover_audio(
             duck_expression=duck_expression,
             video_audio_path=video_audio_track,
             video_duck_expression=video_duck_expression,
+            video_audio_speech_duck_expression=video_audio_speech_duck,
         )
         # `-c:v copy` in the mux command: the picture stream is copied, never re-encoded.
         if "copy" not in command:
@@ -638,13 +714,17 @@ def remux_voiceover_audio(
     timeline["video_size"] = stat.st_size
     timeline["video_mtime_ns"] = stat.st_mtime_ns
     timeline["remuxed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    for entry in timeline["scenes"]:
+        if entry.get("scene_type") == "video":
+            entry["comments"] = _comment_entries(speech_windows, entry["scene_order"])
     timeline["voice"] = {"voice_id": config.voice_id, "voice_speed": config.voice_speed}
     timeline["audio"] = audio_settings(config, music_path)
     write_timeline_atomic(output_file, timeline)
     return {
         "voice_id": config.voice_id,
         "voice_speed": config.voice_speed,
-        "clip_count": len(voice_windows),
+        "clip_count": len(speech_windows),
+        "comment_count": len(comment_windows),
         "cached_count": sum(1 for clip in clips.values() if getattr(clip, "cached", False)),
         "generated_count": sum(1 for clip in clips.values() if getattr(clip, "generated", False)),
         "sped_up_scenes": sped_up,
