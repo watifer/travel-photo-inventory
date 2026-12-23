@@ -287,3 +287,25 @@ class Mp4NameTransliterationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MinReadingSummaryTests(unittest.TestCase):
+    """`min_reading_s` is reported for captioned photos in every narration mode."""
+
+    def test_min_reading_is_reported_in_voiceover_mode_too(self):
+        from photo_inventory.creator_web import CreatorApp
+        from photo_inventory.render import RenderConfig
+
+        scene = {"scene_type": "photo", "caption": "Krótki podpis na zdjęciu"}
+        for mode in ("subtitles", "voiceover"):
+            value = CreatorApp._scene_min_reading_s(scene, RenderConfig(narration_mode=mode))
+            self.assertIsNotNone(value, mode)
+            self.assertGreater(value, 0)
+
+    def test_min_reading_is_absent_without_caption_or_for_title_cards(self):
+        from photo_inventory.creator_web import CreatorApp
+        from photo_inventory.render import RenderConfig
+
+        config = RenderConfig(narration_mode="voiceover")
+        self.assertIsNone(CreatorApp._scene_min_reading_s({"scene_type": "photo", "caption": "  "}, config))
+        self.assertIsNone(CreatorApp._scene_min_reading_s({"scene_type": "title_card", "caption": "Rozdział"}, config))

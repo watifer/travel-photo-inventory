@@ -2819,9 +2819,11 @@ class CreatorApp:
 
     @staticmethod
     def _scene_min_reading_s(scene: dict[str, Any], timing: Any) -> float | None:
+        """Reading time a caption needs on screen. Always reported for captioned photos, whatever
+        the narration mode, so the UI can show or hide it immediately when the mode changes."""
         from .render import subtitle_min_reading_s
         caption = scene.get("caption") if isinstance(scene.get("caption"), str) else ""
-        if timing.narration_mode != "subtitles" or scene.get("scene_type", "photo") != "photo" or not caption.strip():
+        if scene.get("scene_type", "photo") != "photo" or not caption.strip():
             return None
         return subtitle_min_reading_s(caption, timing)
 

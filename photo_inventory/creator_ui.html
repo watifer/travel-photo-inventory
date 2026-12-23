@@ -1426,6 +1426,15 @@
                 Zmień koncepcję / wróć do pomysłów
               </button>
             </div>
+            <div class="voice-bar row" id="voiceBar" aria-label="Odsłuch lektora" style="gap: 12px; flex-wrap: wrap; align-items: center; margin: 8px 0 12px; padding: 8px 12px; border: 1px solid var(--line, #d9d2c5); border-radius: 8px;">
+              <b>Odsłuch lektora</b>
+              <label class="row" style="margin: 0;">Głos <select id="voiceBarVoice"></select></label>
+              <label class="row" style="margin: 0;">Tempo <select id="voiceBarSpeed">
+                <option value="slow">Trochę wolniej</option>
+                <option value="normal">Normalna</option>
+                <option value="fast">Trochę szybciej</option>
+              </select></label>
+            </div>
             <div id="scenes"></div>
             <div class="row">
               <button class="btn secondary" id="addPhoto">
@@ -1946,8 +1955,8 @@
         row.style.flexWrap = "wrap";
         const listen = document.createElement("button");
         listen.type = "button";
-        listen.className = "btn secondary";
-        listen.textContent = "▶ Odsłuchaj lektora";
+        listen.className = "btn secondary voice-audition-listen";
+        listen.textContent = `▶ Odsłuchaj (${$("voiceId").value || VOICE_PREFERRED_ID})`;
         const redo = document.createElement("button");
         redo.type = "button";
         redo.className = "btn secondary";
@@ -1955,10 +1964,17 @@
         const status = document.createElement("span");
         status.className = "muted";
         status.setAttribute("aria-live", "polite");
+        const length = document.createElement("span");
+        length.className = "muted voice-audition-length";
         const audio = document.createElement("audio");
         audio.controls = true;
-        audio.preload = "none";
+        audio.preload = "auto";
         audio.classList.add("hidden");
+        audio.addEventListener("loadedmetadata", () => {
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            length.textContent = `Lektor: ${audio.duration.toFixed(1).replace(".", ",")} s`;
+          }
+        });
         let inFlight = false;
         const refresh = () => {
           const hasText = captionField.value.trim().length > 0;
@@ -2003,7 +2019,7 @@
         redo.onclick = () => run(true);
         captionField.addEventListener("input", refresh);
         refresh();
-        row.append(listen, redo, status, audio);
+        row.append(listen, redo, status, length, audio);
         return row;
       }
       function humanError(e) {
@@ -2067,7 +2083,7 @@
         hint.textContent = !project
           ? ""
           : ready
-            ? "Zmieni tylko ścieżkę dźwiękową gotowego filmu w tej jakości; obraz zostanie skopiowany bez ponownego kodowania."
+            ? "Zmieni tylko ścieżkę dźwiękową gotowego filmu w tej jakości; obraz zostanie skopiowany bez ponownego kodowania. Przed kliknięciem sprawdzana jest zgodność obrazu, a długość nowego lektora — w momencie podmiany."
             : reason || "Szybka podmiana lektora jest niedostępna dla tego filmu.";
       }
       function normalizeModelName(name) {
@@ -2988,12 +3004,20 @@
         }
       }
       async function flushSave() { return saveState(); }
+      const VOICE_PREFERRED_ID = "bodi";
+      function fallbackVoiceId(ids) {
+        if (ids.includes(creatorDefaults.voiceId)) return creatorDefaults.voiceId;
+        if (ids.includes(VOICE_PREFERRED_ID)) return VOICE_PREFERRED_ID;
+        return ids[0];
+      }
       function populateVoiceChoices(voices, selectedId) {
         const select = $("voiceId");
         if (!select || !Array.isArray(voices)) return;
         const entries = voices.filter((voice) => voice && voice.id);
         if (!entries.length) return;
-        const wanted = selectedId || select.value || creatorDefaults.voiceId;
+        const ids = entries.map((voice) => voice.id);
+        // A project without a saved voice gets the backend default, never the voice of the previous project.
+        const wanted = selectedId && ids.includes(selectedId) ? selectedId : fallbackVoiceId(ids);
         select.textContent = "";
         entries.forEach((voice) => {
           const option = document.createElement("option");
@@ -3001,9 +3025,39 @@
           option.textContent = voice.label || voice.id;
           select.appendChild(option);
         });
-        const ids = entries.map((voice) => voice.id);
-        select.value = ids.includes(wanted) ? wanted : ids[0];
+        select.value = wanted;
+        syncVoiceBar();
       }
+      // Step 2 bar mirrors the Step 3 controls (Step 3 stays the source of the values).
+      function syncVoiceBar() {
+        const bar = $("voiceBarVoice");
+        const speed = $("voiceBarSpeed");
+        const source = $("voiceId");
+        if (!bar || !speed || !source) return;
+        if (bar.options.length !== source.options.length) {
+          bar.textContent = "";
+          [...source.options].forEach((option) => bar.appendChild(new Option(option.textContent, option.value)));
+        }
+        bar.value = source.value;
+        speed.value = $("voiceSpeed").value;
+        refreshVoiceLabels();
+      }
+      function applyVoiceChoice(voiceId, speedValue, { persist = false } = {}) {
+        if (voiceId && [...$("voiceId").options].some((option) => option.value === voiceId)) $("voiceId").value = voiceId;
+        if (speedValue) $("voiceSpeed").value = speedValue;
+        syncVoiceBar();
+        if (persist && project) persistProjectSettings();
+      }
+      function refreshVoiceLabels() {
+        const voice = $("voiceId").value || VOICE_PREFERRED_ID;
+        document.querySelectorAll(".voice-audition-listen").forEach((button) => {
+          button.textContent = `▶ Odsłuchaj (${voice})`;
+        });
+      }
+      $("voiceBarVoice").onchange = () => applyVoiceChoice($("voiceBarVoice").value, null, { persist: true });
+      $("voiceBarSpeed").onchange = () => applyVoiceChoice(null, $("voiceBarSpeed").value, { persist: true });
+      $("voiceId").onchange = () => applyVoiceChoice($("voiceId").value, null);
+      $("voiceSpeed").onchange = () => applyVoiceChoice(null, $("voiceSpeed").value);
       function refreshVoiceoverMarginHelp() {
         const value = Number(creatorDefaults.tailMarginS);
         const formatted = (Number.isFinite(value) ? value : 1.5).toLocaleString("pl-PL", {
@@ -3035,6 +3089,15 @@
         const voiceMode = $("narrationMode").value === "voiceover";
         $("voiceoverOptions").classList.toggle("hidden", !voiceMode);
         refreshVoiceoverMarginHelp();
+        refreshMinReadingHints();
+        if (project?.storyboard) refreshFilmSummary();
+      }
+      // "Przy napisach min. X s" is about on-screen captions: shown only while the film uses subtitles.
+      function refreshMinReadingHints() {
+        const subtitleMode = $("narrationMode").value !== "voiceover";
+        document.querySelectorAll(".scene-min-hint").forEach((hint) => {
+          hint.classList.toggle("hidden", !subtitleMode || !hint.dataset.minReading);
+        });
       }
       $("narrationMode").onchange = refreshNarrationControls;
       $("previewVoice").onclick = async () => {
@@ -3557,8 +3620,9 @@
           const isVideo = scene.scene_type === "video";
           if (isTitleCard) titleCards += 1;
           if (isVideo) videoCount += 1;
-          // min_reading_s is set by the server only in subtitles mode for captioned photos.
-          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, Number(scene.min_reading_s) || 0);
+          // min_reading_s is always reported for captioned photos; it only lengthens scenes in subtitle mode.
+          const subtitleMode = $("narrationMode").value !== "voiceover";
+          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, subtitleMode ? Number(scene.min_reading_s) || 0 : 0);
           total += sceneSeconds || (isTitleCard ? 2.5 : 0);
         }
         const count = scenes.length;
@@ -3568,6 +3632,7 @@
         const estimated = total + (project?.state?.include_credits ? 29 : 5) - count;
         $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         $("filmDuration").textContent = fmt(estimated);
+        refreshMinReadingHints();
         $("renderSummary").textContent = `Muzyka ${project?.state?.music_path ? "dodana" : "brak"} · napisy końcowe ${project?.state?.include_credits ? "włączone" : "wyłączone"}`;
         const longStoryWarning = count > 100 ? ` Uwaga: ${count} scen — przygotowanie i render mogą potrwać dłużej.` : "";
         $("renderSummary").textContent += longStoryWarning;
@@ -3974,6 +4039,7 @@
           const minHint = document.createElement("small");
           minHint.className = "status scene-min-hint";
           if (Number(scene.min_reading_s) > 0) {
+            minHint.dataset.minReading = String(scene.min_reading_s);
             minHint.textContent = `Przy napisach min. ${Number(scene.min_reading_s).toFixed(1).replace(".", ",")} s (auto)`;
           }
           body.append(title, label);
