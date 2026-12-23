@@ -264,6 +264,50 @@ def _numbers(indexes: Iterable[int]) -> str:
     return ", ".join(f"Scena {index}" for index in indexes)
 
 
+def _seconds(value: Any) -> str:
+    return f"{float(value):.1f} s".replace(".", ",")
+
+
+def describe_scene_change(index: int, stored: dict[str, Any], current: dict[str, Any]) -> str:
+    """One short Polish sentence per changed scene, naming the scene and the kind of change."""
+    parts: list[str] = []
+    if stored.get("scene_type") != current.get("scene_type"):
+        parts.append(f"zmieniono typ sceny ({stored.get('scene_type')} → {current.get('scene_type')}).")
+    elif stored.get("media_id") != current.get("media_id"):
+        parts.append("zmieniono zdjęcie lub klip wideo.")
+    if (stored.get("clip_start_s"), stored.get("clip_end_s")) != (current.get("clip_start_s"), current.get("clip_end_s")):
+        parts.append(
+            f"zmieniono przycięcie wideo (od {_seconds(stored.get('clip_start_s') or 0)} "
+            f"do {_seconds(stored.get('clip_end_s') or 0)} → od {_seconds(current.get('clip_start_s') or 0)} "
+            f"do {_seconds(current.get('clip_end_s') or 0)})."
+        )
+    if stored.get("video_audio") != current.get("video_audio"):
+        parts.append(f"zmieniono dźwięk klipu wideo ({stored.get('video_audio')} → {current.get('video_audio')}).")
+    if stored.get("preserve_full_frame") != current.get("preserve_full_frame"):
+        parts.append("zmieniono kadrowanie (zachowanie pełnego zdjęcia).")
+    if stored.get("duration_s") != current.get("duration_s"):
+        parts.append(
+            f"zmieniono czas wyświetlania (z {_seconds(stored.get('duration_s') or 0)} na "
+            f"{_seconds(current.get('duration_s') or 0)}) — to zmienia długość obrazu."
+        )
+    if not parts:
+        parts.append("zmieniono strukturę sceny.")
+    return f"Scena {index}: " + " ".join(parts)
+
+
+def describe_structure_changes(entries: list[dict[str, Any]], storyboard_scenes: list[dict[str, Any]]) -> str:
+    """Explain what changed since the render, or return '' when the picture structure matches."""
+    stored = [entry.get("signature") or {} for entry in entries]
+    current = [scene_signature(scene) for scene in storyboard_scenes]
+    changed = [index for index, (old, new) in enumerate(zip(stored, current), start=1) if old != new]
+    if not changed:
+        return ""
+    if sorted(json.dumps(item, sort_keys=True) for item in stored) == sorted(json.dumps(item, sort_keys=True) for item in current):
+        return f"Kolejność scen się zmieniła ({_numbers(changed)}). Wykonaj pełny render."
+    sentences = [describe_scene_change(index, stored[index - 1], current[index - 1]) for index in changed]
+    return " ".join(sentences) + " Wykonaj pełny render."
+
+
 def check_structure(
     timeline: dict[str, Any],
     storyboard_scenes: list[dict[str, Any]],
@@ -275,7 +319,7 @@ def check_structure(
     entries = timeline["scenes"]
     if len(entries) != len(storyboard_scenes):
         raise VoiceoverRemuxError(
-            f"Liczba scen się zmieniła (w filmie: {len(entries)}, teraz: {len(storyboard_scenes)}). "
+            f"Zmieniła się liczba scen (wyrenderowano {len(entries)}, teraz {len(storyboard_scenes)}). "
             "Wykonaj pełny render."
         )
     if timeline.get("visual") != visual:
@@ -283,15 +327,9 @@ def check_structure(
             "Ustawienia tytułu, napisów końcowych lub kadrowania zmieniły się od ostatniego renderu. "
             "Wykonaj pełny render."
         )
-    changed: list[int] = []
-    for index, (entry, scene) in enumerate(zip(entries, storyboard_scenes), start=1):
-        if entry.get("signature") != scene_signature(scene):
-            changed.append(index)
-    if changed:
-        raise VoiceoverRemuxError(
-            f"Struktura filmu się zmieniła ({_numbers(changed)}): dodano, usunięto lub przestawiono scenę "
-            "albo zmieniono zdjęcie, czas lub przycięcie klipu. Wykonaj pełny render."
-        )
+    structure_message = describe_structure_changes(entries, storyboard_scenes)
+    if structure_message:
+        raise VoiceoverRemuxError(structure_message)
     needs_window: list[int] = []
     spoken: list[dict[str, Any]] = []
     for index, (entry, scene) in enumerate(zip(entries, storyboard_scenes), start=1):
@@ -345,11 +383,16 @@ def _atempo_clip(ffmpeg: str, source: Path, target: Path, factor: float, sample_
         raise VoiceoverRemuxError("FFmpeg nie przyspieszył klipu lektora. Spróbuj ponownie lub wykonaj pełny render.")
 
 
-def too_long_message(indexes: Iterable[int]) -> str:
-    return (
-        f"{_numbers(indexes)}: nowy lektor jest zbyt długi względem wyrenderowanego wideo — "
-        "skróć tekst, przyspiesz tempo głosu albo uruchom pełny render."
-    )
+def too_long_message(items: Iterable[tuple[int, float, float]]) -> str:
+    """items: (scene number, new narration seconds, seconds available in the render)."""
+    lines = []
+    for index, clip_s, window_s in items:
+        lines.append(
+            f"Scena {index}: nowy lektor trwa {_seconds(clip_s)}, a w wyrenderowanym filmie ma miejsce "
+            f"{_seconds(window_s)} (maks. z przyspieszeniem {_seconds(window_s * ATEMPO_MAX_RATIO)}) — "
+            "skróć tekst, przyspiesz tempo głosu albo wykonaj pełny render."
+        )
+    return " ".join(lines)
 
 
 def fit_voice_windows(
@@ -370,12 +413,12 @@ def fit_voice_windows(
 
     run_atempo = run_atempo or _atempo_clip
     decisions: list[tuple[dict[str, Any], Any, str, float]] = []
-    too_long: list[int] = []
+    too_long: list[tuple[int, float, float]] = []
     for item in spoken:
         clip = clips[item["scene_order"]]
         action, factor = fit_clip_to_window(clip_duration_s=float(clip.duration_s), window_s=item["speech_max_s"])
         if action == "too_long":
-            too_long.append(item["index"])
+            too_long.append((item["index"], float(clip.duration_s), float(item["speech_max_s"])))
         else:
             decisions.append((item, clip, action, factor))
     if too_long:

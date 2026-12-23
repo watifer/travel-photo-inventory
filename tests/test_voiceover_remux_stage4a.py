@@ -178,12 +178,12 @@ class TimelineTests(unittest.TestCase):
 
     def test_added_scene_is_rejected_with_a_polish_message(self):
         make_timeline_for(self.output, self.storyboard)
-        with self.assertRaisesRegex(VoiceoverRemuxError, "Liczba scen się zmieniła"):
+        with self.assertRaisesRegex(VoiceoverRemuxError, "Zmieniła się liczba scen"):
             self.load(self.storyboard + [photo(4, "Nowa")])
 
     def test_removed_scene_is_rejected(self):
         make_timeline_for(self.output, self.storyboard)
-        with self.assertRaisesRegex(VoiceoverRemuxError, "Liczba scen się zmieniła"):
+        with self.assertRaisesRegex(VoiceoverRemuxError, "Zmieniła się liczba scen"):
             self.load(self.storyboard[:2])
 
     def test_reordered_scenes_name_the_changed_positions(self):
@@ -195,6 +195,33 @@ class TimelineTests(unittest.TestCase):
         self.assertIn("Scena 1", message)
         self.assertIn("Scena 2", message)
         self.assertIn("Wykonaj pełny render", message)
+
+    def test_only_duration_change_gets_its_own_message_with_both_times(self):
+        make_timeline_for(self.output, self.storyboard)
+        changed = [dict(self.storyboard[0]), dict(self.storyboard[1]), dict(self.storyboard[2], duration_s=5.5)]
+        with self.assertRaises(VoiceoverRemuxError) as context:
+            self.load(changed)
+        self.assertEqual(
+            str(context.exception),
+            "Scena 3: zmieniono czas wyświetlania (z 3,0 s na 5,5 s) — to zmienia długość obrazu. Wykonaj pełny render.",
+        )
+
+    def test_photo_and_clip_changes_name_the_scene_and_the_kind(self):
+        make_timeline_for(self.output, self.storyboard)
+        photo_changed = [dict(self.storyboard[0], photo_id="000000000099"), self.storyboard[1], self.storyboard[2]]
+        with self.assertRaisesRegex(VoiceoverRemuxError, r"^Scena 1: zmieniono zdjęcie lub klip wideo\. Wykonaj pełny render\.$"):
+            self.load(photo_changed)
+
+    def test_video_clip_trim_change_is_reported_with_seconds(self):
+        video = {"scene_type": "video", "photo_id": "000000000777", "duration_s": 3.0, "clip_start_s": 1.0, "clip_end_s": 4.0}
+        storyboard = [photo(1, "Pierwsza"), video]
+        output = self.root / "video_draft.mp4"
+        output.write_bytes(b"fake-mp4")
+        make_timeline_for(output, storyboard)
+        trimmed = dict(video, clip_end_s=3.5)
+        timeline = read_timeline(output)
+        with self.assertRaisesRegex(VoiceoverRemuxError, "Scena 2: zmieniono przycięcie wideo"):
+            check_structure(timeline, [photo(1, "Pierwsza"), trimmed], VISUAL, is_spoken=is_spoken_scene)
 
     def test_subtitle_timeline_is_rejected_with_a_clear_message(self):
         self.output.write_bytes(b"fake-mp4")
@@ -302,10 +329,20 @@ class FitTests(unittest.TestCase):
                 run_atempo=lambda *args: calls.append(args),
             )
         message = str(context.exception)
-        self.assertIn("Scena 4, Scena 12", message)
-        self.assertIn("skróć tekst, przyspiesz tempo głosu albo uruchom pełny render", message)
+        self.assertIn("Scena 4: nowy lektor trwa 4,0 s, a w wyrenderowanym filmie ma miejsce 2,0 s", message)
+        self.assertIn("Scena 12: nowy lektor trwa 5,0 s", message)
+        self.assertIn("(maks. z przyspieszeniem 2,4 s)", message)
+        self.assertIn("skróć tekst, przyspiesz tempo głosu albo wykonaj pełny render", message)
         self.assertEqual(calls, [])
-        self.assertEqual(message, too_long_message([4, 12]))
+        self.assertEqual(message, too_long_message([(4, 4.0, 2.0), (12, 5.0, 2.0)]))
+
+    def test_too_long_message_has_exact_seconds_per_scene(self):
+        message = too_long_message([(4, 4.0, 2.0)])
+        self.assertEqual(
+            message,
+            "Scena 4: nowy lektor trwa 4,0 s, a w wyrenderowanym filmie ma miejsce 2,0 s "
+            "(maks. z przyspieszeniem 2,4 s) — skróć tekst, przyspiesz tempo głosu albo wykonaj pełny render.",
+        )
 
     def test_mux_command_copies_the_picture_stream(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -445,9 +482,49 @@ class SceneTtsAndRemuxEndpointTests(unittest.TestCase):
         self.assertTrue(summary["voiceover_remux_reason"]["final"])
 
 
+def compact_script(page: str) -> str:
+    import re
+    script = max(re.findall(r"<script>(.*?)</script>", page, re.S), key=len)
+    return re.sub(r"\s+", "", script)
+
+
 class RemuxUiContractTests(unittest.TestCase):
     def setUp(self):
         self.html = (ROOT / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+
+    def test_step_two_has_voice_bar_synced_with_step_three(self):
+        for marker in (
+            'id="voiceBar"', 'id="voiceBarVoice"', 'id="voiceBarSpeed"', "Odsłuch lektora",
+            "function syncVoiceBar()", "function applyVoiceChoice(", "$(\"voiceBarVoice\").onchange",
+            "$(\"voiceId\").onchange", "applyVoiceChoice($(\"voiceBarVoice\").value, null, { persist: true })",
+        ):
+            self.assertIn(marker, self.html)
+        script = compact_script(self.html)
+        # The bar is outside the subtitle-only voiceover block, so it stays visible in subtitle mode.
+        self.assertNotIn('id="voiceBar" class="hidden"', self.html)
+        self.assertIn("persistProjectSettings()", script)
+
+    def test_default_voice_falls_back_to_bodi_then_first_never_previous_project(self):
+        script = compact_script(self.html)
+        self.assertIn('VOICE_PREFERRED_ID="bodi"', script)
+        self.assertIn("ids.includes(creatorDefaults.voiceId)", script)
+        self.assertIn("ids.includes(VOICE_PREFERRED_ID)", script)
+        self.assertIn('constwanted=selectedId&&ids.includes(selectedId)?selectedId:fallbackVoiceId(ids);', script)
+        self.assertNotIn("selectedId||select.value", script)
+
+    def test_audition_button_names_the_voice_and_shows_clip_length(self):
+        self.assertIn("▶ Odsłuchaj (${", self.html)
+        self.assertIn("voice-audition-listen", self.html)
+        self.assertIn("Lektor: ${audio.duration.toFixed(1)", self.html)
+
+    def test_min_reading_hint_follows_narration_mode_without_rebuilding_cards(self):
+        script = compact_script(self.html)
+        self.assertIn("functionrefreshMinReadingHints()", script)
+        self.assertIn('$("narrationMode").onchange=refreshNarrationControls', script)
+        self.assertIn("hint.classList.toggle(\"hidden\",!subtitleMode||!hint.dataset.minReading)", script)
+        audition = script[script.index("functionbuildVoiceAuditionRow("):script.index("functionhumanError(e)")]
+        self.assertNotIn("renderEditor", audition)
+        self.assertNotIn("scene-min-hint", audition)
 
     def test_step_three_offers_quick_voiceover_swap(self):
         self.assertIn('id="remuxVoiceoverBtn"', self.html)
@@ -457,8 +534,12 @@ class RemuxUiContractTests(unittest.TestCase):
         self.assertIn("voiceover_remux_ready", self.html)
         self.assertIn("voiceover_remux_reason", self.html)
 
+    def test_remux_hint_explains_when_the_length_is_checked(self):
+        self.assertIn("Przed kliknięciem sprawdzana jest zgodność obrazu", self.html)
+        self.assertIn("długość nowego lektora — w momencie podmiany", self.html)
+
     def test_scene_cards_offer_listen_and_rerecord(self):
-        self.assertIn("▶ Odsłuchaj lektora", self.html)
+        self.assertIn("▶ Odsłuchaj (", self.html)
         self.assertIn("↻ Nagraj ponownie", self.html)
         self.assertIn("/scene-tts-preview", self.html)
         self.assertIn("force_refresh: forceRefresh", self.html)
