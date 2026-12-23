@@ -14,6 +14,7 @@ from photo_inventory.ai.config import load_film_facts
 from photo_inventory.ai.pipeline import (
     VIDEO_COMMENTS_RULE,
     _feedback_requests_video_comments,
+    _video_comment_scope,
     _merge_visual_review_items,
     _sanitize_ai_video_comments,
     _story_prompt,
@@ -26,6 +27,8 @@ from photo_inventory.ai.pipeline import MANIFEST_SCHEMA, STORYBOARD_SCHEMA, VISI
 from photo_inventory.ai.schemas import STORYBOARD_RESPONSE_SCHEMA
 from photo_inventory.ai.visual_review import VisualCandidate, VisualReviewPackage
 from tests.test_project_ai import FakeClient, _photo, _write_jpeg
+
+WIDE_REQUEST = "Dodaj komentarz do wideo w scenie 1."
 
 VIDEO_ID = "abcdef123456"
 PHOTO_ID = "000000000001"
@@ -123,16 +126,16 @@ class ValidationCommentTests(unittest.TestCase):
         proposed = _validate(
             [_video_scene(5.0, 25.0, scene_ref="S1", comments=[{"at_s": 9.0, "text": "Nowy opis przy wodzie."}])],
             existing_video_refs=self.refs(), existing_storyboard_to_revise=self.existing(),
-            video_comments_requested=True,
+            comment_feedback=WIDE_REQUEST,
         )
         self.assertEqual(proposed["scenes"][0]["comments"], [{"at_s": 9.0, "text": "Nowy opis przy wodzie."}])
         removed = _validate([_video_scene(5.0, 25.0, scene_ref="S1", comments=[])], existing_video_refs=self.refs(),
-                            existing_storyboard_to_revise=self.existing(), video_comments_requested=True)
+                            existing_storyboard_to_revise=self.existing(), comment_feedback=WIDE_REQUEST)
         self.assertNotIn("comments", removed["scenes"][0])
 
     def test_explicit_request_without_model_key_still_keeps_manual_comments(self):
         result = _validate([_video_scene(5.0, 25.0, scene_ref="S1")], existing_video_refs=self.refs(),
-                           existing_storyboard_to_revise=self.existing(), video_comments_requested=True)
+                           existing_storyboard_to_revise=self.existing(), comment_feedback=WIDE_REQUEST)
         self.assertEqual(result["scenes"][0]["comments"], self.manual)
 
     def test_fresh_ai_proposals_are_sanitized_and_caption_stays_empty(self):
@@ -281,6 +284,14 @@ class RevisionEndToEndTests(unittest.TestCase):
         video = next(scene for scene in saved["scenes"] if scene["scene_type"] == "video")
         self.assertEqual(video["comments"], [{"at_s": 8.0, "text": "Ręczny komentarz."}])
 
+    def test_comment_edit_on_scene_1_leaves_the_video_scene_2_comments_untouched(self):
+        saved = self._run(
+            self._reply_with_video({"comments": [{"at_s": 9.0, "text": "Model chciał nowy komentarz."}]}),
+            feedback="Popraw komentarz w scenie 1 na reporterski.",
+        )
+        video = next(scene for scene in saved["scenes"] if scene["scene_type"] == "video")
+        self.assertEqual(video["comments"], [{"at_s": 8.0, "text": "Ręczny komentarz."}])
+
     def test_revision_with_comment_request_applies_validated_model_comments(self):
         saved = self._run(
             self._reply_with_video({"comments": [{"at_s": 0.5, "text": "Woda szumi tuż obok."}]}),
@@ -289,6 +300,73 @@ class RevisionEndToEndTests(unittest.TestCase):
         video = next(scene for scene in saved["scenes"] if scene["scene_type"] == "video")
         self.assertEqual(video["comments"], [{"at_s": 6.5, "text": "Woda szumi tuż obok."}])
         self.assertEqual(video["caption"], "")
+
+
+class CommentScopeRegressionTests(unittest.TestCase):
+    """Live-test regressions: a comment edit on scene 1 must not touch scene 3."""
+
+    scene3_manual = [{"at_s": 1.5, "text": "Schody"}, {"at_s": 3.8, "text": "Wieczór"}]
+
+    def refs_for(self, scene_order: int, start: float, end: float, comments) -> dict:
+        return {f"S{scene_order}": {
+            **_video_scene(start, end, comments=comments), "scene_order": scene_order,
+            "scene_ref": f"S{scene_order}", "_media_duration_s": 60.0, "_media_has_audio": False,
+        }}
+
+    def test_scope_parsing_names_scenes_and_video_wide_changes(self):
+        self.assertEqual(_video_comment_scope("Popraw komentarz w scenie 1 na reporterski."), (False, frozenset({1})))
+        self.assertEqual(_video_comment_scope("scena 2 i 4 napisy zmień"), (False, frozenset({2, 4})))
+        self.assertEqual(_video_comment_scope("Dodaj komentarz do wideo"), (True, None))
+        self.assertEqual(_video_comment_scope("popraw podpisy zdjęć"), (False, None))
+
+    def test_scene3_manual_comments_survive_a_scene1_comment_edit_when_model_omits_them(self):
+        refs = self.refs_for(3, 0.0, 8.3, self.scene3_manual)
+        result = _validate([_video_scene(0.0, 8.3, scene_ref="S3")], existing_video_refs=refs,
+                           comment_feedback="Popraw komentarz w scenie 1 na reporterski.")
+        self.assertEqual(result["scenes"][0]["comments"], self.scene3_manual)
+
+    def test_scene3_manual_comments_survive_when_model_returns_only_one(self):
+        refs = self.refs_for(3, 0.0, 8.3, self.scene3_manual)
+        result = _validate([_video_scene(0.0, 8.3, scene_ref="S3",
+                                         comments=[{"at_s": 1.5, "text": "Schody"}])],
+                           existing_video_refs=refs, comment_feedback="Popraw komentarz w scenie 1 na reporterski.")
+        self.assertEqual(result["scenes"][0]["comments"], self.scene3_manual)
+
+    def test_unchanged_comments_in_a_targeted_scene_are_not_trimmed(self):
+        refs = self.refs_for(3, 0.0, 8.3, self.scene3_manual)
+        result = _validate([_video_scene(0.0, 8.3, scene_ref="S3", comments=[
+            *self.scene3_manual, {"at_s": 6.0, "text": "Nowy."}])],
+            existing_video_refs=refs, comment_feedback="Dodaj komentarz w scenie 3.")
+        self.assertEqual(result["scenes"][0]["comments"], self.scene3_manual, "gap 2.3 s is kept for user comments; the new one is dropped")
+
+    def test_scene5_explicit_two_comments_pass_the_sanitizer(self):
+        refs = self.refs_for(5, 0.0, 15.7, None)
+        result = _validate([_video_scene(0.0, 15.7, scene_ref="S5", comments=[
+            {"at_s": 1.8, "text": "Pierwszy krótki."}, {"at_s": 9.5, "text": "Drugi krótki."}])],
+            existing_video_refs=refs, comment_feedback="Dodaj dwa komentarze do wideo w scenie 5.")
+        self.assertEqual(result["scenes"][0]["comments"], [
+            {"at_s": 1.8, "text": "Pierwszy krótki."}, {"at_s": 9.5, "text": "Drugi krótki."}])
+
+    def test_automatic_generation_without_request_keeps_the_cautious_limit(self):
+        self.assertEqual(video_comment_limit(15.7), 1)
+        result = _validate([_video_scene(0.0, 15.7, comments=[
+            {"at_s": 1.8, "text": "Pierwszy krótki."}, {"at_s": 9.5, "text": "Drugi krótki."}])],
+            video_default_clip_s=15.7)
+        self.assertEqual(result["scenes"][0]["comments"], [{"at_s": 1.8, "text": "Pierwszy krótki."}])
+
+    def test_explicit_request_limits_and_spacing(self):
+        self.assertEqual([video_comment_limit(d, requested=True) for d in (11.9, 12.0, 23.9, 24.0)], [1, 2, 2, 3])
+        proposal = [{"at_s": 1.8, "text": "A."}, {"at_s": 7.0, "text": "B."}]
+        self.assertEqual(len(_sanitize_ai_video_comments(proposal, clip_start_s=0.0, clip_end_s=15.7, requested=True)), 2,
+                         "5.2 s apart is below 5.5 s and must be dropped")
+        self.assertEqual(len(_sanitize_ai_video_comments(
+            [{"at_s": 1.8, "text": "A."}, {"at_s": 9.5, "text": "B."}], clip_start_s=0.0, clip_end_s=15.7, requested=True)), 2)
+
+    def test_prompt_asks_for_even_spacing_when_two_comments_are_requested(self):
+        prompt = _story_prompt("podróż", "ciepło", load_film_facts(None), [], min_scenes=1, max_scenes=5,
+                               include_videos=False, feedback="Dodaj dwa komentarze do wideo w scenie 5.")
+        self.assertIn("rozłóż je równomiernie", prompt)
+        self.assertIn("sceny 5", prompt)
 
 
 if __name__ == "__main__":
