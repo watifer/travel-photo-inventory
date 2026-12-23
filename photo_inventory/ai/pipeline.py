@@ -1450,8 +1450,19 @@ def _story_prompt(
         video_guidance = (
             "Nie dodawaj nowych scen wideo ani nowych komentarzy wideo. Przy poprawie zachowaj wszystkie istniejące ręczne sceny wideo, ich zakresy, video_audio i comments; jeśli zwracasz ich pozycje, użyj istniejącego scene_ref. "
         )
+    comment_scope_guidance = ""
+    scope_wide, scope_scenes = _video_comment_scope(feedback)
+    if scope_scenes or scope_wide:
+        target = ("sceny " + ", ".join(str(number) for number in sorted(scope_scenes))) if scope_scenes else "wszystkie klipy"
+        comment_scope_guidance = (
+            f"Jawna prośba o komentarze wideo dotyczy: {target}. Dla tych klipów dopuszczalne są do 2 komentarzy "
+            "od 12 s długości klipu i do 3 od 24 s; odstęp między startami co najmniej 5.5 s, a ostatni komentarz "
+            "co najmniej 3.5 s przed clip_end_s. Dla klipu ok. 12–20 s, gdy użytkownik prosi o dwa komentarze, "
+            "rozłóż je równomiernie: pierwszy ok. clip_start_s + 1.5 s, drugi ok. połowy klipu; oba bardzo zwięzłe "
+            "(4–8 słów). Pozostałe sceny video zachowaj z comments bez zmian. "
+        )
     return (
-        action + voiceover_guidance + video_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + comment_scope_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
@@ -2050,21 +2061,55 @@ def _sort_chronological_scenes(
 VIDEO_COMMENT_FIRST_AFTER_START_S = 1.5
 VIDEO_COMMENT_MIN_GAP_S = 8.0
 VIDEO_COMMENT_TAIL_S = 5.0
-VIDEO_COMMENT_SHORT_TAIL_S = 3.5
+# Explicit user requests for video comments allow denser placement.
+VIDEO_COMMENT_REQUEST_MIN_GAP_S = 5.5
+VIDEO_COMMENT_REQUEST_TAIL_S = 3.5
 VIDEO_COMMENT_REQUEST_RE = re.compile(r"koment|napis", re.IGNORECASE)
+VIDEO_WORD_RE = re.compile(r"wideo|video|klip", re.IGNORECASE)
+SCENE_NUMBERS_RE = re.compile(r"\bscen\w*\s+(\d{1,3}(?:\s*(?:,|i|oraz|lub)\s*\d{1,3})*)", re.IGNORECASE)
+
+
+def _video_comment_scope(feedback: Any) -> tuple[bool, frozenset[int] | None]:
+    """Return (wide, scenes) for a revision text.
+
+    ``scenes`` holds the 1-based scene numbers the user named together with a
+    comment/subtitle word. ``wide`` is a video-wide change (no scene numbers,
+    but the text talks about video/clips). Anything else leaves comments alone.
+    """
+    if not isinstance(feedback, str) or not VIDEO_COMMENT_REQUEST_RE.search(feedback):
+        return False, None
+    numbers: set[int] = set()
+    for match in SCENE_NUMBERS_RE.finditer(feedback):
+        numbers.update(int(value) for value in re.findall(r"\d{1,3}", match.group(1)))
+    if numbers:
+        return False, frozenset(numbers)
+    return bool(VIDEO_WORD_RE.search(feedback)), None
 
 
 def _feedback_requests_video_comments(feedback: Any) -> bool:
-    """True when the user's revision text explicitly asks to add, change or remove video comments."""
-    return isinstance(feedback, str) and bool(VIDEO_COMMENT_REQUEST_RE.search(feedback))
+    """True when the revision text asks to add, change or remove video comments somewhere."""
+    wide, scenes = _video_comment_scope(feedback)
+    return wide or scenes is not None
 
 
 def video_comment_limit(clip_dur_s: float, *, requested: bool = False) -> int:
-    """Maximum AI comments for a clip of the given length (0 / 1 / 2 / 3)."""
+    """Maximum AI comments for a clip of the given length (0 / 1 / 2 / 3).
+
+    Defaults are deliberately cautious so automatic generation does not clutter
+    clips. An explicit user request for comments on a scene unlocks denser limits.
+    """
+    if requested:
+        if clip_dur_s < 5.5:
+            return 0
+        if clip_dur_s < 12.0:
+            return 1
+        if clip_dur_s < 24.0:
+            return 2
+        return 3
     if clip_dur_s < 5.5:
         return 0
     if clip_dur_s < 8.0:
-        return 1 if requested else 0
+        return 0
     if clip_dur_s < 18.0:
         return 1
     if clip_dur_s < 32.0:
@@ -2078,35 +2123,44 @@ def _sanitize_ai_video_comments(
     clip_start_s: float,
     clip_end_s: float,
     requested: bool = False,
+    fixed: Any = (),
 ) -> list[dict[str, Any]]:
     """Deterministically place AI comment proposals inside the clip's safe window.
 
-    Times are seconds in the original file. Each comment is moved to at least
-    clip_start + 1.5 s, kept at least 8 s after the previous one, and kept
-    before clip_end minus the tail margin. Comments that cannot fit are dropped.
+    Times are seconds in the original file. Each new proposal is moved to at least
+    clip_start + 1.5 s, kept at least the minimum gap after the previous one, and
+    kept before clip_end minus the tail margin. ``fixed`` are comments the user
+    already had: they are never moved or trimmed here, they only occupy slots and
+    block conflicting proposals. Proposals that cannot fit are dropped.
     """
     clip_dur = float(clip_end_s) - float(clip_start_s)
+    fixed_items = [dict(item) for item in fixed] if fixed else []
     limit = video_comment_limit(clip_dur, requested=requested)
-    if limit == 0:
+    slots = limit - len(fixed_items)
+    if slots <= 0:
         return []
     try:
         proposals = normalize_comments(raw)
     except ValueError:
         return []
-    tail = VIDEO_COMMENT_SHORT_TAIL_S if clip_dur < 8.0 else VIDEO_COMMENT_TAIL_S
+    gap = VIDEO_COMMENT_REQUEST_MIN_GAP_S if requested else VIDEO_COMMENT_MIN_GAP_S
+    tail = VIDEO_COMMENT_REQUEST_TAIL_S if requested else VIDEO_COMMENT_TAIL_S
     earliest = float(clip_start_s) + VIDEO_COMMENT_FIRST_AFTER_START_S
     latest = float(clip_end_s) - tail
     if latest < earliest:
         return []
+    fixed_times = [float(item["at_s"]) for item in fixed_items]
     kept: list[dict[str, Any]] = []
     for item in proposals:
         at = min(max(item["at_s"], earliest), latest)
         if kept:
-            at = max(at, kept[-1]["at_s"] + VIDEO_COMMENT_MIN_GAP_S)
+            at = max(at, kept[-1]["at_s"] + gap)
         if at > latest:
             continue
+        if any(abs(at - known) < gap for known in fixed_times):
+            continue
         kept.append({"at_s": round(at, 3), "text": item["text"]})
-        if len(kept) >= limit:
+        if len(kept) >= slots:
             break
     return kept
 
@@ -2126,7 +2180,7 @@ def _validate_storyboard(
     existing_storyboard_to_revise: dict[str, Any] | None = None,
     concept_beats: list[dict[str, Any]] | None = None,
     ordering_mode: str = "auto",
-    video_comments_requested: bool = False,
+    comment_feedback: str | None = None,
     trusted_video_bounds: bool = False,
 ) -> dict[str, Any]:
     title = response.get("title")
@@ -2166,6 +2220,7 @@ def _validate_storyboard(
         video_default_clip_s = 5.0
     def finite_bound(value: Any) -> bool:
         return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+    video_wide_change, video_scene_changes = _video_comment_scope(comment_feedback)
     validated: list[dict[str, Any]] = []
     used_photo_ids: set[str] = set()
     used_refs: set[str] = set()
@@ -2289,21 +2344,36 @@ def _validate_storyboard(
                     manual_comments = normalize_comments(referenced.get("comments"))
                 except ValueError:
                     manual_comments = []
+            scene_number = referenced.get("scene_order") if referenced is not None else None
+            if referenced is not None:
+                # A matched clip changes only when the user named its scene (or asked video-wide).
+                change_here = (scene_number in video_scene_changes) if video_scene_changes is not None else video_wide_change
+            else:
+                change_here = video_wide_change
             if trusted_bounds:
                 # Stage 2: comments were already validated in Stage 1 and must pass through unchanged.
                 comments = model_comments
-            elif referenced is not None and manual_comments and not video_comments_requested:
-                # Manual work survives a revision unless the user asked for comment changes.
-                comments = manual_comments
-                if "comments" in scene and model_comments != manual_comments:
-                    validation_warnings.append(
-                        f"Scena wideo {photo_id}: zachowano ręczne komentarze użytkownika (feedback nie dotyczy komentarzy)."
+            elif referenced is not None:
+                if not change_here:
+                    # Untouched scene: the user's comments are kept exactly, never re-sanitized.
+                    comments = manual_comments
+                    if "comments" in scene and model_comments != manual_comments:
+                        validation_warnings.append(
+                            f"Scena wideo {photo_id}: zachowano ręczne komentarze użytkownika (feedback ich nie dotyczy)."
+                        )
+                elif "comments" not in scene:
+                    comments = manual_comments
+                else:
+                    # Comments the user already had pass through; only new proposals are placed.
+                    unchanged = [item for item in model_comments if item in manual_comments]
+                    proposed = [item for item in model_comments if item not in manual_comments]
+                    placed = _sanitize_ai_video_comments(
+                        proposed, clip_start_s=start, clip_end_s=end, requested=True, fixed=unchanged,
                     )
-            elif referenced is not None and video_comments_requested and "comments" not in scene:
-                comments = manual_comments
+                    comments = sorted(unchanged + placed, key=lambda item: item["at_s"])
             else:
                 comments = _sanitize_ai_video_comments(
-                    model_comments, clip_start_s=start, clip_end_s=end, requested=video_comments_requested,
+                    model_comments, clip_start_s=start, clip_end_s=end, requested=video_wide_change,
                 )
             if comments:
                 validated_scene["comments"] = comments
@@ -3384,7 +3454,7 @@ def run_storyboard(
         existing_storyboard_to_revise=existing_storyboard,
         concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
         ordering_mode=ordering_mode,
-        video_comments_requested=_feedback_requests_video_comments(feedback_text),
+        comment_feedback=feedback_text,
     )
     media_by_id = {
         item.get("photo_id"): item for item in all_photos
