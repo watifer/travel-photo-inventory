@@ -721,7 +721,8 @@ class CreatorWebTests(unittest.TestCase):
         summary = self.app.project(self.project_id)
         self.assertEqual(summary["default_voice_id"], "bodi")
         self.assertEqual(
-            [voice["id"] for voice in summary["tts_voices"]], ["bodi", "cruz", "neno", "mako", "marek", "zofia"],
+            [voice["id"] for voice in summary["tts_voices"]],
+            ["bodi", "cruz", "neno", "mako", "marek", "zofia", "iapetus", "daw_czyta"],
         )
         self.assertEqual(summary["state"]["voice_id"], "bodi")
         saved = self.app.save_project_state(self.project_id, {"notes": "Bez zmiany głosu."})
@@ -752,6 +753,8 @@ class CreatorWebTests(unittest.TestCase):
             [
                 {"id": "moj_lektor", "label": "Mój Lektor (ciepły)"},
                 {"id": "drugi", "label": "Drugi (spokojny)"},
+                {"id": "iapetus", "label": "Iapetus (Google Cloud Chirp 3 HD)"},
+                {"id": "daw_czyta", "label": "Daw czyta (ElevenLabs)"},
             ],
         )
         self.assertEqual(summary["default_voice_id"], "moj_lektor")

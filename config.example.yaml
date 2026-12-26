@@ -70,6 +70,8 @@ storyboard_oversample_extra: 6
 # Opcjonalny lektor Gemini TTS. Tryb projektu domyślnie pozostaje `subtitles`.
 tts:
   model: gemini-2.5-flash-preview-tts
+  # Model ElevenLabs dla głosu „Daw czyta”: eleven_v4_turbo (domyślny), eleven_v4, eleven_multilingual_v2, eleven_flash_v2_5.
+  elevenlabs_model: eleven_v4_turbo
   # Limit zapytań do API TTS (0 = wyłącz) i liczba równoległych wątków lektora.
   # Wszystkie wątki dzielą jeden limit; po błędzie 429 wstrzymują się razem.
   # Zestawy:

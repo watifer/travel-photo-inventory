@@ -494,6 +494,33 @@ def _ruamel_yaml() -> Any:
     return yaml_rt
 
 
+# Cloud TTS keys live in the repository .env next to GEMINI_API_KEY; the UI only sees masked status.
+_CLOUD_KEY_FIELDS = (
+    ("google_cloud", "google_cloud_api_key", "GOOGLE_CLOUD_TTS_API_KEY"),
+    ("elevenlabs", "elevenlabs_api_key", "ELEVENLABS_API_KEY"),
+)
+_SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_CLOUD_TTS_API_KEY", "ELEVENLABS_API_KEY")
+
+
+def _env_file_text(existing: str, updates: dict[str, str | None]) -> str:
+    """Return .env text with KEY=value lines replaced, appended, or removed (value None).
+
+    Other lines, comments and their order are kept as they are.
+    """
+    remaining = dict(updates)
+    output: list[str] = []
+    for line in existing.splitlines():
+        name = line.split("=", 1)[0].strip() if "=" in line and not line.lstrip().startswith("#") else ""
+        if name and name in remaining:
+            value = remaining.pop(name)
+            if value is not None:
+                output.append(f"{name}={value}")
+            continue
+        output.append(line)
+    output.extend(f"{name}={value}" for name, value in remaining.items() if value is not None)
+    return "\n".join(output) + "\n" if output else ""
+
+
 def _new_commented_map() -> Any:
     from ruamel.yaml.comments import CommentedMap
     return CommentedMap()
@@ -1952,6 +1979,10 @@ class CreatorApp:
         tts_options = raw.get("tts", {})
         if not isinstance(tts_options, dict):
             tts_options = {}
+        from .tts import ELEVENLABS_MODEL_CHOICES, DEFAULT_ELEVENLABS_MODEL, ELEVENLABS_MODEL_RE, cloud_api_key_status
+        elevenlabs_model = tts_options.get("elevenlabs_model", DEFAULT_ELEVENLABS_MODEL)
+        if not isinstance(elevenlabs_model, str) or not ELEVENLABS_MODEL_RE.fullmatch(elevenlabs_model.strip()):
+            elevenlabs_model = DEFAULT_ELEVENLABS_MODEL
         tts_model = tts_options.get("model", "gemini-2.5-flash-preview-tts")
         rpm = tts_options.get("max_requests_per_minute", 9.0)
         if not isinstance(tts_model, str) or not tts_model.strip():
@@ -1974,6 +2005,10 @@ class CreatorApp:
             "model": normalize_model_name(model) if isinstance(model, str) else "",
             "vision_model": normalize_model_name(vision_model) if isinstance(vision_model, str) else "",
             "tts_model": tts_model.strip(),
+            "elevenlabs_model": elevenlabs_model.strip(),
+            "elevenlabs_models": list(ELEVENLABS_MODEL_CHOICES),
+            "google_cloud_key": cloud_api_key_status("google_cloud"),
+            "elevenlabs_key": cloud_api_key_status("elevenlabs"),
             "tts_max_requests_per_minute": float(rpm),
             "tts_tail_margin_s": float(tail_margin_s),
             "tts_voices": voice_payload["tts_voices"],
@@ -1989,6 +2024,22 @@ class CreatorApp:
         if payload.get("clear_key") is True:
             if self.secret_path.exists() and not self.secret_path.is_symlink():
                 self.secret_path.unlink()
+        clear_provider = payload.get("clear_provider_key")
+        if clear_provider is not None and clear_provider not in {"google_cloud", "elevenlabs"}:
+            raise ValueError("Nieznany dostawca lektora do usunięcia klucza.")
+        env_updates: dict[str, str | None] = {}
+        for provider, field, env_name in _CLOUD_KEY_FIELDS:
+            if clear_provider == provider:
+                env_updates[env_name] = None
+            value = payload.get(field, "")
+            if value:
+                cleaned = value.strip() if isinstance(value, str) else ""
+                if (len(cleaned) < 8 or len(value) > 500 or any(ch.isspace() for ch in cleaned)
+                        or any(ch in cleaned for ch in "#'\"")):
+                    raise ValueError("Klucz API ma nieprawidłowy format.")
+                env_updates[env_name] = cleaned
+        if env_updates:
+            self._update_env(env_updates)
         api_key = payload.get("api_key", "")
         if api_key:
             if not isinstance(api_key, str) or len(api_key.strip()) < 12 or len(api_key) > 500:
@@ -1999,6 +2050,12 @@ class CreatorApp:
                 self.secret_path.chmod(0o600)
             except OSError:
                 pass
+        from .tts import ELEVENLABS_MODEL_CHOICES
+        elevenlabs_model = payload.get("elevenlabs_model")
+        if elevenlabs_model is not None and (
+            not isinstance(elevenlabs_model, str) or elevenlabs_model.strip() not in ELEVENLABS_MODEL_CHOICES
+        ):
+            raise ValueError("Wybierz jeden z dostępnych modeli ElevenLabs.")
         model = payload.get("model", "")
         vision_model = payload.get("vision_model", "")
         for label, value in (("model", model), ("vision_model", vision_model)):
@@ -2022,7 +2079,8 @@ class CreatorApp:
         use_folder_tags = payload.get("use_folder_tags")
         if use_folder_tags is not None and not isinstance(use_folder_tags, bool):
             raise ValueError("use_folder_tags musi być wartością logiczną.")
-        if model or use_folder_tags is not None or tts_model is not None or tts_rpm is not None:
+        if (model or use_folder_tags is not None or tts_model is not None or tts_rpm is not None
+                or elevenlabs_model is not None):
             # Round-trip edit: only the changed values are touched, so comments and
             # the layout of the user's config.yaml survive the save.
             document = self._config_document_for_update()
@@ -2035,18 +2093,35 @@ class CreatorApp:
                     ai_options = _new_commented_map()
                 ai_options["use_folder_tags"] = use_folder_tags
                 document["ai"] = ai_options
-            if tts_model is not None or tts_rpm is not None:
+            if tts_model is not None or tts_rpm is not None or elevenlabs_model is not None:
                 tts_options = document.get("tts")
                 if not isinstance(tts_options, dict):
                     tts_options = _new_commented_map()
                 if tts_model is not None:
                     tts_options["model"] = tts_model.strip()
+                if elevenlabs_model is not None:
+                    tts_options["elevenlabs_model"] = elevenlabs_model.strip()
                 if tts_rpm is not None:
                     tts_options["max_requests_per_minute"] = float(tts_rpm)
                 document["tts"] = tts_options
             self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self._write_text_atomic(self.config_path, _dump_config_document(document))
         return self.settings()
+
+    def _update_env(self, updates: dict[str, str | None]) -> None:
+        """Write cloud TTS keys to the repository .env; never to config.yaml."""
+        path = self.repo_root / ".env"
+        if path.is_symlink():
+            raise ValueError(".env jest dowiązaniem symbolicznym; nie zapisuję przez nie kluczy.")
+        try:
+            existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+        except (OSError, UnicodeError) as exc:
+            raise ValueError(f"Nie można odczytać .env ({type(exc).__name__}).") from exc
+        self._write_text_atomic(path, _env_file_text(existing, updates))
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
 
     def _config_document_for_update(self) -> Any:
         """Load config.yaml for a round-trip edit, or a fresh copy of the example template.
@@ -2097,10 +2172,11 @@ class CreatorApp:
         if "ffmpeg" in folded or "ffprobe" in folded:
             return "Do zapisania filmu MP4 brakuje składnika renderującego. Sprawdź sekcję instalacji Kreatora w README."
         # Never echo credentials even if a third-party error includes request details.
-        candidates = [os.environ.get("GEMINI_API_KEY", "")]
+        candidates = [os.environ.get(name, "") for name in _SECRET_ENV_NAMES]
         try:
             from dotenv import dotenv_values
-            candidates.append(dotenv_values(self.repo_root / ".env").get("GEMINI_API_KEY", ""))
+            env_values = dotenv_values(self.repo_root / ".env")
+            candidates.extend(env_values.get(name, "") for name in _SECRET_ENV_NAMES)
         except (ImportError, OSError, UnicodeError):
             pass
         try:

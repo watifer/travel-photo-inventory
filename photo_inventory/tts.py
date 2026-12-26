@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import math
@@ -12,6 +13,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import wave
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -22,7 +25,22 @@ from .ai.client import AiError, call_with_retry, http_status_code
 from .ai.config import load_api_key
 
 PROMPT_VERSION = "v2"
-VOICE_PROVIDERS = ("gemini", "edge")
+CLOUD_PROVIDERS = ("google_cloud", "elevenlabs")
+VOICE_PROVIDERS = ("gemini", "edge", *CLOUD_PROVIDERS)
+GOOGLE_CLOUD_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9-]{1,40}$", flags=re.ASCII)
+ELEVENLABS_VOICE_RE = re.compile(r"^[A-Za-z0-9]{8,40}$", flags=re.ASCII)
+ELEVENLABS_MODEL_RE = re.compile(r"^[a-z0-9_.-]{3,60}$", flags=re.ASCII)
+DEFAULT_ELEVENLABS_MODEL = "eleven_v4_turbo"
+ELEVENLABS_MODEL_CHOICES = ("eleven_v4_turbo", "eleven_v4", "eleven_multilingual_v2", "eleven_flash_v2_5")
+GOOGLE_CLOUD_TTS_MODEL_TAG = "chirp3-hd"
+GOOGLE_CLOUD_TTS_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
+ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
+CLOUD_TTS_ATTEMPTS = 4
+CLOUD_TTS_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
+CLOUD_TTS_TIMEOUT_S = 60.0
+CLOUD_TTS_KEY_ENV = {"google_cloud": "GOOGLE_CLOUD_TTS_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}
+# Built-in cloud voices: they stay in every catalog, even when config.yaml lists its own voices.
+BUILTIN_CLOUD_VOICE_IDS = ("iapetus", "daw_czyta")
 EDGE_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Za-z]{2,4}-[A-Za-z0-9]{1,40}$", flags=re.ASCII)
 EDGE_TTS_ATTEMPTS = 4
 EDGE_TTS_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
@@ -45,6 +63,12 @@ VOICE_PRESETS = {
     # Free Microsoft Edge voices: no Gemini key, no 10 RPM / 100 RPD quota. Backup only.
     "marek": {"label": "Marek (Edge — backup bez limitu)", "provider": "edge", "voice_name": "pl-PL-MarekNeural", "style_prompt": ""},
     "zofia": {"label": "Zofia (Edge — backup bez limitu)", "provider": "edge", "voice_name": "pl-PL-ZofiaNeural", "style_prompt": ""},
+    # Google Cloud Chirp 3: HD (REST, klucz GOOGLE_CLOUD_TTS_API_KEY w .env).
+    "iapetus": {"label": "Iapetus (Google Cloud Chirp 3 HD)", "provider": "google_cloud",
+                "remote_voice": "pl-PL-Chirp3-HD-Iapetus", "language_code": "pl-PL", "style_prompt": ""},
+    # ElevenLabs (REST, klucz ELEVENLABS_API_KEY w .env).
+    "daw_czyta": {"label": "Daw czyta (ElevenLabs)", "provider": "elevenlabs",
+                  "remote_voice": "JsPXBLhsaFq5U0w7v2XG", "style_prompt": ""},
 }
 SPEED_PRESETS = {
     "slow": {"label": "Trochę wolniej", "factor": 0.90},
@@ -120,6 +144,7 @@ DEFAULT_TAIL_MARGIN_S = 1.50
 @dataclass(frozen=True)
 class TTSConfig:
     model: str = "gemini-2.5-flash-preview-tts"
+    elevenlabs_model: str = DEFAULT_ELEVENLABS_MODEL
     voices: dict[str, dict[str, str]] | None = None
     speeds: dict[str, dict[str, Any]] | None = None
     lead_in_s: float = 0.35
@@ -177,6 +202,22 @@ def _read_config_doc(config_path: str | os.PathLike[str] | None) -> dict[str, An
     return value if isinstance(value, dict) else {}
 
 
+def _parse_cloud_voice(key: str, provider: str, entry: Mapping[str, Any]) -> tuple[str, str]:
+    """Validate a Google Cloud or ElevenLabs voice; returns (remote_voice, language_code)."""
+    remote_voice = entry.get("remote_voice")
+    if provider == "google_cloud":
+        if not isinstance(remote_voice, str) or not GOOGLE_CLOUD_VOICE_RE.fullmatch(remote_voice):
+            raise TTSError(f"`tts.voices.{key}.remote_voice` musi być nazwą głosu Google Cloud, np. pl-PL-Chirp3-HD-Iapetus.")
+        derived = "-".join(remote_voice.split("-")[:2])
+        language_code = entry.get("language_code", derived)
+        if language_code != derived:
+            raise TTSError(f"`tts.voices.{key}.language_code` musi być zgodne z głosem ({derived}).")
+        return remote_voice, derived
+    if not isinstance(remote_voice, str) or not ELEVENLABS_VOICE_RE.fullmatch(remote_voice):
+        raise TTSError(f"`tts.voices.{key}.remote_voice` musi być identyfikatorem głosu ElevenLabs.")
+    return remote_voice, ""
+
+
 def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSConfig:
     raw = _read_config_doc(config_path).get("tts", {})
     if not isinstance(raw, dict):
@@ -185,6 +226,12 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
     voice_raw = raw.get("voices", VOICE_PRESETS)
     if not isinstance(voice_raw, dict) or not voice_raw:
         raise TTSError("`tts.voices` musi być niepustym mapowaniem głosów.")
+    if "voices" in raw:
+        # Built-in cloud voices are appended unless config.yaml defines the same ID.
+        voice_raw = {
+            **voice_raw,
+            **{key: VOICE_PRESETS[key] for key in BUILTIN_CLOUD_VOICE_IDS if key not in voice_raw},
+        }
     for key, entry in voice_raw.items():
         if not isinstance(key, str) or not VOICE_ID_RE.fullmatch(key):
             raise TTSError(
@@ -195,15 +242,21 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
             raise TTSError(f"`tts.voices.{key}` musi zawierać etykietę i gemini_voice.")
         provider = entry.get("provider", "gemini")
         if not isinstance(provider, str) or provider not in VOICE_PROVIDERS:
-            raise TTSError(f"`tts.voices.{key}.provider` musi mieć wartość gemini albo edge.")
+            raise TTSError(f"`tts.voices.{key}.provider` musi mieć wartość gemini, edge, google_cloud albo elevenlabs.")
         label = entry.get("label")
         if not isinstance(label, str) or not label.strip():
             raise TTSError(f"Nieprawidłowa konfiguracja głosu `tts.voices.{key}`.")
+        remote_voice = ""
+        language_code = ""
         if provider == "edge":
             voice_name = entry.get("voice_name")
             if not isinstance(voice_name, str) or not EDGE_VOICE_RE.fullmatch(voice_name):
                 raise TTSError(f"`tts.voices.{key}.voice_name` musi być nazwą głosu Edge, np. pl-PL-MarekNeural.")
             gemini_voice = ""
+        elif provider in CLOUD_PROVIDERS:
+            voice_name = ""
+            gemini_voice = ""
+            remote_voice, language_code = _parse_cloud_voice(key, provider, entry)
         else:
             voice_name = ""
             gemini_voice = entry.get("gemini_voice")
@@ -223,6 +276,8 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
             "provider": provider,
             "gemini_voice": gemini_voice,
             "voice_name": voice_name,
+            "remote_voice": remote_voice,
+            "language_code": language_code,
             "style_prompt": style_prompt,
         }
     speeds: dict[str, dict[str, Any]] = {}
@@ -250,6 +305,9 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
             raise TTSError(f"`tts.{name}` musi być liczbą całkowitą z zakresu {low}–{high}.")
         return value
 
+    elevenlabs_model = raw.get("elevenlabs_model", DEFAULT_ELEVENLABS_MODEL)
+    if not isinstance(elevenlabs_model, str) or not ELEVENLABS_MODEL_RE.fullmatch(elevenlabs_model.strip()):
+        raise TTSError("`tts.elevenlabs_model` musi być nazwą modelu ElevenLabs, np. eleven_v4_turbo.")
     model = raw.get("model", "gemini-2.5-flash-preview-tts")
     if not isinstance(model, str) or not model.strip() or len(model) > 160:
         raise TTSError("`tts.model` musi być nazwą modelu Gemini TTS.")
@@ -270,6 +328,7 @@ def load_tts_config(config_path: str | os.PathLike[str] | None = None) -> TTSCon
     )
     return TTSConfig(
         model=model.strip(),
+        elevenlabs_model=elevenlabs_model.strip(),
         voices=voices, speeds=speeds,
         lead_in_s=number("lead_in_s", 0.35, 0.0, 60.0),
         tail_margin_s=number("tail_margin_s", DEFAULT_TAIL_MARGIN_S, 0.0, 60.0),
@@ -324,9 +383,27 @@ def voice_provider(voice: Mapping[str, Any]) -> str:
     return str(voice.get("provider", "gemini"))
 
 
-def voice_cache_key(model: str, voice: Mapping[str, Any], text: str) -> str:
-    """Cache key per voice. Gemini keys are unchanged; Edge keys ignore the Gemini model and style."""
+def voice_cache_key(
+    model: str, voice: Mapping[str, Any], text: str, *, elevenlabs_model: str = DEFAULT_ELEVENLABS_MODEL,
+) -> str:
+    """Cache key per voice. Gemini keys are unchanged; Edge keys ignore the Gemini model and style.
+
+    Cloud keys include the provider, remote voice and model (`chirp3-hd` or the ElevenLabs model), so
+    switching ElevenLabs models never reuses an older take.
+    """
     normalized = normalize_text(text)
+    if voice_provider(voice) in CLOUD_PROVIDERS:
+        provider = voice_provider(voice)
+        payload = {
+            "provider": provider,
+            "remote_voice": voice["remote_voice"],
+            "language_code": voice.get("language_code", ""),
+            "model": elevenlabs_model if provider == "elevenlabs" else GOOGLE_CLOUD_TTS_MODEL_TAG,
+            "text": normalized,
+            "prompt_version": PROMPT_VERSION,
+        }
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     if voice_provider(voice) == "edge":
         payload = {
             "provider": "edge",
@@ -447,7 +524,7 @@ def preflight_tts_clip(
     normalized = normalize_text(text)
     factor = float(speeds[speed]["factor"])
     style_prompt = voices[voice_id].get("style_prompt", "")
-    key = voice_cache_key(active.model, voices[voice_id], normalized)
+    key = voice_cache_key(active.model, voices[voice_id], normalized, elevenlabs_model=active.elevenlabs_model)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     base_ok = _valid_wav(base)
@@ -458,14 +535,17 @@ def preflight_tts_clip(
     executable = ffmpeg_path or shutil.which("ffmpeg")
     if requires_ffmpeg and not executable:
         raise TTSError("Do przygotowania tempa lektora potrzebny jest FFmpeg (`ffmpeg` w PATH). Zainstaluj FFmpeg i spróbuj ponownie.")
-    is_edge = voice_provider(voices[voice_id]) == "edge"
-    requires_api = not base_ok and not is_edge
+    provider = voice_provider(voices[voice_id])
+    requires_api = not base_ok and provider != "edge"
     api_key = None
     if requires_api and backend is None:
-        try:
-            api_key = api_key_loader()
-        except (AiError, OSError, ValueError) as exc:
-            raise TTSError(f"Brak klucza Gemini do wygenerowania lektora: {exc}") from exc
+        if provider == "gemini":
+            try:
+                api_key = api_key_loader()
+            except (AiError, OSError, ValueError) as exc:
+                raise TTSError(f"Brak klucza Gemini do wygenerowania lektora: {exc}") from exc
+        else:
+            api_key = load_cloud_api_key(provider)
     return TTSPreflight(key, base, final, False, base_ok, requires_api, requires_ffmpeg, executable, api_key)
 
 
@@ -829,6 +909,203 @@ class EdgeTTSBackend:
         )
 
 
+def _secret_value(name: str) -> str:
+    """Read a secret from the repository .env, falling back to the process environment."""
+    from .ai.config import repository_root
+    value = ""
+    dotenv_path = repository_root() / ".env"
+    if dotenv_path.is_file():
+        try:
+            from dotenv import dotenv_values
+        except ImportError as exc:
+            raise TTSError('Brakuje python-dotenv. Zainstaluj dodatki AI: python -m pip install -e ".[ai]".') from exc
+        try:
+            value = str(dotenv_values(dotenv_path).get(name) or "").strip()
+        except (OSError, UnicodeError) as exc:
+            raise TTSError(f"Nie można odczytać pliku .env ({type(exc).__name__}).") from exc
+    return value or os.environ.get(name, "").strip()
+
+
+def load_cloud_api_key(provider: str) -> str:
+    """Return the cloud TTS key or a Polish message that points to the Settings window."""
+    name = CLOUD_TTS_KEY_ENV[provider]
+    value = _secret_value(name)
+    if not value:
+        label = "Google Cloud TTS" if provider == "google_cloud" else "ElevenLabs"
+        raise TTSError(
+            f"Brak klucza {label} do wygenerowania lektora. Wpisz klucz w ⚙ Ustawieniach i spróbuj ponownie."
+        )
+    return value
+
+
+def cloud_api_key_status(provider: str) -> dict[str, Any]:
+    """Masked status for the Settings window; the full key never leaves this function."""
+    try:
+        value = _secret_value(CLOUD_TTS_KEY_ENV[provider])
+    except TTSError:
+        return {"set": False, "masked": None}
+    if not value:
+        return {"set": False, "masked": None}
+    return {"set": True, "masked": "••••" + value[-4:]}
+
+
+def _cloud_http_message(provider: str, status: int) -> str:
+    if provider == "google_cloud":
+        if status in (401, 403):
+            return (f"Google Cloud TTS odrzucił klucz albo brak uprawnień (HTTP {status}). Sprawdź klucz w ⚙ Ustawieniach "
+                    "i czy w projekcie włączono Cloud Text-to-Speech API.")
+        if status == 429:
+            return "Google Cloud TTS chwilowo ogranicza zapytania (HTTP 429). Odczekaj chwilę i spróbuj ponownie."
+        if status == 400:
+            return "Google Cloud TTS odrzucił żądanie (HTTP 400). Sprawdź nazwę głosu i tekst lektora."
+        return f"Google Cloud TTS nie wygenerował lektora (HTTP {status})."
+    if status in (401, 403):
+        return (f"ElevenLabs odrzucił klucz albo brak uprawnienia Text to Speech (HTTP {status}). "
+                "Sprawdź klucz w ⚙ Ustawieniach.")
+    if status == 402:
+        return "Wyczerpano limit znaków ElevenLabs (HTTP 402). Sprawdź plan albo poczekaj na odnowienie limitu."
+    if status == 429:
+        return ("ElevenLabs chwilowo ogranicza zapytania (HTTP 429). Zmniejsz liczbę równoległych wątków "
+                "lektora albo spróbuj ponownie za chwilę.")
+    return f"ElevenLabs nie wygenerował lektora (HTTP {status})."
+
+
+def _post_for_audio(
+    url: str, *, headers: dict[str, str], payload: dict[str, Any], provider: str,
+    opener: Callable[..., Any], sleep: Callable[[float], None], timeout_s: float,
+    progress_callback: Callable[[str], None] | None,
+) -> bytes:
+    """POST JSON and return the response body. Retries 429/5xx and network errors with backoff.
+
+    Errors never include the URL, headers or response body, so the API key cannot leak into messages.
+    """
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    name = "Google Cloud TTS" if provider == "google_cloud" else "ElevenLabs"
+    for attempt in range(1, CLOUD_TTS_ATTEMPTS + 1):
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        retry_reason = ""
+        try:
+            with opener(request, timeout=timeout_s) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            if status not in (429, 500, 502, 503, 504) or attempt == CLOUD_TTS_ATTEMPTS:
+                raise TTSError(_cloud_http_message(provider, status)) from None
+            retry_reason = f"HTTP {status}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == CLOUD_TTS_ATTEMPTS:
+                raise TTSError(f"{name} nie odpowiedział po {CLOUD_TTS_ATTEMPTS} próbach. Spróbuj ponownie za chwilę.") from None
+            retry_reason = "błąd połączenia"
+        delay = CLOUD_TTS_RETRY_DELAYS_S[min(attempt - 1, len(CLOUD_TTS_RETRY_DELAYS_S) - 1)]
+        if progress_callback is not None:
+            progress_callback(f"{name}: {retry_reason} — ponawiam ({attempt}/{CLOUD_TTS_ATTEMPTS - 1})…")
+        sleep(delay)
+    raise TTSError(f"{name} nie wygenerował lektora.")
+
+
+class GoogleCloudTtsBackend:
+    """Google Cloud Text-to-Speech REST API with Chirp 3: HD voices. Returns WAV bytes.
+
+    `gemini_voice` carries the Google voice name (like the Edge backend does); `model` and
+    `style_prompt` are ignored because Chirp 3 has neither.
+    """
+
+    def __init__(
+        self, api_key: str, *, sample_rate: int = DEFAULT_SAMPLE_RATE, timeout_s: float = CLOUD_TTS_TIMEOUT_S,
+        sleep: Callable[[float], None] = time.sleep, opener: Callable[..., Any] | None = None,
+        progress_callback: Callable[[str], None] | None = None,
+    ):
+        if not api_key:
+            raise TTSError("Brak klucza Google Cloud TTS do wygenerowania lektora.")
+        self._api_key = api_key
+        self.sample_rate = sample_rate
+        self.timeout_s = timeout_s
+        self._sleep = sleep
+        self._opener = opener or urllib.request.urlopen
+        self.progress_callback = progress_callback
+
+    def generate_audio(
+        self, *, model: str, gemini_voice: str, text: str, style_prompt: str = "",
+    ) -> tuple[bytes, str]:
+        voice = gemini_voice
+        if not isinstance(voice, str) or not GOOGLE_CLOUD_VOICE_RE.fullmatch(voice):
+            raise TTSError("Nieprawidłowa nazwa głosu Google Cloud TTS.")
+        payload = {
+            "input": {"text": text},
+            "voice": {"languageCode": "-".join(voice.split("-")[:2]), "name": voice},
+            "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": self.sample_rate},
+        }
+        raw = _post_for_audio(
+            GOOGLE_CLOUD_TTS_URL,
+            headers={"X-Goog-Api-Key": self._api_key, "Content-Type": "application/json; charset=utf-8"},
+            payload=payload, provider="google_cloud", opener=self._opener, sleep=self._sleep,
+            timeout_s=self.timeout_s, progress_callback=self.progress_callback,
+        )
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            raise TTSError("Google Cloud TTS zwrócił nieczytelną odpowiedź.") from None
+        content = document.get("audioContent") if isinstance(document, dict) else None
+        if not isinstance(content, str) or not content:
+            raise TTSError("Google Cloud TTS nie zwrócił dźwięku dla tego tekstu.")
+        try:
+            audio = base64.b64decode(content, validate=True)
+        except ValueError:
+            raise TTSError("Google Cloud TTS zwrócił uszkodzone dane audio.") from None
+        if audio[:4] == b"RIFF":
+            return audio, "audio/wav"
+        return audio, f"audio/L16;rate={self.sample_rate}"
+
+
+class ElevenLabsTtsBackend:
+    """ElevenLabs text-to-speech REST API. Requests mp3_44100_128 (works on Free and Starter plans)
+    and converts it to WAV with FFmpeg. `model` is the ElevenLabs model id; `gemini_voice` is the voice id."""
+
+    def __init__(
+        self, api_key: str, *, ffmpeg_path: str | None = None, sample_rate: int = DEFAULT_SAMPLE_RATE,
+        timeout_s: float = CLOUD_TTS_TIMEOUT_S, sleep: Callable[[float], None] = time.sleep,
+        opener: Callable[..., Any] | None = None, progress_callback: Callable[[str], None] | None = None,
+    ):
+        if not api_key:
+            raise TTSError("Brak klucza ElevenLabs do wygenerowania lektora.")
+        self._api_key = api_key
+        self.ffmpeg_path = ffmpeg_path
+        self.sample_rate = sample_rate
+        self.timeout_s = timeout_s
+        self._sleep = sleep
+        self._opener = opener or urllib.request.urlopen
+        self.progress_callback = progress_callback
+
+    def generate_audio(
+        self, *, model: str, gemini_voice: str, text: str, style_prompt: str = "",
+    ) -> tuple[bytes, str]:
+        voice_id = gemini_voice
+        if not isinstance(voice_id, str) or not ELEVENLABS_VOICE_RE.fullmatch(voice_id):
+            raise TTSError("Nieprawidłowy identyfikator głosu ElevenLabs.")
+        model_id = model if isinstance(model, str) and ELEVENLABS_MODEL_RE.fullmatch(model) else DEFAULT_ELEVENLABS_MODEL
+        ffmpeg = self.ffmpeg_path or shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise TTSError("Lektor ElevenLabs wymaga FFmpeg (`ffmpeg` w PATH) do zamiany dźwięku na WAV. Zainstaluj FFmpeg i spróbuj ponownie.")
+        mp3 = _post_for_audio(
+            ELEVENLABS_TTS_URL.format(voice_id=voice_id),
+            headers={"xi-api-key": self._api_key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+            payload={"text": text, "model_id": model_id}, provider="elevenlabs", opener=self._opener,
+            sleep=self._sleep, timeout_s=self.timeout_s, progress_callback=self.progress_callback,
+        )
+        if not mp3:
+            raise TTSError("ElevenLabs nie zwrócił dźwięku dla tego tekstu.")
+        return _mp3_to_wav(mp3, ffmpeg=ffmpeg, sample_rate=self.sample_rate), "audio/wav"
+
+
+def cloud_tts_backend(
+    provider: str, api_key: str, *, ffmpeg_path: str | None = None,
+    progress_callback: Callable[[str], None] | None = None,
+) -> Any:
+    if provider == "google_cloud":
+        return GoogleCloudTtsBackend(api_key, progress_callback=progress_callback)
+    return ElevenLabsTtsBackend(api_key, ffmpeg_path=ffmpeg_path, progress_callback=progress_callback)
+
+
 def prepare_tts_clip(
     text: str,
     *,
@@ -857,7 +1134,7 @@ def prepare_tts_clip(
         raise TTSError("Nieprawidłowy wybór głosu lub tempa lektora.")
     factor = float(speeds[speed]["factor"])
     style_prompt = voices[voice_id].get("style_prompt", "")
-    key = voice_cache_key(active.model, voices[voice_id], normalized)
+    key = voice_cache_key(active.model, voices[voice_id], normalized, elevenlabs_model=active.elevenlabs_model)
     cache = Path(cache_dir)
     base, final = _cache_paths(cache, key, factor)
     with _key_lock(f"{cache.resolve()}:{key}"):
@@ -875,11 +1152,27 @@ def prepare_tts_clip(
                 progress_callback("Generuję nowy klip lektora…")
             api_key = preflight.api_key
             active_backend = backend
-            is_edge = voice_provider(voices[voice_id]) == "edge"
-            backend_voice = voices[voice_id]["voice_name"] if is_edge else voices[voice_id]["gemini_voice"]
+            provider = voice_provider(voices[voice_id])
+            is_edge = provider == "edge"
+            is_cloud = provider in CLOUD_PROVIDERS
+            if is_edge:
+                backend_voice = voices[voice_id]["voice_name"]
+            elif is_cloud:
+                backend_voice = voices[voice_id]["remote_voice"]
+            else:
+                backend_voice = voices[voice_id]["gemini_voice"]
+            # ElevenLabs takes its own model id; Gemini and Google Cloud keep their model tag.
+            backend_model = active.elevenlabs_model if provider == "elevenlabs" else active.model
             if active_backend is None and is_edge:
                 active_backend = EdgeTTSBackend(
                     ffmpeg_path=ffmpeg_path or preflight.ffmpeg_path,
+                    progress_callback=progress_callback,
+                )
+            if active_backend is None and is_cloud:
+                if not api_key:
+                    api_key = load_cloud_api_key(provider)
+                active_backend = cloud_tts_backend(
+                    provider, api_key, ffmpeg_path=ffmpeg_path or preflight.ffmpeg_path,
                     progress_callback=progress_callback,
                 )
             if active_backend is None:
@@ -897,12 +1190,13 @@ def prepare_tts_clip(
                     rate_limiter=rate_limiter or _DEFAULT_TTS_RATE_LIMITER,
                     max_requests_per_minute=active.max_requests_per_minute,
                 )
-            if not is_edge and (backend is None or rate_limiter is not None):
+            # The shared RPM limit is a Gemini quota; Edge and cloud providers have their own limits.
+            if provider == "gemini" and (backend is None or rate_limiter is not None):
                 (rate_limiter or _DEFAULT_TTS_RATE_LIMITER).wait(active.max_requests_per_minute)
             try:
                 audio_bytes, mime_type = active_backend.generate_audio(
-                    model=active.model, gemini_voice=backend_voice,
-                    text=normalized, style_prompt="" if is_edge else style_prompt,
+                    model=backend_model, gemini_voice=backend_voice,
+                    text=normalized, style_prompt=style_prompt if provider == "gemini" else "",
                 )
             except TTSError:
                 raise
