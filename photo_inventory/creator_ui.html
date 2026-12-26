@@ -993,6 +993,18 @@
       .render-test-item { display: grid; gap: 6px; }
       .render-test-video { width: 360px; max-width: 100%; }
       .scene-min-hint { display: block; }
+          .loc-panel summary { cursor: pointer; font-weight: 600; }
+      .loc-list { display: grid; gap: 8px; margin-top: 8px; }
+      .loc-row { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line, #d9d2c5); border-radius: 8px; }
+      .loc-row.is-off { opacity: 0.5; }
+      .loc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .loc-meta { font-size: 12px; color: var(--muted, #6b6558); }
+      .loc-badge { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
+      .loc-name { width: 100%; }
+      .loc-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+      .loc-pill { border: 1px solid var(--line, #d9d2c5); background: #fff; border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
+      .loc-pill.current { font-weight: 600; border-color: #6b8fb0; }
+      .loc-pill:disabled { opacity: 0.6; cursor: default; }
     </style>
   </head>
   <body>
@@ -1100,6 +1112,10 @@
                 /><button class="btn secondary" id="pickMusic">Wybierz…</button>
               </div>
             </div>
+          </div>
+          <div class="field" id="gpsPrivacyField">
+            <label class="video-option-label"><input id="useGpsLocations" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
+            <div class="muted">Wysyła wyłącznie współrzędne przystanków do OpenStreetMap / Google Maps. Zdjęcia nigdy nie opuszczają komputera.</div>
           </div>
           <div class="grid">
             <div class="field">
@@ -1344,6 +1360,21 @@
             </button>
           </div>
           <div class="status" id="createStatus"></div>
+          <div class="card loc-panel hidden" id="locationsPanel" style="box-shadow: none; margin-top: 12px">
+            <details id="locationsDetails">
+              <summary>Rozpoznane miejsca (GPS)</summary>
+              <div class="row scan-summary-row">
+                <div class="muted" id="locationsSummary"></div>
+                <button class="btn secondary" id="locationsScanBtn" type="button">↻ Rozpoznaj / odśwież miejsca z GPS</button>
+              </div>
+              <div class="help" id="locationsKeyHint"></div>
+              <div class="help" id="locationsToggleHint"></div>
+              <div id="locationsWarnings"></div>
+              <div class="status" id="locationsStatus" aria-live="polite"></div>
+              <div id="locationsList" class="loc-list"></div>
+              <div class="help" id="locationsTransit"></div>
+            </details>
+          </div>
         </section>
       </div>
       <section class="card hidden" id="workspace">
@@ -1634,6 +1665,18 @@
           />
           <div class="muted" id="elevenlabsKeyStatus"></div>
           <button class="btn ghost" id="clearElevenlabsKey" type="button">Usuń zapisany klucz ElevenLabs</button>
+        </div>
+        <div class="field">
+          <label for="googleMapsKey">Klucz Google Maps (Places API New)</label
+          ><input
+            id="googleMapsKey"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Wklej klucz, aby zapisać lub zmienić"
+          />
+          <div class="muted" id="googleMapsKeyStatus"></div>
+          <button class="btn ghost" id="clearGoogleMapsKey" type="button">Usuń zapisany klucz Google Maps</button>
+          <div class="help">Opcjonalny klucz Google Places API (New) — dokładniejsze nazwy atrakcji, hoteli i plaż z GPS. Bez klucza działa darmowy OpenStreetMap.</div>
         </div>
         <div class="field">
           <label for="elevenlabsModel">Model ElevenLabs</label>
@@ -2624,6 +2667,7 @@
           music_volume: normalizeMusicVolume($("musicVolume").value),
           ...((allPhotos.some((media) => media.media_type === "video") || aiVideoOptionTouched) ? { ai_include_videos: $("aiIncludeVideos").checked } : {}),
           narration_mode: $("narrationMode").value,
+          use_gps_locations: $("useGpsLocations").checked,
           voice_id: $("voiceId").value,
           voice_speed: $("voiceSpeed").value,
         };
@@ -2651,6 +2695,8 @@
         $("renderIncludeCredits").checked = s.include_credits !== false;
         $("renderIncludeOutro").checked = s.include_outro !== false;
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
+        $("useGpsLocations").checked = s.use_gps_locations !== false;
+        loadLocationsPanel().catch(() => {});
         $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
         aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
@@ -3329,6 +3375,8 @@
           } while (job.status !== "done" && job.status !== "error");
           if (job.status === "error") throw new Error(job.error || job.message || "Nie udało się odświeżyć folderu.");
           await refreshProject();
+          await loadLocationsPanel().catch(() => {});
+          if (job.result?.locations?.status === "error") toast(job.result.locations.message);
           if (typeof onRefreshed === "function") await onRefreshed();
           else if (!$("photoPicker").classList.contains("hidden") && typeof refreshPhotoPickerAfterRescan === "function") {
             await refreshPhotoPickerAfterRescan();
@@ -5954,6 +6002,7 @@
           $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
           $("googleTtsKeyStatus").textContent = cloudKeyStatusText(s.google_cloud_key, "Google Cloud");
           $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(s.elevenlabs_key, "ElevenLabs");
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(s.google_maps_key);
           $("elevenlabsModel").value = s.elevenlabs_model || "eleven_v4_turbo";
           populateTtsModelChoices($("ttsModel").value);
           $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
@@ -6001,6 +6050,15 @@
       };
       $("clearGoogleTtsKey").onclick = () => clearCloudKey("google_cloud", "googleTtsKeyStatus", "Google Cloud");
       $("clearElevenlabsKey").onclick = () => clearCloudKey("elevenlabs", "elevenlabsKeyStatus", "ElevenLabs");
+      $("clearGoogleMapsKey").onclick = async () => {
+        try {
+          const s = await api("/api/settings", { clear_provider_key: "google_maps" });
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(s.google_maps_key);
+          toast("Zapisany klucz Google Maps usunięty");
+        } catch (e) {
+          toast(e.message);
+        }
+      };
       $("fetchModels").onclick = async () => {
         try {
           const keepMain = $("mainModel").value,
@@ -6038,12 +6096,15 @@
             tts_max_requests_per_minute: ttsRpm,
             google_cloud_api_key: $("googleTtsKey").value,
             elevenlabs_api_key: $("elevenlabsKey").value,
+            google_maps_api_key: $("googleMapsKey").value,
             elevenlabs_model: $("elevenlabsModel").value,
             use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";
           $("googleTtsKey").value = "";
           $("elevenlabsKey").value = "";
+          $("googleMapsKey").value = "";
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(r.google_maps_key);
           $("googleTtsKeyStatus").textContent = cloudKeyStatusText(r.google_cloud_key, "Google Cloud");
           $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(r.elevenlabs_key, "ElevenLabs");
           $("keyStatus").textContent = r.key.masked
@@ -6053,6 +6114,156 @@
           toast("Zapisano ustawienia");
         } catch (e) {
           $("settingsStatus").textContent = e.message;
+        }
+      };
+      // --- Rozpoznane miejsca (GPS): panel w kroku 1 -------------------------------------
+      const LOC_PROVIDER_LABELS = { "google+osm": "Google + OSM", google: "Google Places", osm: "OpenStreetMap", cache: "Cache" };
+      let locationsContext = { use_gps_locations: true, google_maps_key: { set: false } };
+      function mapsKeyStatusText(info) {
+        return info && info.set ? "Zapisany (" + info.masked + ")" : "Nieustawiony";
+      }
+      function locElement(tag, className = "", text = undefined) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+      function locationStamp(iso) {
+        const date = new Date(iso); // naive ISO strings are local time, as written by the scanner
+        if (!iso || Number.isNaN(date.getTime())) return "bez czasu";
+        const pad = (n) => String(n).padStart(2, "0");
+        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)} · ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+      }
+      function locationsUrl(suffix = "") {
+        return `/api/projects/${encodeURIComponent(project.project_id)}/locations${suffix}`;
+      }
+      function setLocationsStatus(text) {
+        $("locationsStatus").textContent = text || "";
+      }
+      async function loadLocationsPanel() {
+        if (!project || !project.project_id) return;
+        const data = await api(locationsUrl(), null, "GET");
+        locationsContext = { use_gps_locations: data.use_gps_locations !== false, google_maps_key: data.google_maps_key || { set: false } };
+        $("locationsPanel").classList.remove("hidden");
+        renderLocationsPanel(data.locations);
+      }
+      function renderLocationsPanel(doc) {
+        const list = $("locationsList");
+        list.replaceChildren();
+        const stops = doc && Array.isArray(doc.stops) ? doc.stops : [];
+        const transit = doc && Array.isArray(doc.in_transit) ? doc.in_transit : [];
+        const withoutGps = doc && Array.isArray(doc.items_without_gps) ? doc.items_without_gps.length : 0;
+        const provider = doc ? LOC_PROVIDER_LABELS[doc.provider_summary] || "—" : "—";
+        $("locationsSummary").textContent = doc
+          ? `${stops.length} przystanków · źródło: ${provider} · bez GPS: ${withoutGps} · w trasie: ${transit.length}`
+          : "Nie rozpoznano jeszcze miejsc z GPS.";
+        $("locationsKeyHint").textContent = locationsContext.google_maps_key.set
+          ? "Nazwy z Google Places (klucz ustawiony w ⚙ Ustawieniach)."
+          : "Bez klucza Google Maps używany jest OpenStreetMap — klucz w ⚙ Ustawieniach daje dokładniejsze nazwy.";
+        $("locationsToggleHint").textContent = locationsContext.use_gps_locations
+          ? ""
+          : "Rozpoznawanie GPS jest wyłączone w kroku 1. Zapisane dane zostały zachowane.";
+        const warnings = $("locationsWarnings");
+        warnings.replaceChildren(...((doc && doc.warnings) || []).map((text) => locElement("div", "help", "⚠ " + text)));
+        $("locationsTransit").textContent = transit.length
+          ? "W trasie (bez nazwy miejsca): " + transit.map((item) => item.region || item.item).join("; ")
+          : "";
+        if (!doc || (!stops.length && !transit.length)) {
+          list.append(locElement("div", "muted", doc ? "Brak danych GPS w zdjęciach tego projektu." : "Kliknij „Rozpoznaj / odśwież miejsca z GPS”, aby zobaczyć przystanki."));
+          return;
+        }
+        for (const stop of stops) list.append(renderStopRow(stop));
+      }
+      function renderStopRow(stop) {
+        const currentName = stop.custom_label || stop.place_label || "";
+        const row = locElement("div", "loc-row" + (stop.disabled ? " is-off" : ""));
+        const head = locElement("div", "loc-head");
+        const check = document.createElement("input");
+        check.type = "checkbox";
+        check.checked = !stop.disabled;
+        check.setAttribute("aria-label", "Uwzględnij przystanek w filmie");
+        check.onchange = () => patchLocation({ stop_id: stop.stop_id, disabled: !check.checked });
+        const media = `${stop.photo_count || 0} zdj.` + (stop.video_count ? ` · ${stop.video_count} wideo` : "");
+        head.append(check, locElement("span", "loc-meta", `${locationStamp(stop.start_time)} · ${media}`));
+        if (typeof stop.altitude_m === "number" && stop.altitude_m >= 250) {
+          head.append(locElement("span", "loc-badge", `${stop.altitude_m} m n.p.m.`));
+        }
+        row.append(head);
+
+        const name = document.createElement("input");
+        name.type = "text";
+        name.className = "loc-name";
+        name.maxLength = 120;
+        name.value = currentName;
+        name.placeholder = stop.region || "Dodaj nazwę miejsca";
+        name.setAttribute("aria-label", "Nazwa miejsca");
+        name.onchange = () => {
+          if (name.value.trim() !== currentName) patchLocation({ stop_id: stop.stop_id, custom_label: name.value });
+        };
+        row.append(name);
+
+        const candidates = (Array.isArray(stop.candidates) ? stop.candidates : []).filter((c) => c && c.place_label).slice(0, 5);
+        if (candidates.length > 1 || (candidates.length === 1 && candidates[0].place_label !== currentName)) {
+          const pills = locElement("div", "loc-pills");
+          for (const candidate of candidates) {
+            const pill = locElement("button", "loc-pill" + (candidate.place_label === currentName ? " current" : ""), candidate.place_label);
+            pill.type = "button";
+            const distance = Number.isFinite(candidate.distance_m) ? ` · ${candidate.distance_m} m` : "";
+            pill.title = `${candidate.category || "Miejsce"}${distance}`;
+            pill.onclick = () => patchLocation({ stop_id: stop.stop_id, custom_label: candidate.place_label });
+            pills.append(pill);
+          }
+          row.append(pills);
+        }
+
+        const subtitle = [stop.category, stop.region].filter(Boolean).join(" · ");
+        if (subtitle) row.append(locElement("div", "loc-meta", subtitle));
+        return row;
+      }
+      async function patchLocation(body) {
+        if (!project) return;
+        try {
+          const doc = await api(locationsUrl(), body, "PATCH");
+          renderLocationsPanel(doc);
+          setLocationsStatus("Zapisano zmiany miejsc.");
+        } catch (e) {
+          setLocationsStatus(e.message || "Nie udało się zapisać zmian miejsc.");
+          await loadLocationsPanel().catch(() => {});
+        }
+      }
+      $("locationsScanBtn").onclick = async () => {
+        if (!project || $("locationsScanBtn").disabled) return;
+        const button = $("locationsScanBtn");
+        button.disabled = true;
+        try {
+          const started = await api(locationsUrl("/scan"), {});
+          if (started.skipped) {
+            setLocationsStatus(started.message);
+            button.disabled = false;
+            return;
+          }
+          project.busy = true;
+          project.busy_message = "Rozpoznaję miejsca z GPS…";
+          syncActions();
+          setLocationsStatus("Rozpoznaję miejsca z GPS… przystanki są zapisywane po kolei, więc dla większej liczby miejsc może to potrwać chwilę.");
+          pollJob(started.job_id, async (job) => {
+            if (job.status !== "done" && job.status !== "error") {
+              setLocationsStatus(job.message || "Rozpoznaję miejsca z GPS…");
+              return;
+            }
+            const result = job.result || {};
+            const message = job.status === "error" ? job.message : (result.message || job.message || "Gotowe.");
+            setLocationsStatus(message);
+            if (result.status === "error") toast(result.message);
+            project.busy = false;
+            project.busy_message = "";
+            syncActions();
+            button.disabled = false;
+            await loadLocationsPanel().catch(() => {});
+          }, { unlockProjectOnFailure: true });
+        } catch (e) {
+          button.disabled = false;
+          setLocationsStatus(e.message || "Nie udało się uruchomić rozpoznawania GPS.");
         }
       };
       $("landing").classList.remove("hidden");

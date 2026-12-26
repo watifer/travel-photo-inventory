@@ -35,6 +35,7 @@ from .video_comments import normalize_comments
 from . import merge as _merge
 from .creator_alternatives import rank_alternatives
 from .project_scan import _atomic_write_json, _contains_private_location_data, safe_project_id
+from . import locations as _locations
 
 RENDER_PROFILES = ("draft", "final")
 RENDER_TEST_DIR = "test_renders"
@@ -470,7 +471,8 @@ def _clean_state(
         if sum(len(key) + len(value) for key, value in normalized_mapping.items()) > 16000:
             raise ValueError("Mapa odpowiedzi na pytania jest za długa.")
         previous["answers_by_question"] = normalized_mapping
-    for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos", "ai_manual_edit_since_ai"):
+    for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos", "ai_manual_edit_since_ai",
+                "use_gps_locations"):
         if key in state:
             if not isinstance(state[key], bool):
                 raise ValueError(f"Pole {key} musi być włączone albo wyłączone.")
@@ -546,12 +548,64 @@ def _ruamel_yaml() -> Any:
     return yaml_rt
 
 
+_PROVIDER_LABELS = {"google+osm": "Google + OSM", "google": "Google Places", "osm": "OpenStreetMap", "cache": "Cache"}
+
+
+def _masked_maps_key(key: str) -> str:
+    """Shows only the public prefix and the last 4 characters, e.g. 'AIza…1234'."""
+    return f"{key[:4]}…{key[-4:]}" if len(key) >= 12 else "••••" + key[-4:]
+
+
+def _clean_custom_label(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str) or len(value) > 300:
+        raise ValueError("Nazwa miejsca jest nieprawidłowa.")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("Nazwa miejsca nie może zawierać znaków sterujących.")
+    cleaned = " ".join(value.split())
+    if len(cleaned) > 120:
+        raise ValueError("Nazwa miejsca może mieć najwyżej 120 znaków.")
+    return cleaned
+
+
+def _locations_completion_message(result: Any) -> str:
+    if not isinstance(result, dict):
+        return "Gotowe."
+    if result.get("status") == "ok":
+        label = _PROVIDER_LABELS.get(str(result.get("provider_summary")), "brak")
+        return f"Rozpoznano miejsca z GPS: {result.get('stops', 0)} przystanków (źródło: {label})."
+    if result.get("status") == "off":
+        return str(result.get("message") or "Gotowe.")
+    return str(result.get("message") or "Gotowe.")
+
+
+class _ProgressPlaceResolver(_locations.PlaceResolver):
+    """PlaceResolver that reports one step per stop to the background job."""
+
+    def __init__(self, *args: Any, progress: Callable[[int, int, str], None] | None = None,
+                 total: int = 0, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._progress = progress
+        self._total = total
+        self._done = 0
+
+    def place_for(self, lat: float, lon: float) -> dict[str, Any]:
+        place = super().place_for(lat, lon)
+        self._done += 1
+        if self._progress is not None:
+            total = max(self._total, self._done)
+            self._progress(self._done, total, f"Nazwy miejsc GPS: {self._done} z {total}")
+        return place
+
+
 # Cloud TTS keys live in the repository .env next to GEMINI_API_KEY; the UI only sees masked status.
 _CLOUD_KEY_FIELDS = (
     ("google_cloud", "google_cloud_api_key", "GOOGLE_CLOUD_TTS_API_KEY"),
     ("elevenlabs", "elevenlabs_api_key", "ELEVENLABS_API_KEY"),
+    ("google_maps", "google_maps_api_key", "GOOGLE_MAPS_API_KEY"),
 )
-_SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_CLOUD_TTS_API_KEY", "ELEVENLABS_API_KEY")
+_SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_CLOUD_TTS_API_KEY", "ELEVENLABS_API_KEY", "GOOGLE_MAPS_API_KEY")
 
 
 def _env_file_text(existing: str, updates: dict[str, str | None]) -> str:
@@ -834,6 +888,7 @@ class CreatorApp:
         default_state = {
             "landscape_fit": self._default_landscape_fit(),
             "story_style": DEFAULT_STORY_STYLE,
+            "use_gps_locations": True,
             "ai_undo_count": 0,
             "ai_manual_edit_since_ai": False,
         }
@@ -1186,6 +1241,8 @@ class CreatorApp:
             folder = self._project_dir(project_id)
             previous_title = self._state(folder).get("title")
             state = self._save_state(folder, changes)
+            if "use_gps_locations" in changes and state.get("use_gps_locations") is False:
+                self._disable_saved_locations(folder)
             if "title" in changes and state.get("title") != previous_title and (folder / "storyboard.json").is_file():
                 storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
                 storyboard["title"] = state.get("title") or storyboard.get("title") or project_id
@@ -1632,7 +1689,9 @@ class CreatorApp:
                     summary = "Folder jest aktualny — nie znaleziono nowych plików."
                 if missing_referenced:
                     summary += f" Uwaga: {missing_referenced} plików użytych w scenariuszu nie ma już na dysku; zachowano je w projekcie."
+                locations_summary = self._run_locations_refresh(folder, update)
                 return {
+                    "locations": locations_summary,
                     "added_videos": added_videos,
                     "added_photos": added_photos,
                     "removed_count": removed_count,
@@ -2018,6 +2077,124 @@ class CreatorApp:
         decorated = self._summary(project_id, folder).get("storyboard") or saved
         return {"storyboard": decorated, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
 
+    # --- GPS place names (Część 2): settings key, privacy switch, scan, edits --------
+
+    def _google_maps_key_status(self) -> dict[str, Any]:
+        try:
+            key = _locations.load_google_maps_key(self.repo_root / ".env")
+        except _locations.LocationError:
+            return {"set": False, "masked": None}
+        if not key:
+            return {"set": False, "masked": None}
+        return {"set": True, "masked": _masked_maps_key(key)}
+
+    def _gps_enabled(self, folder: Path) -> bool:
+        return self._state(folder).get("use_gps_locations") is not False
+
+    @staticmethod
+    def _disable_saved_locations(folder: Path) -> None:
+        """Keep locations.json (manual edits survive) but mark it disabled."""
+        document = _locations.load_project_locations(folder)
+        if document is not None and document.get("enabled") is not False:
+            document["enabled"] = False
+            _locations.save_project_locations(folder, document)
+
+    def _run_locations_refresh(self, folder: Path, update: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
+        """Best-effort GPS step after a photo scan. Never raises: problems come back as a status."""
+        if not self._gps_enabled(folder):
+            self._disable_saved_locations(folder)
+            return {"status": "off", "message": "Rozpoznawanie miejsc z GPS jest wyłączone w tym projekcie."}
+        try:
+            items, item_warnings = _locations.items_from_manifest(folder)
+            working = [item.copy() for item in items]
+            _locations.resolve_video_locations(working)
+            total = len(_locations.group_stops(working))
+            key = _locations.load_google_maps_key(self.repo_root / ".env")
+            cache = _locations.GeocodeCache(self.data_root / _locations.CACHE_FILENAME)
+            resolver = _ProgressPlaceResolver(cache, google_api_key=key, live=True, progress=update, total=total)
+            previous = _locations.load_project_locations(folder)
+            try:
+                document = _locations.build_project_locations(items, resolver=resolver, previous=previous)
+            finally:
+                try:
+                    cache.save()
+                except OSError:
+                    item_warnings.append("Nie udało się zapisać pamięci podręcznej nazw miejsc (data/geocode_cache.json).")
+            document["warnings"] = _locations._unique(list(item_warnings) + list(document.get("warnings", [])))
+            _locations.save_project_locations(folder, document)
+        except Exception as exc:  # noqa: BLE001 - a GPS problem must never break the photo scan
+            return {"status": "error", "message": f"Nie udało się rozpoznać miejsc z GPS: {self._friendly_error(exc)}"}
+        return {
+            "status": "ok",
+            "stops": len(document["stops"]),
+            "provider_summary": document["provider_summary"],
+            "warnings": document["warnings"],
+            "message": _locations_completion_message({"status": "ok", "stops": len(document["stops"]),
+                                                      "provider_summary": document["provider_summary"]}),
+        }
+
+    def start_locations_scan(self, project_id: str) -> dict[str, Any]:
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+            if not self._gps_enabled(folder):
+                self._disable_saved_locations(folder)
+                return {"job_id": None, "skipped": True,
+                        "message": "Rozpoznawanie miejsc z GPS jest wyłączone w tym projekcie. "
+                                   "Włącz przełącznik w kroku 1, aby je uruchomić."}
+            job_id = self._start_job(
+                "Rozpoznaję miejsca z GPS…",
+                lambda update: self._run_locations_refresh(folder, update),
+                project_id=slug,
+                completion_message=_locations_completion_message,
+            )
+        return {"job_id": job_id, "skipped": False}
+
+    def locations_document(self, project_id: str) -> dict[str, Any]:
+        slug = safe_project_id(project_id)
+        folder = self._project_dir(slug)
+        return {
+            "project_id": slug,
+            "use_gps_locations": self._gps_enabled(folder),
+            "google_maps_key": self._google_maps_key_status(),
+            "locations": _locations.load_project_locations(folder),
+        }
+
+    def update_project_locations(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save the user's edits only: enabled, custom_label and disabled per stop. Atomic write."""
+        if not isinstance(payload, dict):
+            raise ValueError("Nieprawidłowe dane zmian miejsc.")
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+            document = _locations.load_project_locations(folder)
+            if document is None:
+                raise ValueError("Nie ma jeszcze rozpoznanych miejsc. Najpierw uruchom rozpoznawanie z GPS.")
+            if "enabled" in payload:
+                if not isinstance(payload["enabled"], bool):
+                    raise ValueError("Pole enabled musi być włączone albo wyłączone.")
+                document["enabled"] = payload["enabled"]
+            changes = payload.get("stops", [])
+            if not isinstance(changes, list) or len(changes) > 1000:
+                raise ValueError("Nieprawidłowa lista zmian przystanków.")
+            by_id = {stop.get("stop_id"): stop for stop in document.get("stops", []) if isinstance(stop, dict)}
+            for change in changes:
+                if not isinstance(change, dict):
+                    raise ValueError("Nieprawidłowa zmiana przystanku.")
+                stop = by_id.get(change.get("stop_id"))
+                if stop is None:
+                    raise ValueError("Nie znaleziono tego przystanku w locations.json.")
+                if "custom_label" in change:
+                    stop["custom_label"] = _clean_custom_label(change["custom_label"])
+                if "disabled" in change:
+                    if not isinstance(change["disabled"], bool):
+                        raise ValueError("Pole disabled musi być włączone albo wyłączone.")
+                    stop["disabled"] = change["disabled"]
+            _locations.save_project_locations(folder, document)
+            return document
+
     def _mask_key(self) -> dict[str, Any]:
         try:
             key = load_api_key()
@@ -2072,6 +2249,7 @@ class CreatorApp:
             "elevenlabs_models": list(ELEVENLABS_MODEL_CHOICES),
             "google_cloud_key": cloud_api_key_status("google_cloud"),
             "elevenlabs_key": cloud_api_key_status("elevenlabs"),
+            "google_maps_key": self._google_maps_key_status(),
             "tts_max_requests_per_minute": float(rpm),
             "tts_tail_margin_s": float(tail_margin_s),
             "tts_voices": voice_payload["tts_voices"],
@@ -2088,7 +2266,7 @@ class CreatorApp:
             if self.secret_path.exists() and not self.secret_path.is_symlink():
                 self.secret_path.unlink()
         clear_provider = payload.get("clear_provider_key")
-        if clear_provider is not None and clear_provider not in {"google_cloud", "elevenlabs"}:
+        if clear_provider is not None and clear_provider not in {"google_cloud", "elevenlabs", "google_maps"}:
             raise ValueError("Nieznany dostawca lektora do usunięcia klucza.")
         env_updates: dict[str, str | None] = {}
         for provider, field, env_name in _CLOUD_KEY_FIELDS:
@@ -2380,7 +2558,9 @@ class CreatorApp:
                     for item in manifest.get("photos", [])
                 )
             self._save_state(project_dir, state)
-            return {"photo_count": manifest["summary"]["photo_count"], "project_id": project_id}
+            locations_summary = self._run_locations_refresh(project_dir, update)
+            return {"photo_count": manifest["summary"]["photo_count"], "project_id": project_id,
+                    "locations": locations_summary}
 
         return project_id, self._start_job("Skanuję zdjęcia i tworzę podglądy…", scan, project_id=project_id)
 
@@ -3427,6 +3607,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = app.merge_sources()
                 elif path.startswith("/api/jobs/"):
                     result = app.job(path.rsplit("/", 1)[1])
+                elif re.fullmatch(r"/api/projects/[^/]+/locations", path):
+                    result = app.locations_document(path.split("/")[3])
                 elif path == "/api/settings":
                     result = app.settings()
                 elif path == "/api/vision/status":
@@ -3506,6 +3688,25 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 self.json_response(400, {"error": str(exc)[:1000]})
 
+        def do_PATCH(self) -> None:
+            if not self.valid_host():
+                self.json_response(421, {"error": "Otwórz Kreator pod lokalnym adresem podanym w oknie programu."})
+                return
+            if not self.authorized():
+                self.json_response(403, {"error": "Odśwież stronę Kreatora i spróbuj ponownie."})
+                return
+            path = unquote(urlsplit(self.path).path)
+            try:
+                data = self.body()
+                if not re.fullmatch(r"/api/projects/[^/]+/locations", path):
+                    self.json_response(404, {"error": "Nie znaleziono tej czynności."})
+                    return
+                self.json_response(200, app.update_project_locations(path.split("/")[3], data))
+            except (ProjectBusyError, ProjectExistsError) as exc:
+                self.json_response(409, {"error": str(exc)})
+            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                self.json_response(400, {"error": app._friendly_error(exc)})
+
         def do_DELETE(self) -> None:
             if not self.valid_host():
                 self.json_response(421, {"error": "Otwórz Kreator pod lokalnym adresem podanym w oknie programu."})
@@ -3558,6 +3759,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 if path == "/api/projects":
                     project_id, job_id = app.create_project(data)
                     result = {"project_id": project_id, "job_id": job_id}
+                elif re.fullmatch(r"/api/projects/[^/]+/locations/scan", path):
+                    result = app.start_locations_scan(path.split("/")[3])
                 elif path == "/api/settings":
                     result = app.save_settings(data)
                 elif path == "/api/settings/models":
