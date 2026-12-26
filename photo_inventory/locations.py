@@ -4,12 +4,16 @@ Part 1 of the GPS location feature: backend only. Nothing here runs during a nor
 no network call happens unless a caller explicitly asks for a live resolver.
 
 Data flow:
-  1. read GPS from photo EXIF and video containers (ffprobe tags, ISO 6709);
+  1. read GPS (and optional altitude) from photo EXIF and video containers (ffprobe, ISO 6709);
   2. give videos without GPS a position from geotagged neighbours, or mark them as in transit;
   3. group chronologically into stops (30 min gap or 150 m jump starts a new stop);
   4. resolve each stop to a place: Google Places (New) when GOOGLE_MAPS_API_KEY is set, with
      OpenStreetMap Nominatim as the default and as the fallback for the region;
   5. keep manual edits (custom_label, disabled) from the previous locations.json and save it.
+
+Naming rules are global, not tied to one country: decorative emoji are stripped, travel-irrelevant
+business types and technical building codes never become the main label, and when two sensible
+candidates tie, a Latin-script name wins. Non-Latin names are kept when they are the only good option.
 
 Secrets: the Google key is sent only in the X-Goog-Api-Key header. It never goes into URLs,
 logs, warnings or exception messages.
@@ -23,10 +27,12 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,25 +40,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from .core import IFD_GPS, _enable_heif, parse_gps
+from .core import IFD_GPS, _enable_heif, _rational_to_float, parse_gps
 
 SCHEMA_VERSION = 1
+CACHE_VERSION = 2  # bump when the shape of geocode entries changes; stale entries are refreshed when live
 LOCATIONS_FILENAME = "locations.json"
 CACHE_FILENAME = "geocode_cache.json"
 GOOGLE_API_KEY_ENV = "GOOGLE_MAPS_API_KEY"
 
 NULL_ISLAND_RADIUS_DEG = 0.001
+ALTITUDE_RANGE_M = (-500.0, 9000.0)
 PHOTO_MAX_GAP_S = 300.0  # a video inherits GPS only from a photo this close in time
 TRANSIT_WINDOW_S = 900.0  # photos on both sides within this window define a transit check
 TRANSIT_MAX_DISTANCE_M = 500.0  # if the two sides are farther apart, the video is in transit
 STOP_MAX_GAP_S = 1800.0
 STOP_MAX_DISTANCE_M = 150.0
-GOOGLE_RADIUS_M = 150.0
+GOOGLE_RADIUS_M = 200.0
+GOOGLE_MAX_RESULTS = 10
+GOOGLE_LANGUAGE = "en"  # one language for all countries: consistent romanisation, local diacritics kept
 GOOGLE_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby"
 GOOGLE_FIELD_MASK = (
-    "places.displayName,places.primaryType,places.primaryTypeDisplayName,"
-    "places.formattedAddress,places.location"
+    "places.displayName,places.primaryType,places.primaryTypeDisplayName,places.types,"
+    "places.formattedAddress,places.addressComponents,places.location"
 )
+MAX_CANDIDATES = 5
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 NOMINATIM_USER_AGENT = "travel-photo-inventory/1.0 (local-desktop-app)"
 NOMINATIM_MIN_INTERVAL_S = 1.1
@@ -128,8 +139,24 @@ def photo_gps_from_exif_ifd(gps_ifd: Mapping[Any, Any] | None) -> Coordinate | N
     return valid_coordinate(lat, lon)
 
 
-def read_photo_gps(path: Path) -> Coordinate | None:
-    """GPS from a photo's EXIF. A broken, unsupported or GPS-less file gives None, never a crash."""
+def photo_altitude_from_exif_ifd(gps_ifd: Mapping[Any, Any] | None) -> float | None:
+    """Metres above sea level from GPSAltitude (tag 6) and GPSAltitudeRef (tag 5; 1 = below sea level)."""
+    if not gps_ifd:
+        return None
+    magnitude = _rational_to_float(gps_ifd.get(6))
+    if magnitude is None or not math.isfinite(magnitude):
+        return None
+    ref = gps_ifd.get(5, 0)
+    below = ref == 1 or ref == b"\x01" or (isinstance(ref, str) and ref.strip() == "1")
+    altitude = -magnitude if below else magnitude
+    low, high = ALTITUDE_RANGE_M
+    if not low <= altitude <= high:
+        return None
+    return altitude
+
+
+def read_photo_location(path: Path) -> tuple[Coordinate | None, float | None]:
+    """(coordinate, altitude) from a photo's EXIF. Broken or GPS-less files give (None, None)."""
     _enable_heif()  # no-op when pillow-heif is not installed
     try:
         from PIL import Image
@@ -138,8 +165,12 @@ def read_photo_gps(path: Path) -> Coordinate | None:
             exif = image.getexif()
             gps_ifd = exif.get_ifd(IFD_GPS) if exif else {}
     except Exception:  # noqa: BLE001 - any decoding problem means "no GPS for this file"
-        return None
-    return photo_gps_from_exif_ifd(gps_ifd)
+        return None, None
+    return photo_gps_from_exif_ifd(gps_ifd), photo_altitude_from_exif_ifd(gps_ifd)
+
+
+def read_photo_gps(path: Path) -> Coordinate | None:
+    return read_photo_location(path)[0]
 
 
 _ISO6709_RE = re.compile(r"^\s*([+-]\d{1,2}(?:\.\d+)?)([+-]\d{1,3}(?:\.\d+)?)(?:[+-]\d+(?:\.\d+)?)?/?\s*$")
@@ -219,7 +250,7 @@ def read_video_gps(path: Path, ffprobe: str | None = None) -> Coordinate | None:
 class MediaItem:
     """One photo or video. `name` is the stable file identifier shown in locations.json."""
 
-    __slots__ = ("name", "media_type", "taken_at", "coordinate", "gps_source", "timestamp")
+    __slots__ = ("name", "media_type", "taken_at", "coordinate", "gps_source", "altitude_m", "timestamp")
 
     def __init__(
         self,
@@ -228,6 +259,7 @@ class MediaItem:
         taken_at: str | None,
         coordinate: Coordinate | None = None,
         gps_source: str | None = None,
+        altitude_m: float | None = None,
     ) -> None:
         if media_type not in ("photo", "video"):
             raise ValueError(f"Nieznany typ elementu: {media_type!r}")
@@ -236,10 +268,18 @@ class MediaItem:
         self.taken_at = taken_at if isinstance(taken_at, str) and taken_at.strip() else None
         self.coordinate = valid_coordinate(*coordinate) if coordinate else None
         self.gps_source = gps_source if self.coordinate else None
+        self.altitude_m = altitude_m if media_type == "photo" and self.coordinate and _finite(altitude_m) else None
         self.timestamp = timestamp_of(self.taken_at)
+
+    def copy(self) -> "MediaItem":
+        return MediaItem(self.name, self.media_type, self.taken_at, self.coordinate, self.gps_source, self.altitude_m)
 
     def __repr__(self) -> str:  # pragma: no cover - debugging helper
         return f"MediaItem({self.name!r}, {self.media_type}, {self.taken_at!r}, {self.coordinate!r})"
+
+
+def _finite(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def resolve_video_locations(items: Sequence[MediaItem]) -> list[tuple[MediaItem, Coordinate | None]]:
@@ -320,6 +360,7 @@ def group_stops(items: Iterable[MediaItem]) -> list[dict[str, Any]]:
 def _stop_record(index: int, members: list[MediaItem], centroid: Coordinate) -> dict[str, Any]:
     first = min(members, key=lambda item: (item.timestamp, item.name))
     last = max(members, key=lambda item: (item.timestamp, item.name))
+    altitudes = [item.altitude_m for item in members if item.media_type == "photo" and item.altitude_m is not None]
     return {
         "stop_id": f"stop_{index:03d}",
         "lat": round(centroid[0], 6),
@@ -329,13 +370,267 @@ def _stop_record(index: int, members: list[MediaItem], centroid: Coordinate) -> 
         "photo_count": sum(1 for item in members if item.media_type == "photo"),
         "video_count": sum(1 for item in members if item.media_type == "video"),
         "items": [item.name for item in members],
+        "altitude_m": round(statistics.median(altitudes)) if altitudes else None,
         "place_label": "",
         "category": "",
         "region": "",
         "country": "",
         "source": "",
+        "candidates": [],
         "custom_label": "",
         "disabled": False,
+    }
+
+
+# ---------------------------------------------------------------- names, categories and ranking
+
+_EMOJI_JOINERS = {"\ufe0f", "\u200d", "\u200b"}
+_EDGE_SEPARATORS = " -–—|•·:;,.~*#/\\"
+_PLUS_CODE = r"[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,3}"
+_PLUS_CODE_RE = re.compile(rf"(?<![A-Za-z0-9]){_PLUS_CODE}(?![A-Za-z0-9])")
+_PLUS_CODE_TOKEN_RE = re.compile(rf"^{_PLUS_CODE}$")
+_ADDRESS_SPLIT_RE = re.compile(r"[,،、，]")  # Latin, Arabic, CJK commas
+_POSTAL_LIKE_RE = re.compile(r"^[\d][\d \-]*$")
+
+# Business and service types that must never become the main label of a stop.
+JUNK_PLACE_TYPES = frozenset({
+    "travel_agency", "tour_agency", "local_government_office", "government_office", "real_estate_agency",
+    "insurance_agency", "accounting", "lawyer", "atm", "bank", "car_dealer", "car_repair",
+    "auto_parts_store", "moving_company", "storage", "corporate_office", "apartment_building",
+    "condominium_complex",
+})
+
+# Main-label priority: travel-relevant places first, unknown types in the middle, shops and bars last.
+_PRIORITY_HIGH = frozenset({
+    "tourist_attraction", "historical_landmark", "cultural_landmark", "monument", "castle", "beach",
+    "natural_feature", "national_park", "park", "garden", "scenic_spot", "observation_deck", "hiking_area",
+    "museum", "art_gallery", "resort_hotel", "hotel", "place_of_worship", "mosque", "church",
+    "buddhist_temple", "shrine", "hindu_temple", "synagogue", "zoo", "aquarium", "amusement_park",
+    "historical_place", "waterfall", "lake", "cave",
+})
+_PRIORITY_LOW = frozenset({
+    "bar", "night_club", "convenience_store", "store", "supermarket", "clothing_store", "gas_station",
+    "pharmacy", "grocery_store", "liquor_store", "shoe_store", "electronics_store", "hardware_store",
+})
+PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW_RANK = 3, 2, 1
+
+# Short Polish labels for the most common Google primaryType values.
+CATEGORY_PL = {
+    "tourist_attraction": "Atrakcja turystyczna",
+    "beach": "Plaża",
+    "natural_feature": "Miejsce przyrodnicze",
+    "national_park": "Park",
+    "park": "Park",
+    "garden": "Ogród",
+    "hiking_area": "Szlak / teren spacerowy",
+    "scenic_spot": "Punkt widokowy",
+    "observation_deck": "Punkt widokowy",
+    "historical_landmark": "Zabytek",
+    "cultural_landmark": "Zabytek",
+    "monument": "Zabytek",
+    "castle": "Zabytek",
+    "museum": "Muzeum",
+    "resort_hotel": "Hotel / resort",
+    "hotel": "Hotel / resort",
+    "lodging": "Hotel / resort",
+    "restaurant": "Restauracja",
+    "cafe": "Kawiarnia",
+    "bar": "Bar",
+    "mosque": "Świątynia",
+    "church": "Świątynia",
+    "buddhist_temple": "Świątynia",
+    "shrine": "Świątynia",
+    "hindu_temple": "Świątynia",
+    "synagogue": "Świątynia",
+    "place_of_worship": "Świątynia",
+    "marina": "Marina / port",
+    "harbor": "Marina / port",
+    "waterfall": "Wodospad",
+    "lake": "Jezioro",
+    "cave": "Jaskinia",
+    "zoo": "Zoo",
+    "aquarium": "Akwarium",
+}
+
+# Nominatim classes that describe an area or a road, not a place worth naming as a stop.
+_OSM_NON_PLACE_CLASSES = frozenset({"boundary", "highway"})
+
+
+def clean_place_name(name: Any) -> str:
+    """Strip emoji and decorative symbols, collapse spaces, trim edge separators."""
+    if not isinstance(name, str):
+        return ""
+    kept: list[str] = []
+    for char in name:
+        if char in _EMOJI_JOINERS:
+            continue
+        if unicodedata.category(char) in ("So", "Sk", "Cs", "Co"):
+            kept.append(" ")
+            continue
+        kept.append(char)
+    text = re.sub(r"\s+", " ", "".join(kept)).strip()
+    return text.strip(_EDGE_SEPARATORS).strip()
+
+
+def is_technical_code(name: str) -> bool:
+    """True for building or unit codes such as 'TU-V01' or 'B12-4' (digits, no real word of 3+ letters)."""
+    if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-/_.]{1,14}", name):
+        return False
+    return any(char.isdigit() for char in name) and not re.search(r"[A-Za-z]{3,}", name)
+
+
+def is_latin_name(name: str) -> bool:
+    """True when most letters are Latin, including every diacritic (Ä, Å, Ł, Ś, Ệ, ...)."""
+    letters = [char for char in name if char.isalpha()]
+    if not letters:
+        return False
+    latin = sum(1 for char in letters if unicodedata.name(char, "").startswith("LATIN"))
+    return latin / len(letters) >= 0.5
+
+
+def strip_plus_codes(text: str) -> str:
+    return re.sub(r"\s+", " ", _PLUS_CODE_RE.sub(" ", text)).strip(" ,،、，")
+
+
+def polish_category(primary_type: str, display_name: str) -> str:
+    if primary_type in CATEGORY_PL:
+        return CATEGORY_PL[primary_type]
+    if display_name:
+        return display_name
+    return primary_type.replace("_", " ").strip().capitalize() if primary_type else ""
+
+
+def place_priority(types: Iterable[str]) -> int:
+    values = set(types)
+    if values & _PRIORITY_HIGH:
+        return PRIORITY_HIGH
+    if values & _PRIORITY_LOW and not values & (_PRIORITY_HIGH | {"restaurant", "cafe"}):
+        return PRIORITY_LOW_RANK
+    return PRIORITY_NORMAL
+
+
+def _address_component(components: Sequence[Any], *types: str) -> str:
+    for wanted in types:
+        for component in components:
+            if not isinstance(component, dict) or wanted not in (component.get("types") or []):
+                continue
+            text = component.get("longText") or component.get("text") or ""
+            if isinstance(text, str) and text.strip() and not _PLUS_CODE_TOKEN_RE.match(text.strip()):
+                return text.strip()
+    return ""
+
+
+def region_country_from_components(components: Sequence[Any]) -> tuple[str, str]:
+    """Region and country from Google addressComponents (locality, admin1/admin2, country)."""
+    country = _address_component(components, "country")
+    first = _address_component(components, "locality", "postal_town") or _address_component(
+        components, "administrative_area_level_2")
+    second = _address_component(components, "administrative_area_level_1")
+    parts = _unique_nonempty([first, second, country])
+    return ", ".join(parts), country
+
+
+def region_country_from_formatted(formatted: str) -> tuple[str, str]:
+    """Fallback when addressComponents are missing: split on any comma, drop Plus Codes."""
+    text = strip_plus_codes(formatted or "")
+    parts = [part.strip() for part in _ADDRESS_SPLIT_RE.split(text) if part.strip()]
+    if not parts:
+        return "", ""
+    country = parts[-1]
+    if _POSTAL_LIKE_RE.match(country) and len(parts) >= 2:
+        country = parts[-2]
+        parts = parts[:-1]
+    if len(parts) >= 4:
+        local = parts[-3:-1]  # street or district, city
+    elif len(parts) == 3:
+        local = parts[1:2]  # parts[0] is the place itself, not a region
+    else:
+        local = parts[:-1]
+    region = ", ".join(_unique_nonempty(local + [country]))
+    return region, country
+
+
+def _unique_nonempty(values: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for value in values:
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def _google_candidate(place: Mapping[str, Any], lat: float, lon: float) -> dict[str, Any] | None:
+    location = place.get("location") if isinstance(place.get("location"), dict) else {}
+    coordinate = valid_coordinate(location.get("latitude"), location.get("longitude"))
+    if coordinate is None:
+        return None
+    display = place.get("displayName") if isinstance(place.get("displayName"), dict) else {}
+    kind = place.get("primaryTypeDisplayName") if isinstance(place.get("primaryTypeDisplayName"), dict) else {}
+    primary = str(place.get("primaryType") or "")
+    types = {str(value) for value in (place.get("types") or []) if isinstance(value, str)} | ({primary} if primary else set())
+    name = clean_place_name(display.get("text"))
+    components = place.get("addressComponents") if isinstance(place.get("addressComponents"), list) else []
+    region, country = region_country_from_components(components) if components else region_country_from_formatted(
+        str(place.get("formattedAddress") or ""))
+    return {
+        "label": name,
+        "category": polish_category(primary, str(kind.get("text") or "").strip()),
+        "distance_m": round(haversine_m((lat, lon), coordinate)),
+        "priority": place_priority(types),
+        "latin": is_latin_name(name),
+        "junk": bool(not name or is_technical_code(name) or _is_junk_place(types)),
+        "region": region,
+        "country": country,
+    }
+
+
+def _is_junk_place(types: set[str]) -> bool:
+    """Office, agency or bank type with no travel-relevant type next to it."""
+    return bool(types & JUNK_PLACE_TYPES) and not types & _PRIORITY_HIGH
+
+
+def _candidate_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int]:
+    return (-candidate["priority"], 0 if candidate["latin"] else 1, candidate["distance_m"])
+
+
+def choose_google_place(places: Sequence[Mapping[str, Any]], lat: float, lon: float) -> dict[str, Any] | None:
+    """Pick the main POI and up to MAX_CANDIDATES alternatives from Google results.
+
+    Returns None when there is no usable name (only agencies, offices, codes or nothing), so the
+    caller falls back to a region-level lookup instead of naming an office.
+    """
+    candidates = []
+    for place in places:
+        if not isinstance(place, dict):
+            continue
+        candidate = _google_candidate(place, lat, lon)
+        if candidate is not None and candidate["distance_m"] <= GOOGLE_RADIUS_M + 1:
+            candidates.append(candidate)
+    if not candidates:
+        return None
+    usable = sorted((c for c in candidates if not c["junk"]), key=_candidate_sort_key)
+    if not usable:
+        return None
+    main = usable[0]
+    seen: set[str] = set()
+    alternatives: list[dict[str, Any]] = []
+    for candidate in usable:
+        if candidate["label"] in seen:
+            continue
+        seen.add(candidate["label"])
+        alternatives.append({
+            "place_label": candidate["label"],
+            "category": candidate["category"],
+            "distance_m": candidate["distance_m"],
+            "source": "google",
+        })
+        if len(alternatives) == MAX_CANDIDATES:
+            break
+    return {
+        "place_label": main["label"],
+        "category": main["category"],
+        "region": main["region"],
+        "country": main["country"],
+        "candidates": alternatives,
     }
 
 
@@ -370,13 +665,13 @@ class GeocodeCache:
         return dict(entry) if entry is not None else None
 
     def put(self, key: str, entry: Mapping[str, Any]) -> None:
-        self.entries[key] = dict(entry)
+        self.entries[key] = {**dict(entry), "cache_version": CACHE_VERSION}
 
     def save(self) -> None:
         if self.path is None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"version": 1, "entries": self.entries}, ensure_ascii=False, indent=2)
+        payload = json.dumps({"version": CACHE_VERSION, "entries": self.entries}, ensure_ascii=False, indent=2)
         _atomic_write_text(self.path, payload)
 
 
@@ -384,21 +679,11 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _split_region(parts: Sequence[str]) -> tuple[str, str]:
-    """(region, country) from address parts ordered from local to national."""
-    clean = [part.strip() for part in parts if isinstance(part, str) and part.strip()]
-    if not clean:
-        return "", ""
-    country = clean[-1]
-    unique: list[str] = []
-    for part in clean:
-        if part not in unique:
-            unique.append(part)
-    return ", ".join(unique), country
+def nominatim_place(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Fields from a Nominatim jsonv2 reverse result.
 
-
-def nominatim_place(data: Mapping[str, Any]) -> dict[str, str]:
-    """Fields from a Nominatim jsonv2 reverse result."""
+    Boundaries and roads are not places: their name is dropped and only the region and country stay.
+    """
     address = data.get("address") if isinstance(data.get("address"), dict) else {}
     locality = next(
         (str(address[key]) for key in ("city", "town", "village", "hamlet", "municipality", "suburb", "locality")
@@ -407,25 +692,13 @@ def nominatim_place(data: Mapping[str, Any]) -> dict[str, str]:
     )
     state = str(address.get("state") or address.get("region") or address.get("county") or "")
     country = str(address.get("country") or "")
-    region, _ = _split_region([locality, state, country])
-    label = str(data.get("name") or "").strip()
-    category = str(data.get("category") or data.get("type") or "").strip()
-    return {"place_label": label, "category": category, "region": region, "country": country}
-
-
-def google_place(place: Mapping[str, Any]) -> dict[str, str]:
-    """Fields from a Google Places (New) result. Region and country come from formattedAddress."""
-    name = place.get("displayName") if isinstance(place.get("displayName"), dict) else {}
-    kind = place.get("primaryTypeDisplayName") if isinstance(place.get("primaryTypeDisplayName"), dict) else {}
-    formatted = str(place.get("formattedAddress") or "")
-    parts = [part for part in formatted.split(",")]
-    region, country = _split_region(parts[-3:-1] + parts[-1:] if len(parts) >= 2 else parts)
-    return {
-        "place_label": str(name.get("text") or "").strip(),
-        "category": str(kind.get("text") or place.get("primaryType") or "").strip(),
-        "region": region,
-        "country": country,
-    }
+    region = ", ".join(_unique_nonempty([locality, state, country]))
+    osm_class = str(data.get("class") or data.get("category") or "")
+    label = "" if osm_class in _OSM_NON_PLACE_CLASSES else clean_place_name(data.get("name"))
+    if is_technical_code(label):
+        label = ""
+    category = "" if osm_class in _OSM_NON_PLACE_CLASSES else str(data.get("type") or osm_class or "").strip()
+    return {"place_label": label, "category": category, "region": region, "country": country, "candidates": []}
 
 
 class NominatimClient:
@@ -458,7 +731,7 @@ class NominatimClient:
     def exhausted(self) -> bool:
         return self.live_requests >= self.max_live_requests
 
-    def reverse(self, lat: float, lon: float) -> dict[str, str] | None:
+    def reverse(self, lat: float, lon: float) -> dict[str, Any] | None:
         if self.exhausted:
             raise LocationBudgetExceeded(
                 f"Limit {self.max_live_requests} zapytań do OpenStreetMap w tym przebiegu został wyczerpany."
@@ -500,18 +773,19 @@ def google_nearby(
     api_key: str,
     *,
     opener: Callable[..., Any] | None = None,
-) -> dict[str, str] | None:
-    """Closest Google Places (New) POI within 150 m, or None when there is none.
+) -> dict[str, Any] | None:
+    """Best Google Places (New) POI within 200 m with alternatives, or None when there is no usable name.
 
-    The field mask excludes reviews, editorial summaries, price level, opening hours and rating.
+    One request per stop. The field mask has no reviews, editorial summaries, price level, opening
+    hours or rating. The key is sent only in the header.
     """
     body = {
         "locationRestriction": {
             "circle": {"center": {"latitude": lat, "longitude": lon}, "radius": GOOGLE_RADIUS_M},
         },
-        "maxResultCount": 5,
+        "maxResultCount": GOOGLE_MAX_RESULTS,
         "rankPreference": "DISTANCE",
-        "languageCode": "pl",
+        "languageCode": GOOGLE_LANGUAGE,
     }
     request = urllib.request.Request(
         GOOGLE_NEARBY_URL,
@@ -537,24 +811,14 @@ def google_nearby(
     places = data.get("places") if isinstance(data, dict) else None
     if not isinstance(places, list):
         return None
-    best: tuple[float, dict[str, Any]] | None = None
-    for place in places:
-        if not isinstance(place, dict):
-            continue
-        location = place.get("location") if isinstance(place.get("location"), dict) else {}
-        coordinate = valid_coordinate(location.get("latitude"), location.get("longitude"))
-        if coordinate is None:
-            continue
-        distance = haversine_m((lat, lon), coordinate)
-        if distance <= GOOGLE_RADIUS_M and (best is None or distance < best[0]):
-            best = (distance, place)
-    return google_place(best[1]) if best else None
+    return choose_google_place(places, lat, lon)
 
 
 class PlaceResolver:
     """Hybrid resolver: cache first, Google Places when a key is present, Nominatim otherwise.
 
-    `live=False` uses only the cache (no network at all). Warnings never contain the key.
+    `live=False` uses only the cache (no network at all). Stale cache entries (no current
+    `cache_version`) are refreshed in live mode and still readable offline. Warnings never contain the key.
     """
 
     def __init__(
@@ -562,7 +826,7 @@ class PlaceResolver:
         cache: GeocodeCache,
         *,
         google_api_key: str | None = None,
-        google_call: Callable[[float, float], dict[str, str] | None] | None = None,
+        google_call: Callable[[float, float], dict[str, Any] | None] | None = None,
         nominatim: NominatimClient | None = None,
         live: bool = True,
     ) -> None:
@@ -579,7 +843,7 @@ class PlaceResolver:
         if message not in self.warnings:
             self.warnings.append(message)
 
-    def _google(self, lat: float, lon: float, key: str) -> tuple[dict[str, Any] | None, bool]:
+    def _google(self, lat: float, lon: float) -> tuple[dict[str, Any] | None, bool]:
         """(entry, answered). `answered` is False when the request failed and should be retried later."""
         try:
             if self._google_call is not None:
@@ -597,8 +861,6 @@ class PlaceResolver:
         return entry, True
 
     def _nominatim(self, lat: float, lon: float, key: str, google_checked: bool) -> dict[str, Any] | None:
-        if not self.live:
-            return None
         try:
             place = self.nominatim.reverse(lat, lon)
         except LocationBudgetExceeded as exc:
@@ -608,7 +870,7 @@ class PlaceResolver:
             self._warn(str(exc))
             return None
         entry = {
-            **(place or {"place_label": "", "category": "", "region": "", "country": ""}),
+            **(place or {"place_label": "", "category": "", "region": "", "country": "", "candidates": []}),
             "source": "osm",
             "cached_at": _now_iso(),
             "google_checked": google_checked,
@@ -618,15 +880,23 @@ class PlaceResolver:
         return entry
 
     def place_for(self, lat: float, lon: float) -> dict[str, Any]:
-        """POI and region for a stop. Empty dict when nothing could be resolved."""
+        """POI, region and candidates for a stop. Empty dict when nothing could be resolved."""
         key = cache_key(lat, lon)
         entry = self.cache.get(key)
-        if entry and (entry.get("source") == "google" or not self.google_api_key or entry.get("google_checked")):
+        if not self.live:
+            if entry:
+                self.cache_hits += 1
+                return entry
+            return {}
+        if entry and entry.get("cache_version") != CACHE_VERSION:
+            entry = None  # stale: refresh from the providers
+        key_present = bool(self.google_api_key)
+        if entry and (entry.get("source") == "google" or not key_present or entry.get("google_checked")):
             self.cache_hits += 1
             return entry
         google_checked = bool(entry and entry.get("google_checked"))
-        if self.google_api_key and self.live:
-            place, answered = self._google(lat, lon, self.google_api_key)
+        if key_present:
+            place, answered = self._google(lat, lon)
             if place is not None:
                 return place
             google_checked = answered
@@ -634,20 +904,21 @@ class PlaceResolver:
             refreshed = {**entry, "google_checked": google_checked}
             self.cache.put(key, refreshed)
             self.cache_hits += 1
-            return refreshed
-        if not self.live:
-            return {}
+            return dict(self.cache.get(key) or refreshed)
         return self._nominatim(lat, lon, key, google_checked) or {}
 
     def region_for(self, lat: float, lon: float) -> dict[str, Any]:
         """Region and country only (for in-transit points): cache first, then Nominatim, never a POI."""
         key = cache_key(lat, lon)
         entry = self.cache.get(key)
-        if entry:
+        if not self.live:
+            if entry:
+                self.cache_hits += 1
+                return entry
+            return {}
+        if entry and entry.get("cache_version") == CACHE_VERSION:
             self.cache_hits += 1
             return entry
-        if not self.live:
-            return {}
         return self._nominatim(lat, lon, key, False) or {}
 
 
@@ -710,7 +981,7 @@ def build_project_locations(
     now: str | None = None,
 ) -> dict[str, Any]:
     """Build the locations.json document from media items. Pure except for `resolver` calls."""
-    working = [MediaItem(item.name, item.media_type, item.taken_at, item.coordinate, item.gps_source) for item in items]
+    working = [item.copy() for item in items]
     warnings: list[str] = []
     transit_pairs = resolve_video_locations(working)
     transit_names = {item.name for item, _point in transit_pairs}
@@ -719,11 +990,9 @@ def build_project_locations(
     untimed = [item.name for item in working if item.coordinate and item.timestamp is None]
     if untimed:
         warnings.append(f"{len(untimed)} elementów z GPS nie ma czasu i nie zostało przypisanych do przystanków.")
-    without_gps = sorted(
-        item.name for item in working
-        if item.coordinate is None and item.name not in transit_names
-    )
-    without_gps = sorted(set(without_gps + untimed))
+    without_gps = sorted(set(
+        [item.name for item in working if item.coordinate is None and item.name not in transit_names] + untimed
+    ))
 
     in_transit: list[dict[str, Any]] = []
     for item, point in sorted(transit_pairs, key=lambda pair: (pair[0].timestamp or 0.0, pair[0].name)):
@@ -743,6 +1012,7 @@ def build_project_locations(
             for field in ("place_label", "category", "region", "country"):
                 stop[field] = str(place.get(field) or "")
             stop["source"] = str(place.get("source") or "")
+            stop["candidates"] = list(place.get("candidates") or [])[:MAX_CANDIDATES]
         warnings.extend(resolver.warnings)
         if resolver.cache is not None and resolver.cache.corrupt:
             warnings.append("Plik geocode_cache.json był uszkodzony i został pominięty.")
@@ -862,21 +1132,23 @@ def items_from_manifest(project_dir: Path, *, ffprobe: str | None = None) -> tup
                 warnings.append(str(exc))
                 items.append(MediaItem(name, media_type, photo.get("taken_at")))
         else:
-            coordinate = read_photo_gps(path)
-            items.append(MediaItem(name, media_type, photo.get("taken_at"), coordinate, "exif" if coordinate else None))
+            coordinate, altitude = read_photo_location(path)
+            items.append(MediaItem(name, media_type, photo.get("taken_at"), coordinate,
+                                   "exif" if coordinate else None, altitude))
     return items, _unique(warnings)
 
 
 def items_from_folder(folder: Path, *, ffprobe: str | None = None) -> tuple[list[MediaItem], list[str]]:
-    """Photos and videos found directly in a folder (CLI without a project). Recursive."""
+    """Photos and videos found in a folder (CLI without a project). Recursive."""
     warnings: list[str] = []
     items: list[MediaItem] = []
     for path in sorted(p for p in Path(folder).rglob("*") if p.is_file() and not p.name.startswith(".")):
         suffix = path.suffix.lower()
         name = path.relative_to(folder).as_posix()
         if suffix in PHOTO_SUFFIXES:
-            coordinate = read_photo_gps(path)
-            items.append(MediaItem(name, "photo", _exif_taken_at(path), coordinate, "exif" if coordinate else None))
+            coordinate, altitude = read_photo_location(path)
+            items.append(MediaItem(name, "photo", _exif_taken_at(path), coordinate,
+                                   "exif" if coordinate else None, altitude))
         elif suffix in VIDEO_SUFFIXES:
             try:
                 metadata = probe_metadata(path, ffprobe)

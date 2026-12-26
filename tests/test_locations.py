@@ -356,7 +356,7 @@ class NominatimTests(unittest.TestCase):
 
 
 class GoogleTests(unittest.TestCase):
-    def test_request_uses_header_key_mask_without_reviews_or_prices_and_150m_circle(self):
+    def test_request_uses_header_key_mask_without_reviews_or_prices_and_200m_circle(self):
         opener = FakeOpener([google_body()])
         place = google_nearby(OMAN[0], OMAN[1], SECRET, opener=opener)
         request = opener.requests[0]
@@ -367,13 +367,13 @@ class GoogleTests(unittest.TestCase):
         for forbidden in ("reviews", "editorialSummary", "priceLevel", "regularOpeningHours", "rating"):
             self.assertNotIn(forbidden, mask)
         body = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(body["locationRestriction"]["circle"]["radius"], 150.0)
-        self.assertEqual(body["maxResultCount"], 5)
+        self.assertEqual(body["locationRestriction"]["circle"]["radius"], 200.0)
+        self.assertEqual(body["maxResultCount"], 10)
         self.assertEqual(body["rankPreference"], "DISTANCE")
-        self.assertEqual(body["languageCode"], "pl")
+        self.assertEqual(body["languageCode"], "en")
         self.assertEqual(place["place_label"], "Wadi Shab")
         self.assertEqual(place["country"], "Oman")
-        self.assertEqual(place["region"], "Wadi Shab, Tiwi, Oman")
+        self.assertEqual(place["region"], "Tiwi, Oman")
 
     def test_no_poi_within_radius_returns_none(self):
         self.assertIsNone(google_nearby(*OMAN, SECRET, opener=FakeOpener([b'{"places": []}'])))
@@ -649,6 +649,349 @@ class ProjectItemsTests(unittest.TestCase):
             items, _warnings = L.items_from_manifest(project)
         self.assertIsNotNone(items[0].coordinate)
         self.assertEqual(items[0].gps_source, "exif")
+
+
+class NamingAndRankingTests(unittest.TestCase):
+    """Naming rules across scripts: Latin with diacritics, CJK, Arabic, emoji and junk types."""
+
+    LAT, LON = OMAN
+
+    def _place(self, name, primary="", types=(), lat=None, lon=None, components=None, formatted="", kind=""):
+        place = {
+            "displayName": {"text": name},
+            "location": {"latitude": lat if lat is not None else self.LAT,
+                         "longitude": lon if lon is not None else self.LON},
+            "formattedAddress": formatted,
+        }
+        if primary:
+            place["primaryType"] = primary
+        if types:
+            place["types"] = list(types)
+        if kind:
+            place["primaryTypeDisplayName"] = {"text": kind}
+        if components is not None:
+            place["addressComponents"] = components
+        return place
+
+    def _choose(self, places):
+        return L.choose_google_place(places, self.LAT, self.LON)
+
+    def test_request_sends_mask_with_address_components_and_types(self):
+        opener = FakeOpener([b'{"places": []}'])
+        google_nearby(self.LAT, self.LON, SECRET, opener=opener)
+        mask = opener.requests[0].get_header("X-goog-fieldmask")
+        for wanted in ("places.primaryType", "places.types", "places.addressComponents"):
+            self.assertIn(wanted, mask)
+        for forbidden in ("reviews", "editorialSummary", "priceLevel", "regularOpeningHours", "rating"):
+            self.assertNotIn(forbidden, mask)
+
+    def test_address_components_give_region_and_country_for_oman_with_arabic_comma_and_plus_code(self):
+        components = [
+            {"longText": "Wadi Shab", "types": ["point_of_interest"]},
+            {"longText": "Tiwi", "types": ["locality", "political"]},
+            {"longText": "Dhofar", "types": ["administrative_area_level_1"]},
+            {"longText": "عُمان", "types": ["country"]},
+        ]
+        chosen = self._choose([self._place("Wadi Shab", components=components,
+                                           formatted="Plus Code 7H2Q+9X، Tiwi، عُمان")])
+        self.assertEqual(chosen["place_label"], "Wadi Shab")
+        self.assertEqual(chosen["country"], "عُمان")
+        self.assertEqual(chosen["region"], "Tiwi, Dhofar, عُمان")
+
+    def test_formatted_address_fallback_handles_arabic_comma_and_strips_plus_code(self):
+        region, country = L.region_country_from_formatted("7H2Q+9X، الحمراء، مسقط، عُمان")
+        self.assertEqual(country, "عُمان")
+        self.assertNotIn("+", region)
+        self.assertNotIn("7H2Q", region)
+        self.assertNotIn("7H2Q", country)
+
+    def test_plus_code_is_never_country(self):
+        region, country = L.region_country_from_formatted("Plus Code 7H2Q+9X, Muscat")
+        self.assertNotEqual(country, "7H2Q+9X")
+        self.assertNotIn("+", country)
+        self.assertNotEqual(country, "Plus Code 7H2Q+9X")
+
+    def test_japan_cjk_components_are_kept_and_not_romanised_by_us(self):
+        components = [
+            {"longText": "富士山", "types": ["point_of_interest"]},
+            {"longText": "山梨県", "types": ["administrative_area_level_1"]},
+            {"longText": "日本", "types": ["country"]},
+        ]
+        chosen = self._choose([self._place("富士山", primary="natural_feature", types=["natural_feature"],
+                                           components=components, kind="Miejsce przyrodnicze")])
+        self.assertEqual(chosen["place_label"], "富士山")
+        self.assertEqual(chosen["country"], "日本")
+        self.assertEqual(chosen["region"], "山梨県, 日本")
+
+    def test_finland_diacritics_are_kept_in_names_and_regions(self):
+        components = [
+            {"longText": "Kallioluodot", "types": ["point_of_interest"]},
+            {"longText": "Hämeenlinna", "types": ["locality"]},
+            {"longText": "Häme", "types": ["administrative_area_level_1"]},
+            {"longText": "Suomi", "types": ["country"]},
+        ]
+        chosen = self._choose([self._place("Päijänne Öljy Åland", primary="lake", types=["lake"],
+                                           components=components)])
+        self.assertEqual(chosen["place_label"], "Päijänne Öljy Åland")
+        self.assertEqual(chosen["region"], "Hämeenlinna, Häme, Suomi")
+
+    def test_category_mapping_uses_polish_labels(self):
+        expected = {
+            "tourist_attraction": "Atrakcja turystyczna", "beach": "Plaża",
+            "natural_feature": "Miejsce przyrodnicze", "national_park": "Park", "park": "Park",
+            "garden": "Ogród", "hiking_area": "Szlak / teren spacerowy",
+            "scenic_spot": "Punkt widokowy", "observation_deck": "Punkt widokowy",
+            "historical_landmark": "Zabytek", "cultural_landmark": "Zabytek", "monument": "Zabytek",
+            "castle": "Zabytek", "museum": "Muzeum", "resort_hotel": "Hotel / resort",
+            "hotel": "Hotel / resort", "lodging": "Hotel / resort", "restaurant": "Restauracja",
+            "cafe": "Kawiarnia", "bar": "Bar", "mosque": "Świątynia", "church": "Świątynia",
+            "buddhist_temple": "Świątynia", "shrine": "Świątynia", "hindu_temple": "Świątynia",
+            "synagogue": "Świątynia", "place_of_worship": "Świątynia",
+            "marina": "Marina / port", "harbor": "Marina / port",
+        }
+        for primary, label in expected.items():
+            self.assertEqual(L.polish_category(primary, "English display"), label, primary)
+
+    def test_unknown_type_falls_back_to_display_name_then_cleaned_type(self):
+        self.assertEqual(L.polish_category("some_new_type", "Quirky Thing"), "Quirky Thing")
+        self.assertEqual(L.polish_category("some_new_type", ""), "Some new type")
+        self.assertEqual(L.polish_category("", ""), "")
+
+    def test_emoji_and_decorative_symbols_are_removed_from_names(self):
+        self.assertEqual(L.clean_place_name("🏖️ Plaża Zatoka ✨"), "Plaża Zatoka")
+        self.assertEqual(L.clean_place_name("★ Old Town ★"), "Old Town")
+        self.assertEqual(L.clean_place_name("👨‍👩‍👧 Family Park 🎡"), "Family Park")
+        self.assertEqual(L.clean_place_name("Ä Öinen Ålandia"), "Ä Öinen Ålandia")
+
+    def test_emoji_name_from_google_is_cleaned_in_the_result(self):
+        chosen = self._choose([self._place("🌅 Sunset Point 🌅", primary="scenic_spot", types=["scenic_spot"])])
+        self.assertEqual(chosen["place_label"], "Sunset Point")
+
+    def test_office_and_agency_types_never_become_the_main_label(self):
+        noise = ["travel_agency", "tour_agency", "local_government_office", "government_office",
+                 "real_estate_agency", "insurance_agency", "accounting", "lawyer", "atm", "bank",
+                 "car_dealer", "car_repair", "auto_parts_store", "moving_company", "storage",
+                 "corporate_office", "apartment_building", "condominium_complex"]
+        for kind in noise:
+            places = [self._place("Biuro Podróży Ex", primary=kind, types=[kind])]
+            self.assertIsNone(self._choose(places), kind)
+
+    def test_noise_is_dropped_but_a_real_place_next_to_it_wins(self):
+        places = [
+            self._place("Agencja Nieruchomości", primary="real_estate_agency", types=["real_estate_agency"],
+                        lat=self.LAT + 0.0001),
+            self._place("Fort Jaskółka", primary="historical_landmark", types=["historical_landmark"],
+                        lat=self.LAT + 0.0003),
+        ]
+        chosen = self._choose(places)
+        self.assertEqual(chosen["place_label"], "Fort Jaskółka")
+
+    def test_technical_unit_codes_are_not_names(self):
+        for code in ("TU-V01", "B12-4", "A3/12"):
+            self.assertTrue(L.is_technical_code(code), code)
+            self.assertIsNone(self._choose([self._place(code, primary="establishment", types=[])]), code)
+        self.assertFalse(L.is_technical_code("Route66"))
+        self.assertFalse(L.is_technical_code("Hotel 5"))
+
+    def test_tourist_attraction_beats_a_nearer_bar(self):
+        places = [
+            self._place("Pub Pod Lipą", primary="bar", types=["bar"], lat=self.LAT + 0.0001),
+            self._place("Wadi Shab", primary="tourist_attraction", types=["tourist_attraction"],
+                        lat=self.LAT + 0.0010),
+        ]
+        chosen = self._choose(places)
+        self.assertEqual(chosen["place_label"], "Wadi Shab")
+        self.assertEqual(chosen["category"], "Atrakcja turystyczna")
+
+    def test_nature_and_views_outrank_small_shops(self):
+        places = [
+            self._place("Corner Shop", primary="convenience_store", types=["convenience_store"],
+                        lat=self.LAT + 0.0001),
+            self._place("Zatoka Plaża", primary="beach", types=["beach"], lat=self.LAT + 0.0015),
+        ]
+        self.assertEqual(self._choose(places)["place_label"], "Zatoka Plaża")
+
+    def test_latin_name_with_diacritics_wins_a_tie_over_non_latin(self):
+        places = [
+            self._place("富士公園", primary="park", types=["park"], lat=self.LAT + 0.0001),
+            self._place("Śląski Park", primary="park", types=["park"], lat=self.LAT + 0.0002),
+        ]
+        self.assertEqual(self._choose(places)["place_label"], "Śląski Park")
+
+    def test_single_non_latin_match_is_not_rejected(self):
+        for label, primary in (("富士山", "natural_feature"), ("مسجد الشيخ", "mosque"), ("Ναός", "church")):
+            chosen = self._choose([self._place(label, primary=primary, types=[primary])])
+            self.assertIsNotNone(chosen, label)
+            self.assertEqual(chosen["place_label"], label)
+
+    def test_candidates_are_cleaned_unique_and_capped_at_five(self):
+        places = [self._place(f"Obiekt {i} 🌟", primary="tourist_attraction", types=["tourist_attraction"],
+                              lat=self.LAT + 0.0001 * (i + 1)) for i in range(7)]
+        places.append(self._place("Obiekt 0 🌟", primary="tourist_attraction", types=["tourist_attraction"],
+                                  lat=self.LAT + 0.0009))
+        places.append(self._place("Dentysta", primary="dentist", types=["dentist"], lat=self.LAT + 0.00005))
+        chosen = self._choose(places)
+        candidates = chosen["candidates"]
+        self.assertLessEqual(len(candidates), 5)
+        self.assertEqual(len({c["place_label"] for c in candidates}), len(candidates))
+        self.assertEqual(set(candidates[0].keys()), {"place_label", "category", "distance_m", "source"})
+        self.assertTrue(all("🌟" not in c["place_label"] for c in candidates))
+        self.assertTrue(all(c["source"] == "google" for c in candidates))
+        self.assertEqual(candidates[0]["place_label"], chosen["place_label"])
+
+    def test_candidates_are_stored_in_cache_and_document(self):
+        cache = GeocodeCache(None)
+        places = [
+            self._place("Fort A", primary="historical_landmark", types=["historical_landmark"]),
+            self._place("Plaża B", primary="beach", types=["beach"], lat=self.LAT + 0.0003),
+        ]
+        resolver = PlaceResolver(
+            cache, google_api_key=SECRET,
+            google_call=lambda lat, lon: L.choose_google_place(places, lat, lon),
+            nominatim=NominatimClient(opener=FakeOpener([]), sleep=lambda _s: None),
+        )
+        document = build_project_locations([MediaItem("a.jpg", "photo", iso(0), OMAN)], resolver=resolver)
+        stop = document["stops"][0]
+        self.assertEqual(stop["place_label"], "Fort A")
+        self.assertEqual([c["place_label"] for c in stop["candidates"]], ["Fort A", "Plaża B"])
+        self.assertEqual(cache.get(cache_key(*OMAN))["candidates"], stop["candidates"])
+
+
+class OsmNonPlaceTests(unittest.TestCase):
+    def test_boundary_and_highway_never_become_place_labels(self):
+        boundary = {"name": "Dhofar", "class": "boundary", "type": "administrative",
+                    "address": {"state": "Dhofar", "country": "Oman"}}
+        highway = {"name": "Route 31", "class": "highway", "type": "primary",
+                   "address": {"village": "Taqah", "state": "Dhofar", "country": "Oman"}}
+        for data, expected_region in ((boundary, "Dhofar, Oman"), (highway, "Taqah, Dhofar, Oman")):
+            place = L.nominatim_place(data)
+            self.assertEqual(place["place_label"], "", data["class"])
+            self.assertEqual(place["category"], "", data["class"])
+            self.assertEqual(place["region"], expected_region)
+            self.assertEqual(place["country"], "Oman")
+
+    def test_real_osm_place_keeps_its_name_and_type(self):
+        place = L.nominatim_place({"name": "Wadi Shab", "class": "tourism", "type": "attraction",
+                                   "address": {"village": "Tiwi", "state": "Ash Sharqiyah", "country": "Oman"}})
+        self.assertEqual(place["place_label"], "Wadi Shab")
+        self.assertEqual(place["category"], "attraction")
+
+    def test_accept_language_and_user_agent_are_sent_with_one_and_a_bit_seconds_spacing(self):
+        clock = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        opener = FakeOpener([nominatim_body(), nominatim_body()])
+        client = NominatimClient(opener=opener, sleep=sleep, clock=lambda: clock[0])
+        client.reverse(*OMAN)
+        client.reverse(*FAR)
+        url = opener.requests[0].full_url
+        self.assertIn("accept-language=pl%2Cen", url)
+        self.assertIn("addressdetails=1", url)
+        self.assertEqual(opener.requests[0].get_header("User-agent"), NOMINATIM_UA)
+        self.assertGreaterEqual(sleeps[0], 1.1)
+
+
+NOMINATIM_UA = "travel-photo-inventory/1.0 (local-desktop-app)"
+
+
+class AltitudeTests(unittest.TestCase):
+    def _ifd(self, metres, ref=0):
+        return {1: "N", 2: (23, 7, 24), 3: "E", 4: (58, 34, 4), 5: ref, 6: (metres * 10, 10)}
+
+    def test_altitude_above_sea_level(self):
+        self.assertEqual(L.photo_altitude_from_exif_ifd(self._ifd(120)), 120.0)
+
+    def test_altitude_below_sea_level_uses_ref_one(self):
+        self.assertEqual(L.photo_altitude_from_exif_ifd(self._ifd(35, ref=1)), -35.0)
+
+    def test_out_of_range_or_missing_altitude_is_rejected(self):
+        self.assertIsNone(L.photo_altitude_from_exif_ifd(self._ifd(9500)))
+        self.assertIsNone(L.photo_altitude_from_exif_ifd(self._ifd(600, ref=1)))
+        self.assertIsNone(L.photo_altitude_from_exif_ifd({1: "N", 2: (23, 7, 24), 3: "E", 4: (58, 34, 4)}))
+        self.assertIsNone(L.photo_altitude_from_exif_ifd(None))
+
+    def test_stop_altitude_is_median_in_whole_metres_and_none_when_missing(self):
+        items = [
+            MediaItem("a.jpg", "photo", iso(0), OMAN, "exif", 100.0),
+            MediaItem("b.jpg", "photo", iso(60), OMAN, "exif", 120.6),
+            MediaItem("c.jpg", "photo", iso(120), OMAN, "exif", 500.0),
+        ]
+        stop = group_stops(items)[0]
+        self.assertEqual(stop["altitude_m"], 121)  # median 120.6 rounded to whole metres
+        self.assertIsInstance(stop["altitude_m"], int)
+        bare = group_stops([MediaItem("d.jpg", "photo", iso(0), OMAN, "exif", None)])[0]
+        self.assertIsNone(bare["altitude_m"])
+
+    def test_altitude_survives_into_locations_json(self):
+        document = build_project_locations([MediaItem("a.jpg", "photo", iso(0), OMAN, "exif", -12.0)])
+        self.assertEqual(document["stops"][0]["altitude_m"], -12)
+        self.assertIn('"altitude_m": -12', json.dumps(document, indent=2))
+
+
+class CacheVersionTests(unittest.TestCase):
+    def _stale_google_entry(self):
+        cache = GeocodeCache(None)
+        cache.entries[cache_key(*OMAN)] = {
+            "place_label": "Old Name", "category": "", "region": "Old", "country": "Oman",
+            "source": "google", "cached_at": "2025-01-01T00:00:00+00:00",
+        }  # no cache_version: written by an older build
+        return cache
+
+    def test_stale_entry_is_refreshed_automatically_in_live_mode(self):
+        cache = self._stale_google_entry()
+        calls = []
+
+        def google_call(lat, lon):
+            calls.append((lat, lon))
+            return {"place_label": "New Name", "category": "Zabytek", "region": "Tiwi, Oman",
+                    "country": "Oman", "candidates": []}
+
+        resolver = PlaceResolver(cache, google_api_key=SECRET, google_call=google_call,
+                                 nominatim=NominatimClient(opener=FakeOpener([]), sleep=lambda _s: None))
+        place = resolver.place_for(*OMAN)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(place["place_label"], "New Name")
+        self.assertEqual(cache.get(cache_key(*OMAN))["cache_version"], L.CACHE_VERSION)
+
+    def test_stale_entry_without_key_is_refreshed_from_osm_in_live_mode(self):
+        cache = self._stale_google_entry()
+        opener = FakeOpener([nominatim_body(name="Fresh")])
+        resolver = PlaceResolver(cache, google_api_key="", nominatim=NominatimClient(opener=opener, sleep=lambda _s: None))
+        resolver.place_for(*OMAN)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(cache.get(cache_key(*OMAN))["source"], "osm")
+
+    def test_stale_entry_is_read_offline_without_any_network(self):
+        cache = self._stale_google_entry()
+        opener = FakeOpener([])
+        resolver = PlaceResolver(cache, google_api_key=SECRET, live=False,
+                                 google_call=lambda *_a: self.fail("offline must not call google"),
+                                 nominatim=NominatimClient(opener=opener, sleep=lambda _s: None))
+        self.assertEqual(resolver.place_for(*OMAN)["place_label"], "Old Name")
+        self.assertEqual(opener.requests, [])
+
+    def test_current_version_google_entry_is_not_refetched(self):
+        cache = GeocodeCache(None)
+        cache.put(cache_key(*OMAN), {"place_label": "Kept", "source": "google", "cached_at": "x"})
+        resolver = PlaceResolver(cache, google_api_key=SECRET,
+                                 google_call=lambda *_a: self.fail("current entry must be used"),
+                                 nominatim=NominatimClient(opener=FakeOpener([]), sleep=lambda _s: None))
+        self.assertEqual(resolver.place_for(*OMAN)["place_label"], "Kept")
+
+
+class ProductionDefaultsTests(unittest.TestCase):
+    def test_constants_match_the_agreed_contract(self):
+        self.assertEqual(L.GOOGLE_LANGUAGE, "en")
+        self.assertEqual(L.GOOGLE_RADIUS_M, 200.0)
+        self.assertEqual(L.GOOGLE_MAX_RESULTS, 10)
+        self.assertEqual(L.CACHE_VERSION, 2)
+        self.assertEqual(L.MAX_CANDIDATES, 5)
+        self.assertEqual(L.NOMINATIM_MAX_LIVE_REQUESTS, 40)
+        self.assertNotIn("pl,en", L.GOOGLE_FIELD_MASK)
 
 
 if __name__ == "__main__":
