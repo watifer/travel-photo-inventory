@@ -2115,6 +2115,11 @@ class CreatorWebTests(unittest.TestCase):
         (newer / "storyboard.json").write_text(json.dumps({"scenes": [
             {"scene_type": "title_card", "photo_id": None, "caption": "Intro"},
         ]}), encoding="utf-8")
+        # File timestamps come from a coarse clock, so files written in the same tick would tie.
+        # Make the newer project's activity explicitly later.
+        later = time.time() + 60
+        for path in newer.iterdir():
+            os.utime(path, (later, later))
 
         listed = self.app.list_projects()
         self.assertEqual([item["project_id"] for item in listed[:2]], ["newer-trip", self.project_id])
@@ -2760,8 +2765,9 @@ class CreatorMergeHttpTests(unittest.TestCase):
             _status, first = self.json_request("/api/merge/sources")
             _status, second = self.json_request("/api/merge/sources")
         order = [(item["project_id"], item["variant"]) for item in first["sources"]]
-        # Newest first; equal mtimes are ordered by project_id, then variant (ascending).
-        self.assertEqual(order, [("oman-cz2", "final"), ("oman-cz1", "final"), ("oman-cz2", "draft")])
+        # Newest first; equal MP4 mtimes are ordered by the project's last activity (oman-cz2 was edited
+        # later), then by project name, project_id and variant.
+        self.assertEqual(order, [("oman-cz2", "final"), ("oman-cz2", "draft"), ("oman-cz1", "final")])
         self.assertEqual(order, [(item["project_id"], item["variant"]) for item in second["sources"]])
         mtimes = [item["mtime"] for item in first["sources"]]
         self.assertEqual(mtimes, sorted(mtimes, reverse=True))

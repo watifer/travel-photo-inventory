@@ -2345,8 +2345,10 @@
             `Zapisano bezpiecznie ${completed} z ${completed + pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`;
       }
       function formatProjectDate(projectData) {
+        // Cards show the last modification (saved edits, renders, voice-over swaps), not the creation date.
+        if (projectData.updated_at_label) return projectData.updated_at_label;
         if (projectData.created_at_label) return projectData.created_at_label;
-        const date = new Date(projectData.created_at);
+        const date = new Date(projectData.updated_at || projectData.created_at);
         if (!Number.isFinite(date.getTime())) return "Bez daty";
         return new Intl.DateTimeFormat("pl-PL", {
           day: "2-digit", month: "2-digit", year: "numeric",
@@ -5560,7 +5562,7 @@
         return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${secs}` : `${minutes}:${secs}`;
       }
       function mergeItemLabel(item) {
-        return [item.project_id || item.project_title, item.variant_label, item.resolution, item.duration_s != null ? formatMinutes(item.duration_s) : null]
+        return [item.project_name || item.project_id || item.project_title, item.variant_label, item.resolution, item.duration_s != null ? formatMinutes(item.duration_s) : null]
           .filter(Boolean)
           .join(" · ");
       }
@@ -5586,7 +5588,8 @@
       function fillMergeMeta(meta, item, extras = []) {
         const segments = [];
         const subtitle = (item.project_title || "").trim();
-        if (subtitle && subtitle !== item.project_id) segments.push([document.createTextNode(`Tytuł: ${subtitle}`)]);
+        const shownName = (item.project_name || item.project_id || "").trim();
+        if (subtitle && subtitle !== shownName && subtitle !== item.project_id) segments.push([document.createTextNode(`Tytuł: ${subtitle}`)]);
         const rendered = formatDateTime(item.mtime);
         if (rendered) {
           const when = document.createElement("strong");
@@ -5854,9 +5857,10 @@
       function openMergePreview(item) {
         const video = $("mergePreviewVideo");
         const heading = $("mergePreviewTitle");
-        heading.replaceChildren(document.createTextNode(item.project_id));
+        const shownName = item.project_name || item.project_id;
+        heading.replaceChildren(document.createTextNode(shownName));
         const subtitle = (item.project_title || "").trim();
-        if (subtitle && subtitle !== item.project_id) {
+        if (subtitle && subtitle !== shownName && subtitle !== item.project_id) {
           const extra = document.createElement("span");
           extra.className = "merge-preview-subtitle";
           extra.textContent = ` · ${subtitle}`;
