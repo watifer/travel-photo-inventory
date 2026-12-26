@@ -1613,6 +1613,38 @@
           <button class="btn ghost" id="clearKey">Usuń zapisany klucz</button>
         </div>
         <div class="field">
+          <label for="googleTtsKey">Klucz Google Cloud TTS (głos Iapetus, Chirp 3 HD)</label
+          ><input
+            id="googleTtsKey"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Wklej klucz, aby zapisać lub zmienić"
+          />
+          <div class="muted" id="googleTtsKeyStatus"></div>
+          <button class="btn ghost" id="clearGoogleTtsKey" type="button">Usuń zapisany klucz Google Cloud</button>
+          <div class="help">Wymaga włączonego Cloud Text-to-Speech API w projekcie Google Cloud.</div>
+        </div>
+        <div class="field">
+          <label for="elevenlabsKey">Klucz ElevenLabs API (głos Daw czyta)</label
+          ><input
+            id="elevenlabsKey"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Wklej klucz, aby zapisać lub zmienić"
+          />
+          <div class="muted" id="elevenlabsKeyStatus"></div>
+          <button class="btn ghost" id="clearElevenlabsKey" type="button">Usuń zapisany klucz ElevenLabs</button>
+        </div>
+        <div class="field">
+          <label for="elevenlabsModel">Model ElevenLabs</label>
+          <select id="elevenlabsModel">
+            <option value="eleven_v4_turbo">eleven_v4_turbo — oszczędny (2× więcej znaków)</option>
+            <option value="eleven_v4">eleven_v4 — najwyższa ekspresja</option>
+            <option value="eleven_multilingual_v2">eleven_multilingual_v2 — stabilny</option>
+            <option value="eleven_flash_v2_5">eleven_flash_v2_5 — szybki</option>
+          </select>
+        </div>
+        <div class="field">
           <label>Model dla scenariusza i pomysłów</label
           ><select id="mainModel">
             <option value="">Wybierz model…</option>
@@ -5916,6 +5948,9 @@
             : "Brak zapisanego klucza";
           populateModelSelects(s.model, s.vision_model);
           $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
+          $("googleTtsKeyStatus").textContent = cloudKeyStatusText(s.google_cloud_key, "Google Cloud");
+          $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(s.elevenlabs_key, "ElevenLabs");
+          $("elevenlabsModel").value = s.elevenlabs_model || "eleven_v4_turbo";
           populateTtsModelChoices($("ttsModel").value);
           $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
           $("useFolderTags").checked = !!s.use_folder_tags;
@@ -5946,6 +5981,22 @@
           toast(e.message);
         }
       };
+      function cloudKeyStatusText(info, label) {
+        return info && info.masked
+          ? "Klucz " + label + " ustawiony: " + info.masked
+          : "Brak zapisanego klucza " + label;
+      }
+      const clearCloudKey = async (provider, statusId, label) => {
+        try {
+          const s = await api("/api/settings", { clear_provider_key: provider });
+          $(statusId).textContent = cloudKeyStatusText(provider === "google_cloud" ? s.google_cloud_key : s.elevenlabs_key, label);
+          toast("Zapisany klucz " + label + " usunięty");
+        } catch (e) {
+          toast(e.message);
+        }
+      };
+      $("clearGoogleTtsKey").onclick = () => clearCloudKey("google_cloud", "googleTtsKeyStatus", "Google Cloud");
+      $("clearElevenlabsKey").onclick = () => clearCloudKey("elevenlabs", "elevenlabsKeyStatus", "ElevenLabs");
       $("fetchModels").onclick = async () => {
         try {
           const keepMain = $("mainModel").value,
@@ -5981,9 +6032,16 @@
             vision_model: $("visionModel").value,
             tts_model: $("ttsModel").value.trim(),
             tts_max_requests_per_minute: ttsRpm,
+            google_cloud_api_key: $("googleTtsKey").value,
+            elevenlabs_api_key: $("elevenlabsKey").value,
+            elevenlabs_model: $("elevenlabsModel").value,
             use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";
+          $("googleTtsKey").value = "";
+          $("elevenlabsKey").value = "";
+          $("googleTtsKeyStatus").textContent = cloudKeyStatusText(r.google_cloud_key, "Google Cloud");
+          $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(r.elevenlabs_key, "ElevenLabs");
           $("keyStatus").textContent = r.key.masked
             ? "Klucz ustawiony: " + r.key.masked
             : "Brak zapisanego klucza";

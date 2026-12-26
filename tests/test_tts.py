@@ -191,8 +191,8 @@ class TtsTests(unittest.TestCase):
         config = load_tts_config("/does/not/exist/config.yaml")
         self.assertEqual(config.model, "gemini-2.5-flash-preview-tts")
         self.assertEqual(
-            list(config.voices), ["bodi", "cruz", "neno", "mako", "marek", "zofia"],
-            "the bundled default set is loaded dynamically from tts.voices",
+            list(config.voices), ["bodi", "cruz", "neno", "mako", "marek", "zofia", "iapetus", "daw_czyta"],
+            "the bundled default set is loaded dynamically from tts.voices, plus built-in cloud voices",
         )
         self.assertEqual(config.voices["bodi"]["gemini_voice"], "Bodi")
         self.assertEqual(config.voices["cruz"]["gemini_voice"], "Cruz")
@@ -373,7 +373,8 @@ class TtsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             config = load_tts_config(path)
-        self.assertEqual(list(config.voices), ["moj_lektor", "raw-2"])
+        self.assertEqual(list(config.voices)[:2], ["moj_lektor", "raw-2"])
+        self.assertEqual(list(config.voices)[2:], ["iapetus", "daw_czyta"], "built-in cloud voices are always appended")
         self.assertEqual(config.voices["moj_lektor"]["gemini_voice"], "Kore")
         self.assertEqual(config.voices["moj_lektor"]["style_prompt"], "Czytaj bardzo spokojnie.")
         self.assertEqual(config.voices["raw-2"]["style_prompt"], "")
