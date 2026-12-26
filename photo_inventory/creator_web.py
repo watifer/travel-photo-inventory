@@ -294,6 +294,58 @@ def normalize_music_volume(value: Any) -> float:
     return min(MUSIC_VOLUME_LEVELS, key=lambda level: abs(level - number))
 
 
+def _write_json_keep_mtime(path: Path, payload: dict[str, Any], keep_mtime_ns: int | None = None) -> None:
+    """Write a read-time default or migration without counting it as a user edit.
+
+    Listing projects reads state; when that read fills in defaults or migrates an old file, the file
+    keeps its previous modification time (or the given one), so "last modified" reflects real edits.
+    """
+    previous_ns = keep_mtime_ns
+    if previous_ns is None and path.exists():
+        previous_ns = path.stat().st_mtime_ns
+    _atomic_write_json(path, payload)
+    if previous_ns is not None:
+        try:
+            os.utime(path, ns=(path.stat().st_atime_ns, previous_ns))
+        except OSError:
+            pass
+
+
+def _project_activity_at(folder: Path, state_file_data: Any = None) -> datetime | None:
+    """Latest modification time inside a project folder (files only, hidden and *.tmp skipped).
+
+    Any saved change (storyboard, comments, renders, quick voice-over swaps, TTS cache) touches a
+    file below the folder, so the newest file mtime is the project's "last modified" moment. An
+    optional `updated_at` stored in creator_state.json counts too; the later of the two wins.
+    """
+    candidates: list[datetime] = []
+    if isinstance(state_file_data, dict) and isinstance(state_file_data.get("state"), dict):
+        stored = _parse_project_datetime(state_file_data["state"].get("updated_at"))
+        if stored is not None:
+            candidates.append(stored)
+    newest_ns: int | None = None
+    for current, dirnames, filenames in os.walk(folder, followlinks=False):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".") and not os.path.islink(os.path.join(current, name))]
+        for name in filenames:
+            if name.startswith(".") or name.endswith(".tmp"):
+                continue
+            path = Path(current, name)
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                mtime_ns = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if newest_ns is None or mtime_ns > newest_ns:
+                newest_ns = mtime_ns
+    if newest_ns is not None:
+        candidates.append(datetime.fromtimestamp(newest_ns / 1_000_000_000, tz=timezone.utc))
+    if not candidates:
+        folder_stat = folder.stat()
+        candidates.append(datetime.fromtimestamp(folder_stat.st_mtime, tz=timezone.utc))
+    return max(candidates)
+
+
 def _parse_project_datetime(value: Any) -> datetime | None:
     if isinstance(value, (int, float)) and math.isfinite(value):
         try:
@@ -794,7 +846,10 @@ class CreatorApp:
             else:
                 state.pop("ai_include_videos", None)
             if (folder / "manifest.json").is_file() and not (folder / "manifest.json").is_symlink():
-                _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state})
+                _write_json_keep_mtime(
+                    path, {"schema_version": CREATOR_STATE_SCHEMA, "state": state},
+                    (folder / "manifest.json").stat().st_mtime_ns,
+                )
             return state
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -808,7 +863,7 @@ class CreatorApp:
                     raw_state["subtitle"] = ""
                 if "ai_include_videos" not in raw_state and _manifest_has_video(folder):
                     raw_state["ai_include_videos"] = True
-                    _atomic_write_json(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state, voice_ids=voice_ids)})
+                    _write_json_keep_mtime(path, {"schema_version": CREATOR_STATE_SCHEMA, "state": _clean_state(raw_state, voice_ids=voice_ids)})
                 state = _clean_state(raw_state, base=default_state, voice_ids=voice_ids)
                 if "ai_include_videos" not in raw_state:
                     state.pop("ai_include_videos", None)
@@ -1100,17 +1155,25 @@ class CreatorApp:
                 local_created = created.astimezone()
                 summary["created_at"] = created.isoformat()
                 summary["created_at_label"] = local_created.strftime("%d.%m.%Y · %H:%M")
-                summary["group_key"] = local_created.strftime("%Y-%m")
-                summary["_created_sort"] = created.timestamp()
+                try:
+                    raw_state_file = json.loads((resolved_folder / "creator_state.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    raw_state_file = None
+                updated = _project_activity_at(resolved_folder, raw_state_file)
+                local_updated = updated.astimezone()
+                summary["updated_at"] = updated.isoformat(timespec="seconds")
+                summary["updated_at_label"] = local_updated.strftime("%d.%m.%Y · %H:%M")
+                summary["group_key"] = local_updated.strftime("%Y-%m")
+                summary["_updated_sort"] = updated.timestamp()
                 summary.pop("state", None)
                 summary.pop("storyboard", None)
                 summary.pop("concepts", None)
                 result.append(summary)
             except (OSError, ValueError, json.JSONDecodeError, OverflowError):
                 continue
-        result.sort(key=lambda item: (item["_created_sort"], item["project_id"]), reverse=True)
+        result.sort(key=lambda item: (item["_updated_sort"], item["project_id"]), reverse=True)
         for item in result:
-            item.pop("_created_sort", None)
+            item.pop("_updated_sort", None)
         return result
 
     def project(self, project_id: str) -> dict[str, Any]:
@@ -2682,17 +2745,24 @@ class CreatorApp:
             self._merge_probe_cache[key] = info
         return info
 
-    def _merge_project_title(self, slug: str, folder: Path) -> str:
+    def _merge_project_names(self, slug: str, folder: Path) -> tuple[str, str]:
+        """(project name, storyboard title). The name follows the project cards: saved project_name, else the id.
+
+        Read the saved name without _state(), which would also load the TTS voice catalog. The state is
+        nested under "state", and legacy files keep the name in "title" (same rule as _state()).
+        """
         try:
             title = self._read_json(folder / "storyboard.json", "scenariusza").get("title")
         except (ValueError, OSError, json.JSONDecodeError):
             title = None
-        # Read only the saved name; the full _state() also loads the TTS voice catalog.
         try:
-            state_name = self._read_json(folder / "creator_state.json", "stanu projektu").get("project_name")
+            raw = self._read_json(folder / "creator_state.json", "stanu projektu").get("state")
         except (ValueError, OSError, json.JSONDecodeError):
-            state_name = None
-        return str(title or state_name or slug)
+            raw = None
+        raw = raw if isinstance(raw, dict) else {}
+        name = raw.get("project_name") if "project_name" in raw else raw.get("title")
+        name = name.strip() if isinstance(name, str) else ""
+        return name or slug, str(title or name or slug)
 
     def _merge_source(self, project_id: Any, variant: Any) -> dict[str, Any]:
         if not isinstance(project_id, str) or not isinstance(variant, str) or variant not in self.MERGE_VARIANT_FILES:
@@ -2708,7 +2778,8 @@ class CreatorApp:
                 f"Projekt „{slug}” nie ma już wyrenderowanego filmu w jakości {self.MERGE_VARIANT_LABELS[variant]}. "
                 "Wyrenderuj go ponownie albo usuń z kolejki."
             )
-        return {"project_id": slug, "variant": variant, "path": path, "title": self._merge_project_title(slug, folder)}
+        project_name, project_title = self._merge_project_names(slug, folder)
+        return {"project_id": slug, "variant": variant, "path": path, "title": project_title, "project_name": project_name}
 
     def merge_sources(self) -> dict[str, Any]:
         ffmpeg_ok = True
@@ -2726,14 +2797,19 @@ class CreatorApp:
                     slug = safe_project_id(folder.name)
                 except ValueError:
                     continue
+                project_activity: float | None = None
                 for variant, filename in self.MERGE_VARIANT_FILES.items():
                     path = self._profile_output_file(folder, variant) or folder / filename
                     if path.is_symlink() or not path.is_file():
                         continue  # projects without a rendered MP4 are skipped silently
                     stat = path.stat()
+                    if project_activity is None:
+                        project_activity = _project_activity_at(folder).timestamp()
+                    project_name, project_title = self._merge_project_names(slug, folder)
                     item: dict[str, Any] = {
                         "project_id": slug,
-                        "project_title": self._merge_project_title(slug, folder),
+                        "project_name": project_name,
+                        "project_title": project_title,
                         "variant": variant,
                         "variant_label": self.MERGE_VARIANT_LABELS[variant],
                         "size_mb": round(stat.st_size / (1024 * 1024), 1),
@@ -2759,7 +2835,8 @@ class CreatorApp:
                             })
                         except (OSError, ValueError) as exc:
                             item["error"] = str(exc)[:300]
-                    sort_key = (-stat.st_mtime_ns, slug, variant)
+                    # Newest rendered file first; ties by project activity, then name, id and variant.
+                    sort_key = (-stat.st_mtime_ns, -(project_activity or 0.0), project_name.casefold(), slug, variant)
                     sources.append((sort_key, item))
         sources = [item for _key, item in sorted(sources, key=lambda pair: pair[0])]
         if not ffmpeg_ok:
