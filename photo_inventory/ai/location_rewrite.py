@@ -22,6 +22,8 @@ Dostajesz jeden podpis jednej sceny oraz dane miejsca z GPS. Zwróć wyłącznie
 Zasady wspólne:
 - Pisz poprawną polszczyzną. Zachowaj styl, ton, osobę gramatyczną i mniej więcej tę samą długość podpisu,
   bo scena trwa około 4–5 sekund i tekst musi się zmieścić w tym rytmie. Nie rozwlekaj.
+- Po wpleceniu nazwy miejsca zachowaj zwięzłość zbliżoną do oryginału: w razie potrzeby skróć zbędny
+  przymiotnik opisowy, zamiast wydłużać czas czytania ponad 5–6 sekund.
 - Nie wymyślaj przeżyć, odczuć z pierwszej ręki, posiłków, cen, godzin otwarcia, ocen ani faktów
   encyklopedycznych. Nie dopisuj wykładu o historii miejsca. Używaj tylko tego, co jest w podpisie
   albo w danych miejsca.

@@ -1198,6 +1198,93 @@ def update_item_override(document: dict[str, Any], filename: str, *, custom_labe
     return resolve_item_location(document, filename)
 
 
+AI_TRIP_SUMMARY_MAX_PLACES = 25
+
+
+def _latin_only(value: Any) -> str:
+    """Keep only the Latin-alphabet parts of a comma-separated place string (a country, a region)."""
+    if not isinstance(value, str):
+        return ""
+    parts = [part.strip() for part in _ADDRESS_SPLIT_RE.split(clean_place_name(value))]
+    kept = [part for part in parts if part and is_latin_name(part) and not _PLUS_CODE_RE.search(part)]
+    return ", ".join(kept)
+
+
+def _confident_auto_place(name: str, category: str) -> bool:
+    """An automatically found name is passed to the AI only when it is Latin, categorised and not technical."""
+    return (
+        bool(name)
+        and is_latin_name(name)
+        and bool(category.strip())
+        and not is_technical_code(name)
+        and not _PLUS_CODE_RE.search(name)
+    )
+
+
+def build_ai_location_context(locations_data: Any, item_names: Iterable[str] | None = None) -> dict[str, Any]:
+    """Compact, confidence-filtered place context for the AI prompts. Pure, never raises.
+
+    Returns {"enabled", "trip_summary", "by_item"}; by_item is keyed by file name. A file the user
+    switched to "Brak" carries only user_disabled=True and no place name. Coordinates never appear here.
+    """
+    empty: dict[str, Any] = {"enabled": False, "trip_summary": "", "by_item": {}}
+    if not isinstance(locations_data, Mapping) or locations_data.get("enabled") is False:
+        return empty
+    wanted = set(item_names) if item_names is not None else None
+    by_item: dict[str, dict[str, Any]] = {}
+    ordered_places: list[tuple[str, float | None]] = []
+    countries: list[str] = []
+    regions: list[str] = []
+    for filename in gps_item_names(locations_data):
+        if wanted is not None and filename not in wanted:
+            continue
+        info = resolve_item_location(locations_data, filename)
+        if not info["has_gps"]:
+            continue
+        if info["disabled"]:
+            by_item[filename] = {"place": "", "category": "", "region": "", "country": "",
+                                 "altitude_m": None, "user_disabled": True}
+            continue
+        category = info["category"]
+        if info["custom_label"]:
+            place = clean_place_name(info["custom_label"])  # verified by the user: highest confidence
+        else:
+            candidate = clean_place_name(info["place_label"])
+            place = candidate if _confident_auto_place(candidate, category) else ""
+        region = _latin_only(info["region"])
+        country = _latin_only(info["country"])
+        altitude = info["altitude_m"]
+        if not isinstance(altitude, (int, float)) or isinstance(altitude, bool) or altitude < ALTITUDE_LABEL_MIN_M:
+            altitude = None
+        if not (place or region or country or altitude is not None):
+            continue
+        by_item[filename] = {"place": place, "category": category if place else "", "region": region,
+                             "country": country, "altitude_m": altitude, "user_disabled": False}
+        if place:
+            ordered_places.append((place, altitude))
+        if country and country not in countries:
+            countries.append(country)
+        if region and region not in regions:
+            regions.append(region)
+    seen: set[str] = set()
+    place_parts: list[str] = []
+    for place, altitude in ordered_places:
+        if place in seen:
+            continue
+        seen.add(place)
+        if len(place_parts) >= AI_TRIP_SUMMARY_MAX_PLACES:
+            break
+        place_parts.append(f"{place} (ok. {round(altitude)} m)" if altitude is not None else place)
+    summary_parts = []
+    if countries:
+        summary_parts.append("Kraje: " + ", ".join(countries) + ".")
+    if regions:
+        summary_parts.append("Regiony: " + ", ".join(regions) + ".")
+    if place_parts:
+        summary_parts.append("Miejsca w kolejności przystanków: " + "; ".join(place_parts) + ".")
+    return {"enabled": True, "trip_summary": " ".join(summary_parts), "by_item": by_item}
+
+
 def _unique(values: Iterable[str]) -> list[str]:
     seen: list[str] = []
     for value in values:

@@ -2175,6 +2175,20 @@ class CreatorApp:
     def _gps_enabled(self, folder: Path) -> bool:
         return self._state(folder).get("use_gps_locations") is not False
 
+    def _ai_location_context(self, folder: Path) -> dict[str, Any] | None:
+        """Fresh, filtered place context for the AI prompts; None when GPS is off or unavailable (no GPS data sent)."""
+        if not self._gps_enabled(folder):
+            return None
+        try:
+            data = _locations.load_project_locations(folder)
+            if not data:
+                return None
+            names = [photo.get("relative_path") for photo in self._manifest(folder)["photos"]
+                     if isinstance(photo, dict) and isinstance(photo.get("relative_path"), str)]
+            return _locations.build_ai_location_context(data, names)
+        except Exception:  # GPS context is optional and must never block an AI job
+            return None
+
     @staticmethod
     def _disable_saved_locations(folder: Path) -> None:
         """Keep locations.json (manual edits survive) but mark it disabled."""
@@ -2748,6 +2762,7 @@ class CreatorApp:
                 import io
                 from .ai.pipeline import run_concepts, run_describe
                 output = io.StringIO()
+                location_context = self._ai_location_context(folder)
                 set_phase = getattr(update, "set_phase", lambda _phase: None)
                 set_phase("describe")
                 described = run_describe(
@@ -2773,6 +2788,7 @@ class CreatorApp:
                         project_dir=folder, ordering_mode=state.get("ordering_mode", "auto"),
                         focus_person=state.get("focus_person"), narrator_mode=state.get("narrator_mode", "auto"),
                         participants=state.get("credit_people", ""), execute=True, stream=io.StringIO(),
+                        location_context=location_context,
                     )
                     concepts_doc = self._read_json(concepts_path, "pomysłów na opowieść")
                 return {"concepts": concepts_doc, "completed_count": completed, "total_count": total}
@@ -2801,6 +2817,7 @@ class CreatorApp:
                     answers=payload.get("answers", state.get("answers", "")),
                     story_style=payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE)),
                     execute=True, force=bool(payload.get("force")), stream=io.StringIO(),
+                    location_context=self._ai_location_context(folder),
                 )
                 return json.loads((folder / "story_concepts.json").read_text(encoding="utf-8"))
             return self._start_job("Przygotowuję trzy różne pomysły…", do_concepts, project_id=project_id, job_type="concepts")
@@ -2910,7 +2927,7 @@ class CreatorApp:
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 15)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
-                    progress_callback=update,
+                    progress_callback=update, location_context=self._ai_location_context(folder),
                 )
                 storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
                 if isinstance(storyboard_doc.get("scenes"), list):
