@@ -1020,6 +1020,14 @@ def build_project_locations(
     if previous and isinstance(previous.get("stops"), list):
         apply_manual_edits(stops, [s for s in previous["stops"] if isinstance(s, dict)])
 
+    # Per-file overrides survive a rescan for files that are still in the project.
+    present = {item.name for item in working}
+    overrides = {
+        name: dict(entry)
+        for name, entry in clean_item_overrides(previous.get("item_overrides") if previous else None).items()
+        if name in present
+    }
+
     return {
         "version": SCHEMA_VERSION,
         "enabled": True,
@@ -1029,7 +1037,165 @@ def build_project_locations(
         "stops": stops,
         "in_transit": in_transit,
         "items_without_gps": without_gps,
+        "item_overrides": overrides,
     }
+
+
+# ---------------------------------------------------------------- per-file overrides and lookup
+
+ITEM_NAME_MAX_CHARS = 500
+ALTITUDE_LABEL_MIN_M = 250.0  # below this the altitude is not shown or used
+
+
+def clean_item_overrides(raw: Any) -> dict[str, dict[str, Any]]:
+    """Old files have no `item_overrides` key: that means no overrides, never an error."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for name, entry in raw.items():
+        if not isinstance(name, str) or not name or not isinstance(entry, dict):
+            continue
+        label = entry.get("custom_label")
+        cleaned[name] = {
+            "custom_label": label.strip() if isinstance(label, str) else "",
+            "disabled": entry.get("disabled") is True,
+        }
+    return cleaned
+
+
+def _stop_candidate_labels(stop: Mapping[str, Any]) -> list[str]:
+    labels = [str(stop.get("place_label") or "")]
+    for candidate in stop.get("candidates") or []:
+        if isinstance(candidate, Mapping):
+            labels.append(str(candidate.get("place_label") or ""))
+    return _dedupe_labels(labels)
+
+
+def _dedupe_labels(values: Iterable[str]) -> list[str]:
+    seen: list[str] = []
+    for value in values:
+        text = value.strip() if isinstance(value, str) else ""
+        if text and text not in seen:
+            seen.append(text)
+    return seen
+
+
+def _locate(locations_data: Mapping[str, Any], filename: str) -> tuple[Mapping[str, Any] | None, bool]:
+    """(record, is_stop). The record is the stop or the in-transit entry that holds the file."""
+    for stop in locations_data.get("stops") or []:
+        if isinstance(stop, Mapping) and filename in (stop.get("items") or []):
+            return stop, True
+    for record in locations_data.get("in_transit") or []:
+        if isinstance(record, Mapping) and record.get("item") == filename and _valid_stop_point(record):
+            return record, False
+    return None, False
+
+
+def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
+    """What a single photo or clip shows: its name, candidates and state. Pure, never raises.
+
+    The per-file override wins; without one, the stop-level custom_label/disabled from Part 1 apply.
+    """
+    empty = {
+        "item": filename if isinstance(filename, str) else "",
+        "has_gps": False,
+        "active_label": "",
+        "place_label": "",
+        "custom_label": "",
+        "disabled": False,
+        "candidates": [],
+        "category": "",
+        "region": "",
+        "country": "",
+        "altitude_m": None,
+    }
+    if not isinstance(locations_data, Mapping) or not isinstance(filename, str) or not filename:
+        return empty
+    record, is_stop = _locate(locations_data, filename)
+    if record is None:
+        return empty
+    overrides = clean_item_overrides(locations_data.get("item_overrides"))
+    override = overrides.get(filename)
+    if override is not None:
+        custom_label, disabled = override["custom_label"], override["disabled"]
+    elif is_stop:
+        custom_label = str(record.get("custom_label") or "").strip()
+        disabled = record.get("disabled") is True
+    else:
+        custom_label, disabled = "", False
+
+    place_label = str(record.get("place_label") or "").strip() if is_stop else ""
+    region = str(record.get("region") or "").strip()
+    altitude = record.get("altitude_m") if is_stop else None
+    altitude_m = altitude if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= ALTITUDE_LABEL_MIN_M else None
+    candidates = _stop_candidate_labels(record) if is_stop else []
+    active = "" if disabled else (custom_label or place_label or region)
+    return {
+        "item": filename,
+        "has_gps": True,
+        "active_label": active,
+        "place_label": place_label,
+        "custom_label": custom_label,
+        "disabled": disabled,
+        "candidates": candidates,
+        "category": str(record.get("category") or "").strip() if is_stop else "",
+        "region": region,
+        "country": str(record.get("country") or "").strip(),
+        "altitude_m": altitude_m,
+    }
+
+
+def gps_item_names(locations_data: Any) -> list[str]:
+    """Every file that has coordinates: stops first, then transit points. Order is stable."""
+    if not isinstance(locations_data, Mapping):
+        return []
+    names: list[str] = []
+    for stop in locations_data.get("stops") or []:
+        if isinstance(stop, Mapping):
+            names.extend(str(name) for name in stop.get("items") or [] if isinstance(name, str))
+    for record in locations_data.get("in_transit") or []:
+        if isinstance(record, Mapping) and _valid_stop_point(record) and isinstance(record.get("item"), str):
+            names.append(record["item"])
+    return _unique(names)
+
+
+def known_item_names(locations_data: Any) -> set[str]:
+    """Every file the document knows about, with or without GPS."""
+    if not isinstance(locations_data, Mapping):
+        return set()
+    names = set(gps_item_names(locations_data))
+    names.update(str(name) for name in locations_data.get("items_without_gps") or [] if isinstance(name, str))
+    return names
+
+
+def validate_item_name(name: Any) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Nie podano zdjęcia ani klipu.")
+    if len(name) > ITEM_NAME_MAX_CHARS or any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError("Nieprawidłowa nazwa pliku.")
+    return name
+
+
+def update_item_override(document: dict[str, Any], filename: str, *, custom_label: Any = None, disabled: Any = None,
+                         label_given: bool = False, disabled_given: bool = False) -> dict[str, Any]:
+    """Change one file's override in place and return its resolved state.
+
+    A new override starts from what the file shows now, so the untouched field keeps its value.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("Nie ma jeszcze rozpoznanych miejsc.")
+    current = resolve_item_location(document, filename)
+    if not current["has_gps"]:
+        raise ValueError("Nie ma GPS dla tego zdjęcia, więc nie ma czego zmieniać.")
+    overrides = clean_item_overrides(document.get("item_overrides"))
+    entry = overrides.get(filename) or {"custom_label": current["custom_label"], "disabled": current["disabled"]}
+    if label_given:
+        entry["custom_label"] = custom_label
+    if disabled_given:
+        entry["disabled"] = disabled
+    overrides[filename] = entry
+    document["item_overrides"] = overrides
+    return resolve_item_location(document, filename)
 
 
 def _unique(values: Iterable[str]) -> list[str]:

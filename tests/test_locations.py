@@ -994,5 +994,152 @@ class ProductionDefaultsTests(unittest.TestCase):
         self.assertNotIn("pl,en", L.GOOGLE_FIELD_MASK)
 
 
+class ItemOverrideAndResolveTests(unittest.TestCase):
+    """Per-file overrides, resolve_item_location and the 250 m altitude rule (offline)."""
+
+    def _doc(self, **extra):
+        stop = {
+            "stop_id": "stop_001", "lat": 23.1, "lon": 58.5,
+            "start_time": "2026-05-01T08:00:00", "end_time": "2026-05-01T09:00:00",
+            "photo_count": 2, "video_count": 0, "items": ["day/a1.jpg", "day/a2.jpg"],
+            "altitude_m": 312, "place_label": "Muzeum Narodowe", "category": "muzeum",
+            "region": "Małopolska", "country": "Polska",
+            "candidates": [
+                {"place_label": "Muzeum Narodowe", "category": "muzeum", "distance_m": 12, "source": "google"},
+                {"place_label": "Muzeum Narodowe", "category": "muzeum", "distance_m": 14, "source": "google"},
+                {"place_label": "", "category": "", "distance_m": 20, "source": "google"},
+                {"place_label": "Park Miejski", "category": "park", "distance_m": 80, "source": "google"},
+            ],
+            "custom_label": "", "disabled": False,
+        }
+        transit = {"item": "day/clip.mp4", "region": "Podlasie", "country": "Polska", "lat": 23.2, "lon": 58.6}
+        document = {
+            "version": L.SCHEMA_VERSION, "enabled": True, "updated_at": "2026-05-01T10:00:00",
+            "provider_summary": "google", "warnings": [], "stops": [stop], "in_transit": [transit],
+            "items_without_gps": ["day/no_gps.jpg"],
+        }
+        document.update(extra)
+        return document
+
+    def test_resolve_prefers_custom_then_place_then_region(self):
+        doc = self._doc()
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertTrue(info["has_gps"])
+        self.assertEqual(info["active_label"], "Muzeum Narodowe")
+        self.assertEqual(info["region"], "Małopolska")
+        doc["item_overrides"] = {"day/a1.jpg": {"custom_label": "Moje muzeum", "disabled": False}}
+        self.assertEqual(L.resolve_item_location(doc, "day/a1.jpg")["active_label"], "Moje muzeum")
+        self.assertEqual(L.resolve_item_location(doc, "day/a2.jpg")["active_label"], "Muzeum Narodowe")
+
+    def test_disabled_override_gives_empty_active_label_and_keeps_candidates(self):
+        doc = self._doc(item_overrides={"day/a1.jpg": {"custom_label": "Moje", "disabled": True}})
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertTrue(info["disabled"])
+        self.assertEqual(info["active_label"], "")
+        self.assertIn("Park Miejski", info["candidates"])
+        self.assertEqual(L.resolve_item_location(doc, "day/a2.jpg")["disabled"], False)
+
+    def test_candidates_are_deduplicated_and_never_empty(self):
+        info = L.resolve_item_location(self._doc(), "day/a1.jpg")
+        self.assertEqual(info["candidates"], ["Muzeum Narodowe", "Park Miejski"])
+
+    def test_altitude_is_shared_only_from_250_metres_up(self):
+        doc = self._doc()
+        self.assertEqual(L.resolve_item_location(doc, "day/a1.jpg")["altitude_m"], 312)
+        doc["stops"][0]["altitude_m"] = 249.9
+        self.assertIsNone(L.resolve_item_location(doc, "day/a1.jpg")["altitude_m"])
+        doc["stops"][0]["altitude_m"] = 250
+        self.assertEqual(L.resolve_item_location(doc, "day/a1.jpg")["altitude_m"], 250.0)
+
+    def test_file_without_gps_and_unknown_or_bad_input_resolve_to_empty_state(self):
+        doc = self._doc()
+        for name in ("day/no_gps.jpg", "nope.jpg", "", None):
+            info = L.resolve_item_location(doc, name)
+            self.assertFalse(info["has_gps"])
+            self.assertEqual(info["active_label"], "")
+        self.assertFalse(L.resolve_item_location(None, "day/a1.jpg")["has_gps"])
+        self.assertFalse(L.resolve_item_location("junk", "day/a1.jpg")["has_gps"])
+
+    def test_transit_clip_uses_region_as_its_label(self):
+        info = L.resolve_item_location(self._doc(), "day/clip.mp4")
+        self.assertTrue(info["has_gps"])
+        self.assertEqual(info["active_label"], "Podlasie")
+        self.assertEqual(info["candidates"], [])
+
+    def test_old_document_without_item_overrides_is_fully_compatible(self):
+        doc = self._doc()
+        self.assertNotIn("item_overrides", doc)
+        self.assertEqual(L.clean_item_overrides(None), {})
+        self.assertEqual(L.resolve_item_location(doc, "day/a1.jpg")["active_label"], "Muzeum Narodowe")
+        doc["stops"][0]["disabled"] = True  # Part 1 stop-level switch still applies without an override
+        self.assertTrue(L.resolve_item_location(doc, "day/a1.jpg")["disabled"])
+
+    def test_gps_item_names_lists_stop_and_transit_files_only(self):
+        self.assertEqual(L.gps_item_names(self._doc()), ["day/a1.jpg", "day/a2.jpg", "day/clip.mp4"])
+        self.assertEqual(L.gps_item_names(None), [])
+
+    def test_update_item_override_starts_from_current_state(self):
+        doc = self._doc()
+        info = L.update_item_override(doc, "day/a1.jpg", disabled=True, disabled_given=True)
+        self.assertTrue(info["disabled"])
+        self.assertEqual(doc["item_overrides"]["day/a1.jpg"], {"custom_label": "", "disabled": True})
+        info = L.update_item_override(doc, "day/a1.jpg", custom_label="Nowa", label_given=True,
+                                      disabled=False, disabled_given=True)
+        self.assertEqual(info["active_label"], "Nowa")
+        with self.assertRaises(ValueError):
+            L.update_item_override(doc, "day/no_gps.jpg", custom_label="x", label_given=True)
+
+    def test_validate_item_name_rejects_control_characters_and_overlong_names(self):
+        self.assertEqual(L.validate_item_name("day/a1.jpg"), "day/a1.jpg")
+        for bad in ("", "   ", "a\nb.jpg", "x" * (L.ITEM_NAME_MAX_CHARS + 1), 12):
+            with self.assertRaises(ValueError):
+                L.validate_item_name(bad)
+
+    def test_rescan_keeps_overrides_only_for_files_still_in_the_project(self):
+        items = [
+            MediaItem("day/a1.jpg", "photo", "2026-05-01T08:00:00", (23.1, 58.5), "exif"),
+            MediaItem("day/a2.jpg", "photo", "2026-05-01T08:05:00", (23.1, 58.5), "exif"),
+        ]
+        previous = self._doc(item_overrides={
+            "day/a1.jpg": {"custom_label": "Zostaje", "disabled": False},
+            "day/deleted.jpg": {"custom_label": "Znika", "disabled": True},
+        })
+        document = build_project_locations(items, previous=previous, now="2026-05-02T00:00:00")
+        self.assertEqual(set(document["item_overrides"]), {"day/a1.jpg"})
+        self.assertEqual(document["item_overrides"]["day/a1.jpg"]["custom_label"], "Zostaje")
+
+    def test_datetime_stamps_are_read_without_timezone_shift(self):
+        # The UI parses "YYYY-MM-DDTHH:MM" with a regex, never new Date(): check the same reading here.
+        from datetime import datetime as dt
+        stamp = "2026-05-01T08:30:00"
+        parsed = dt.strptime(stamp, "%Y-%m-%dT%H:%M:%S")
+        self.assertEqual((parsed.hour, parsed.minute), (8, 30))
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        block = html[html.index("// --- Miejsca z GPS"):html.index("// --- Adres w URL")]
+        self.assertNotIn("new Date(", block, "GPS stamps must not go through Date()")
+        self.assertIn("locationStamp(iso)", block)
+
+    def test_duplicate_copies_locations_json_when_present(self):
+        from photo_inventory.creator_web import CreatorApp
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = CreatorApp(root)
+            source = root / "source"
+            target = root / "target"
+            source.mkdir()
+            target.mkdir()
+            (source / "locations.json").write_text(json.dumps(self._doc()), encoding="utf-8")
+            manifest = {"project_id": "source", "source_root": str(root), "photos": []}
+            app._copy_project_files(source, target, manifest, "target")
+            self.assertEqual((target / "locations.json").read_text(encoding="utf-8"),
+                             (source / "locations.json").read_text(encoding="utf-8"))
+            # Without locations.json the duplicate simply has none.
+            other_source, other_target = root / "s2", root / "t2"
+            other_source.mkdir()
+            other_target.mkdir()
+            app._copy_project_files(other_source, other_target, manifest, "t2")
+            self.assertFalse((other_target / "locations.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

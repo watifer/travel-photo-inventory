@@ -669,6 +669,7 @@ PROJECT_DUPLICATE_FILES = (
     "storyboard.json",
     "embeddings.npz",
     "user_notes.txt",
+    "locations.json",
 )
 
 
@@ -2077,6 +2078,89 @@ class CreatorApp:
         decorated = self._summary(project_id, folder).get("storyboard") or saved
         return {"storyboard": decorated, "total_duration_s": sum(scene["duration_s"] for scene in saved["scenes"])}
 
+    # --- GPS place names: one scene caption rewritten around its place (Część 3 / e) ---
+    def rewrite_scene_location(self, project_id: str, index: Any, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save the file's place override, then rewrite only this scene's caption (one text request)."""
+        if not isinstance(payload, dict):
+            raise ValueError("Nieprawidłowe dane miejsca.")
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+            storyboard = self._read_json(folder / "storyboard.json", "scenariusza")
+            scenes = storyboard.get("scenes")
+            if not isinstance(scenes, list):
+                raise ValueError("Nie znaleziono scenariusza do edycji.")
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(scenes):
+                raise ValueError("Nieprawidłowa scena.")
+            scene = scenes[index]
+            if not isinstance(scene, dict) or scene.get("scene_type", "photo") != "photo":
+                raise ValueError("Opis z GPS można przepisać tylko przy scenie ze zdjęciem.")
+            manifest_photos = self._manifest(folder).get("photos", [])
+            media = next((photo for photo in manifest_photos if photo.get("photo_id") == scene.get("photo_id")), None)
+            name = _locations.validate_item_name(payload.get("item"))
+            if not media or media.get("relative_path") != name:
+                raise ValueError("To zdjęcie nie należy do tej sceny.")
+            disabled = payload.get("disabled")
+            if not isinstance(disabled, bool):
+                raise ValueError("Pole disabled musi być włączone albo wyłączone.")
+            place_label = _clean_custom_label(payload.get("place_label"))
+            if not disabled and not place_label:
+                raise ValueError("Ta lokalizacja nie ma nazwy do wpisania. Wybierz nazwę miejsca albo „Brak”.")
+            category = _clean_custom_label(payload.get("category"))
+            region = _clean_custom_label(payload.get("region"))
+            altitude = payload.get("altitude_m")
+            if altitude is not None:
+                if isinstance(altitude, bool) or not isinstance(altitude, (int, float)) or not math.isfinite(float(altitude)):
+                    raise ValueError("Nieprawidłowa wysokość.")
+                altitude = float(altitude) if float(altitude) >= _locations.ALTITUDE_LABEL_MIN_M else None
+            caption = payload.get("caption", scene.get("caption", ""))
+            if caption is None:
+                caption = ""
+            if not isinstance(caption, str) or len(caption) > 500:
+                raise ValueError("Podpis sceny jest nieprawidłowy.")
+            caption = caption.strip()
+
+            # 1) The place choice is saved first; a later AI failure never loses it.
+            document = _locations.load_project_locations(folder)
+            if document is None:
+                raise ValueError("Nie ma jeszcze rozpoznanych miejsc. Najpierw uruchom rozpoznawanie z GPS.")
+            _locations.update_item_override(
+                document, name, custom_label=place_label, disabled=disabled,
+                label_given=not disabled, disabled_given=True,
+            )
+            _locations.save_project_locations(folder, document)
+            info = _locations.resolve_item_location(document, name)
+
+            if not caption:
+                raise ValueError("Ta scena nie ma podpisu do przepisania. Miejsce zostało zapisane, podpis bez zmian.")
+            from .ai import location_rewrite
+            from .ai.client import AiError
+            from .ai.config import load_ai_config
+            try:
+                api_key = load_api_key(self.repo_root / ".env")
+                model = load_ai_config().model
+                new_caption = location_rewrite.rewrite_caption(
+                    caption, place_label=place_label, disabled=disabled,
+                    category=category, region=region, altitude_m=altitude,
+                    api_key=api_key, model=model,
+                )
+            except AiError as exc:
+                raise ValueError(str(exc)) from None
+
+            scene["caption"] = new_caption
+            warnings = scene.get("warnings") if isinstance(scene.get("warnings"), list) else []
+            remaining = [w for w in warnings if not (isinstance(w, dict) and w.get("field") == "caption")]
+            if remaining:
+                scene["warnings"] = remaining
+            else:
+                scene.pop("warnings", None)
+            scene["uncertain"] = False
+            scenes[index] = scene
+            saved = self.save_storyboard(slug, {**storyboard, "scenes": scenes})
+            decorated = self._summary(slug, folder).get("storyboard") or saved
+            return {"storyboard": decorated, "caption": new_caption, "item": info}
+
     # --- GPS place names (Część 2): settings key, privacy switch, scan, edits --------
 
     def _google_maps_key_status(self) -> dict[str, Any]:
@@ -2154,11 +2238,13 @@ class CreatorApp:
     def locations_document(self, project_id: str) -> dict[str, Any]:
         slug = safe_project_id(project_id)
         folder = self._project_dir(slug)
+        document = _locations.load_project_locations(folder)
         return {
             "project_id": slug,
             "use_gps_locations": self._gps_enabled(folder),
             "google_maps_key": self._google_maps_key_status(),
-            "locations": _locations.load_project_locations(folder),
+            "locations": document,
+            "items": [_locations.resolve_item_location(document, name) for name in _locations.gps_item_names(document)],
         }
 
     def update_project_locations(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2172,6 +2258,8 @@ class CreatorApp:
             document = _locations.load_project_locations(folder)
             if document is None:
                 raise ValueError("Nie ma jeszcze rozpoznanych miejsc. Najpierw uruchom rozpoznawanie z GPS.")
+            if "item" in payload:
+                return self._update_item_location(folder, document, payload)
             if "enabled" in payload:
                 if not isinstance(payload["enabled"], bool):
                     raise ValueError("Pole enabled musi być włączone albo wyłączone.")
@@ -2194,6 +2282,24 @@ class CreatorApp:
                     stop["disabled"] = change["disabled"]
             _locations.save_project_locations(folder, document)
             return document
+
+    def _update_item_location(self, folder: Path, document: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        """Per-file override for one photo or clip: {"item", "custom_label"?, "disabled"?}. Atomic write."""
+        name = _locations.validate_item_name(payload.get("item"))
+        if name not in _locations.known_item_names(document):
+            raise ValueError("Nie ma takiego zdjęcia ani klipu w rozpoznanych miejscach.")
+        label_given = "custom_label" in payload
+        disabled_given = "disabled" in payload
+        if disabled_given and not isinstance(payload["disabled"], bool):
+            raise ValueError("Pole disabled musi być włączone albo wyłączone.")
+        label = _clean_custom_label(payload.get("custom_label")) if label_given else None
+        info = _locations.update_item_override(
+            document, name,
+            custom_label=label, disabled=payload.get("disabled"),
+            label_given=label_given, disabled_given=disabled_given,
+        )
+        _locations.save_project_locations(folder, document)
+        return {"item": info, "locations": document}
 
     def _mask_key(self) -> dict[str, Any]:
         try:
@@ -3792,6 +3898,11 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/projects/[^/]+/storyboard/undo-ai", path):
                     project_id = path.split("/")[3]
                     result = app.undo_ai_storyboard(project_id)
+                elif re.fullmatch(r"/api/projects/[^/]+/scenes/[^/]+/rewrite-location", path):
+                    parts = path.strip("/").split("/")
+                    if not parts[4].isdigit():
+                        raise ValueError("Nieprawidłowa scena.")
+                    result = app.rewrite_scene_location(parts[2], int(parts[4]), data)
                 elif re.fullmatch(r"/api/project/[^/]+/scene", path):
                     project_id = path.split("/")[3]
                     result = app.edit_scene(project_id, data)

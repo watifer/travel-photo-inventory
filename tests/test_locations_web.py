@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -349,9 +350,9 @@ class GpsUiPresenceTests(unittest.TestCase):
             'id="googleMapsKey"', 'type="password"', 'id="clearGoogleMapsKey"', 'id="googleMapsKeyStatus"',
             'id="useGpsLocations"', "Rozpoznaj nazwy miejsc z GPS",
             "Wysyła wyłącznie współrzędne przystanków do OpenStreetMap / Google Maps. Zdjęcia nigdy nie opuszczają komputera.",
-            'id="locationsPanel"', 'id="locationsScanBtn"', 'id="locationsList"', "Rozpoznane miejsca (GPS)",
+            'id="locationsPanel"', 'id="locationsScanBtn"', 'id="locationsSummary"', "Miejsca z GPS:",
             "Opcjonalny klucz Google Places API (New)",
-            "Bez klucza Google Maps używany jest OpenStreetMap",
+            "Bez klucza Google używany jest OpenStreetMap",
         ):
             self.assertIn(needle, html)
         self.assertNotIn("<script src=", html, "scripts stay inline")
@@ -367,6 +368,256 @@ class GpsUiPresenceTests(unittest.TestCase):
         try:
             result = subprocess.run(["node", "--check", path], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+        finally:
+            os.unlink(path)
+
+
+
+class _FakeModels:
+    def __init__(self, text=None, error=None):
+        self.text = text
+        self.error = error
+        self.calls: list[dict] = []
+
+    def generate_content(self, *, model, contents, config):
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(text=self.text)
+
+
+class _FakeClient:
+    def __init__(self, models: _FakeModels):
+        self.models = models
+
+
+SCENE_CAPTIONS = ["Stare podpisy", "Drugi podpis", ""]
+FAKE_REPLY = '{"caption": "W Muzeum Narodowym jest spokojnie."}'
+
+
+class GpsPerFileAndRewriteTests(GpsWebBase):
+    """Per-file place state (PATCH -> GET like a reload) and the one-scene caption rewrite (mocked Gemini)."""
+
+    def setUp(self):
+        super().setUp()
+        self.scan()
+        self.write_storyboard()
+        key_patch = patch("photo_inventory.creator_web.load_api_key", return_value=KEY)
+        self.key_mock = key_patch.start()
+        self.addCleanup(key_patch.stop)
+        config_patch = patch("photo_inventory.ai.config.load_ai_config", return_value=SimpleNamespace(model="gemini-test"))
+        config_patch.start()
+        self.addCleanup(config_patch.stop)
+        self.models = _FakeModels(text=FAKE_REPLY)
+        client_patch = patch("photo_inventory.ai.location_rewrite.create_client", return_value=_FakeClient(self.models))
+        self.client_mock = client_patch.start()
+        self.addCleanup(client_patch.stop)
+
+    def write_storyboard(self, captions=None, scene_types=("photo", "photo", "photo")):
+        captions = captions or SCENE_CAPTIONS
+        photo_ids = ["000000000000", "000000000001", "000000000002"]
+        scenes = []
+        for index, kind in enumerate(scene_types):
+            if kind == "title_card":
+                scenes.append({"scene_type": "title_card", "photo_id": None, "caption": "Rozdział",
+                               "duration_s": 2.5, "facts_used": [], "uncertain": False})
+            else:
+                scenes.append({"scene_type": "photo", "photo_id": photo_ids[index], "caption": captions[index],
+                               "duration_s": 4.0, "facts_used": [], "uncertain": False})
+        (self.folder / "storyboard.json").write_text(json.dumps({"title": "Test", "scenes": scenes}), encoding="utf-8")
+
+    def stored_scenes(self):
+        return json.loads((self.folder / "storyboard.json").read_text(encoding="utf-8"))["scenes"]
+
+    def rewrite(self, index, body):
+        return self.call(f"/api/projects/{self.slug}/scenes/{index}/rewrite-location", data=body)
+
+    def base_body(self, **extra):
+        body = {"item": "day/a1.jpg", "place_label": "Muzeum Narodowe", "disabled": False,
+                "caption": "Stare podpisy", "category": "muzeum", "region": "Tiwi, Oman", "altitude_m": None}
+        body.update(extra)
+        return body
+
+    def prompt(self):
+        return self.models.calls[-1]["contents"]
+
+    # --- per-file state survives a reload ---------------------------------------------------
+
+    def test_patch_then_get_after_reload_shows_the_same_place(self):
+        status, body, _raw = self.call(f"/api/projects/{self.slug}/locations",
+                                       data={"item": "day/a1.jpg", "custom_label": "Zamek", "disabled": False},
+                                       method="PATCH")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["item"]["active_label"], "Zamek")
+        self.assertIn("locations", body)
+        status, doc, _raw = self.call(f"/api/projects/{self.slug}/locations")  # the "F5" request
+        self.assertEqual(status, 200)
+        items = {entry["item"]: entry for entry in doc["items"]}
+        self.assertEqual(set(items), {"day/a1.jpg", "day/a2.jpg", "day/b1.jpg"})
+        self.assertEqual(items["day/a1.jpg"]["active_label"], "Zamek")
+        self.assertEqual(items["day/a2.jpg"]["active_label"], items["day/a2.jpg"]["place_label"] or items["day/a2.jpg"]["region"])
+        self.assertEqual(self.saved()["item_overrides"]["day/a1.jpg"]["custom_label"], "Zamek")
+
+    def test_disabling_one_file_is_saved_and_other_files_stay_on(self):
+        self.call(f"/api/projects/{self.slug}/locations", data={"item": "day/b1.jpg", "disabled": True}, method="PATCH")
+        _s, doc, _r = self.call(f"/api/projects/{self.slug}/locations")
+        items = {entry["item"]: entry for entry in doc["items"]}
+        self.assertTrue(items["day/b1.jpg"]["disabled"])
+        self.assertEqual(items["day/b1.jpg"]["active_label"], "")
+        self.assertFalse(items["day/a1.jpg"]["disabled"])
+
+    def test_item_patch_validation_is_a_clean_400(self):
+        base = f"/api/projects/{self.slug}/locations"
+        cases = [
+            {"item": "nie-ma.jpg", "disabled": True},                       # not in the project's places
+            {"item": "day/a1.jpg", "custom_label": "A\u0001B"},             # control character
+            {"item": "day/a1.jpg", "custom_label": "x" * 121},             # over 120 characters
+            {"item": "day/a1.jpg", "disabled": "tak"},                      # not a bool
+            {"item": "y" * 501, "disabled": True},                         # file name too long
+            {"item": "", "disabled": True},
+        ]
+        for body in cases:
+            status, response, raw = self.call(base, data=body, method="PATCH")
+            self.assertEqual(status, 400, body)
+            self.assertIn("error", response)
+        self.assertEqual(self.saved().get("item_overrides", {}), {})  # nothing was written by the bad requests
+
+    def test_patch_leaves_no_temporary_files_and_rescan_keeps_the_override(self):
+        self.call(f"/api/projects/{self.slug}/locations", data={"item": "day/a1.jpg", "custom_label": "Trwałe"}, method="PATCH")
+        self.assertEqual([p.name for p in self.folder.iterdir() if p.name.endswith(".tmp")], [])
+        self.scan()
+        _s, doc, _r = self.call(f"/api/projects/{self.slug}/locations")
+        items = {entry["item"]: entry for entry in doc["items"]}
+        self.assertEqual(items["day/a1.jpg"]["active_label"], "Trwałe")
+
+    def test_get_items_lists_only_files_with_gps(self):
+        write_jpeg(self.photos / "day" / "plain.jpg", None, taken="2026:05:01 09:00:00")
+        self.manifest_for(["day/a1.jpg", "day/a2.jpg", "day/b1.jpg", "day/plain.jpg"])
+        self.scan()
+        _s, doc, _r = self.call(f"/api/projects/{self.slug}/locations")
+        names = [entry["item"] for entry in doc["items"]]
+        self.assertNotIn("day/plain.jpg", names)
+        self.assertIn("day/plain.jpg", doc["locations"]["items_without_gps"])
+        self.assertTrue(all(entry["has_gps"] for entry in doc["items"]))
+
+    # --- rewrite-location --------------------------------------------------------------------
+
+    def test_name_case_rewrites_only_this_scene_with_one_request(self):
+        status, body, _raw = self.rewrite(0, self.base_body())
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["caption"], "W Muzeum Narodowym jest spokojnie.")
+        scenes = self.stored_scenes()
+        self.assertEqual(scenes[0]["caption"], "W Muzeum Narodowym jest spokojnie.")
+        self.assertEqual(scenes[1]["caption"], "Drugi podpis")  # other scenes untouched
+        self.assertEqual(scenes[2]["caption"], "")
+        self.assertEqual(len(self.models.calls), 1)
+        self.assertEqual(self.models.calls[0]["model"], "gemini-test")
+        self.assertEqual(self.saved()["item_overrides"]["day/a1.jpg"]["custom_label"], "Muzeum Narodowe")
+
+    def test_prompt_and_system_instruction_carry_the_grammar_and_no_invention_rules(self):
+        self.rewrite(0, self.base_body())
+        config = self.models.calls[-1]["config"]
+        system = config["system_instruction"].lower()
+        for needle in ("odmieniaj", "przypadk", "obcojęzyczne", "nie wymyślaj", "posiłk", "cen", "encyklopedycz",
+                       "4–5 sekund", "długość"):
+            self.assertIn(needle, system, needle)
+        self.assertNotIn("image", json.dumps(config).lower().replace("images", ""))  # text only, no Vision
+        prompt = self.prompt()
+        self.assertIn("Tryb: nazwa", prompt)
+        self.assertIn("Nazwa miejsca: Muzeum Narodowe", prompt)
+        self.assertIn("Podpis do przepisania: Stare podpisy", prompt)
+        self.assertNotIn(KEY, prompt)
+        self.assertNotIn(KEY, json.dumps(config))
+
+    def test_brak_case_removes_the_name_and_rebuilds_the_sentence(self):
+        status, body, _raw = self.rewrite(0, self.base_body(place_label="", disabled=True))
+        self.assertEqual(status, 200, body)
+        prompt = self.prompt()
+        self.assertIn("Tryb: brak", prompt)
+        self.assertNotIn("Nazwa miejsca:", prompt)
+        self.assertIn("usuń nazwę miejsca", self.models.calls[-1]["config"]["system_instruction"].lower())
+        self.assertIn("bez wiszących przyimków", self.models.calls[-1]["config"]["system_instruction"])
+        override = self.saved()["item_overrides"]["day/a1.jpg"]
+        self.assertTrue(override["disabled"])
+        self.assertEqual(self.stored_scenes()[0]["caption"], "W Muzeum Narodowym jest spokojnie.")
+
+    def test_api_error_is_polish_and_never_leaks_the_key_or_changes_the_caption(self):
+        self.models.error = RuntimeError(f"403 PERMISSION_DENIED for key {KEY}")
+        status, body, raw = self.rewrite(0, self.base_body(place_label="Muzeum Narodowe"))
+        self.assertEqual(status, 400)
+        self.assertNotIn(KEY.encode(), raw)
+        self.assertNotIn(b"PERMISSION_DENIED", raw)
+        self.assertEqual(self.stored_scenes()[0]["caption"], "Stare podpisy")
+        self.assertEqual(self.saved()["item_overrides"]["day/a1.jpg"]["custom_label"], "Muzeum Narodowe")
+
+    def test_missing_key_gives_a_polish_message_and_keeps_the_old_caption(self):
+        from photo_inventory.ai.client import AiError
+        self.key_mock.side_effect = AiError("Brak klucza Gemini. Dodaj GEMINI_API_KEY=... do lokalnego .env.")
+        status, body, raw = self.rewrite(0, self.base_body())
+        self.assertEqual(status, 400)
+        self.assertIn("Brak klucza", body["error"])
+        self.assertEqual(self.client_mock.call_count, 0)
+        self.assertEqual(self.stored_scenes()[0]["caption"], "Stare podpisy")
+
+    def test_empty_caption_and_video_or_title_card_scenes_generate_no_text(self):
+        self.write_storyboard(captions=["", "Drugi podpis", ""])
+        status, body, _raw = self.rewrite(0, self.base_body(caption=""))
+        self.assertEqual(status, 400)
+        self.assertIn("nie ma podpisu", body["error"])
+        self.write_storyboard(scene_types=("photo", "photo", "title_card"))
+        status, body, _raw = self.rewrite(2, self.base_body(item="day/b1.jpg"))
+        self.assertEqual(status, 400)
+        self.assertIn("tylko przy scenie ze zdjęciem", body["error"])
+        self.assertEqual(self.client_mock.call_count, 0)
+
+    def test_the_file_must_belong_to_the_scene(self):
+        status, body, _raw = self.rewrite(0, self.base_body(item="day/b1.jpg"))
+        self.assertEqual(status, 400)
+        self.assertIn("nie należy do tej sceny", body["error"])
+        self.assertEqual(self.client_mock.call_count, 0)
+
+    def test_altitude_is_used_only_from_250_metres(self):
+        self.rewrite(0, self.base_body(altitude_m=240))
+        self.assertNotIn("m n.p.m.", self.prompt())
+        self.rewrite(0, self.base_body(altitude_m=312))
+        self.assertIn("Wysokość: 312 m n.p.m.", self.prompt())
+
+    def test_unusable_model_output_keeps_the_old_caption(self):
+        self.models.text = "to nie jest JSON"
+        status, body, _raw = self.rewrite(0, self.base_body())
+        self.assertEqual(status, 400)
+        self.assertEqual(self.stored_scenes()[0]["caption"], "Stare podpisy")
+
+    def test_bad_scene_index_is_rejected(self):
+        status, _body, _raw = self.rewrite(9, self.base_body())
+        self.assertEqual(status, 400)
+        status, _body, _raw = self.call(f"/api/projects/{self.slug}/scenes/x/rewrite-location", data=self.base_body())
+        self.assertEqual(status, 400)
+
+    # --- the page itself ----------------------------------------------------------------------
+
+    def test_step_one_is_compact_and_the_selector_hooks_exist(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for needle in ('id="locationsSummary"', 'id="locationsScanBtn"', "↻ Rozpoznaj / odśwież miejsca z GPS",
+                       "Rozpoznaj nazwy miejsc z GPS", "↻ Dostosuj opis", "loc-control", "loc-edit-input", "loc-alt",
+                       "/scenes/${sceneIndex}/rewrite-location", "#project=", "setProjectRoute(r.project_id)"):
+            self.assertIn(needle, html, needle)
+        for gone in ('id="locationsList"', 'id="locationsTransit"', "Rozpoznane miejsca (GPS)", "<details id=\"locationsDetails\""):
+            self.assertNotIn(gone, html, gone)
+        block = html[html.index("// --- Miejsca z GPS"):html.index("// --- Adres w URL")]
+        self.assertNotIn("new Date(", block)
+        self.assertIn("setProjectRoute(id);", html)  # opened projects are remembered in the URL
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_inline_script_still_parses_after_the_selector_changes(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        start = html.index("<script>") + len("<script>")
+        end = html.index("</script>", start)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
+            handle.write(html[start:end])
+            path = handle.name
+        try:
+            self.assertEqual(subprocess.run(["node", "--check", path], capture_output=True, text=True).returncode, 0)
         finally:
             os.unlink(path)
 

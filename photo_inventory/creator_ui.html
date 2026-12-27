@@ -993,19 +993,21 @@
       .render-test-item { display: grid; gap: 6px; }
       .render-test-video { width: 360px; max-width: 100%; }
       .scene-min-hint { display: block; }
-          .loc-panel summary { cursor: pointer; font-weight: 600; }
-      .loc-list { display: grid; gap: 8px; margin-top: 8px; }
-      .loc-row { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line, #d9d2c5); border-radius: 8px; }
-      .loc-row.is-off { opacity: 0.5; }
-      .loc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-      .loc-meta { font-size: 12px; color: var(--muted, #6b6558); }
-      .loc-badge { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
-      .loc-name { width: 100%; }
-      .loc-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-      .loc-pill { border: 1px solid var(--line, #d9d2c5); background: #fff; border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
-      .loc-pill.current { font-weight: 600; border-color: #6b8fb0; }
-      .loc-pill:disabled { opacity: 0.6; cursor: default; }
-    </style>
+          .loc-control { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; font-size: 13px; }
+      .loc-control.hidden { display: none; }
+      .loc-control .loc-pin { font-size: 14px; }
+      .loc-control .loc-step, .loc-control .loc-edit-btn { padding: 2px 8px; min-height: 0; }
+      .loc-control .loc-rewrite { padding: 2px 10px; min-height: 0; }
+      .loc-control .loc-name-btn { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line, #d9d2c5); background: #fff; border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+      .loc-control .loc-name-btn.is-off { font-style: italic; color: var(--muted, #6b6558); }
+      .loc-control .loc-name-btn.hidden { display: none; }
+      .loc-control .loc-edit-input { min-width: 14em; max-width: 22em; padding: 3px 8px; }
+      .loc-control .loc-mark { color: #2e7d32; min-width: 1em; }
+      .loc-control .loc-alt { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
+      .loc-control .loc-alt[hidden] { display: none; }
+      .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
+      .loc-control .loc-msg:empty { display: none; }
+</style>
   </head>
   <body>
     <header>
@@ -1361,19 +1363,14 @@
           </div>
           <div class="status" id="createStatus"></div>
           <div class="card loc-panel hidden" id="locationsPanel" style="box-shadow: none; margin-top: 12px">
-            <details id="locationsDetails">
-              <summary>Rozpoznane miejsca (GPS)</summary>
-              <div class="row scan-summary-row">
-                <div class="muted" id="locationsSummary"></div>
-                <button class="btn secondary" id="locationsScanBtn" type="button">↻ Rozpoznaj / odśwież miejsca z GPS</button>
-              </div>
-              <div class="help" id="locationsKeyHint"></div>
-              <div class="help" id="locationsToggleHint"></div>
-              <div id="locationsWarnings"></div>
-              <div class="status" id="locationsStatus" aria-live="polite"></div>
-              <div id="locationsList" class="loc-list"></div>
-              <div class="help" id="locationsTransit"></div>
-            </details>
+            <div class="row scan-summary-row">
+              <div class="muted" id="locationsSummary"></div>
+              <button class="btn secondary" id="locationsScanBtn" type="button">↻ Rozpoznaj / odśwież miejsca z GPS</button>
+            </div>
+            <div class="help" id="locationsKeyHint"></div>
+            <div class="help" id="locationsToggleHint"></div>
+            <div id="locationsWarnings"></div>
+            <div class="status" id="locationsStatus" aria-live="polite"></div>
           </div>
         </section>
       </div>
@@ -1828,6 +1825,7 @@
           class="hidden"
           style="display:block;max-width:100%;max-height:62vh;margin:12px auto;object-fit:contain"
         ></video>
+        <div class="loc-slot hidden" id="lightboxLocation" style="margin: 8px 0"></div>
         <div class="row">
           <button
             class="btn secondary hidden"
@@ -2749,6 +2747,7 @@
             null,
             "GET",
           );
+          setProjectRoute(id);
           const mediaList = await api(`/api/project/${encodeURIComponent(id)}/photos`, null, "GET");
           allPhotos = mediaList.photos || [];
           $("feedbackText").value = restoreDraft("feedback");
@@ -3235,6 +3234,7 @@
             changes,
           );
           project.state = saved.state;
+          loadLocationsPanel().catch(() => {});
           project.title = saved.state.project_name || project.title;
           $("projectHeading").textContent = project.title;
           $("createStatus").textContent =
@@ -3300,6 +3300,7 @@
             state,
             busy: true,
           };
+          setProjectRoute(r.project_id);
           $("landing").classList.add("hidden");
           $("workspace").classList.remove("hidden");
           $("projectHeading").textContent = state.project_name;
@@ -4339,6 +4340,10 @@
             minHint.textContent = `Przy napisach min. ${Number(scene.min_reading_s).toFixed(1).replace(".", ",")} s (auto)`;
           }
           body.append(title, label);
+          if (!isTitleCard && !isVideo) {
+            const locationControl = buildLocationControl(media.relative_path, i, () => caption.value);
+            if (locationControl) body.append(locationControl);
+          }
           if (!isTitleCard && !isVideo && project?.state?.landscape_fit === "fill" && scene.crop_eligible === true) {
             const preserveLabel = document.createElement("label");
             preserveLabel.className = "preserve-frame-control";
@@ -4356,6 +4361,7 @@
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
         });
+        locationsRenderedSig = locationsSignature(storyboard.scenes);
         refreshFilmSummary();
       }
       function makeSceneAction(text, action, index, scene = null) {
@@ -4456,6 +4462,7 @@
           allow_duplicate: allowUsed,
         });
         if (!result) return;
+        await loadLocationsPanel().catch(() => {});
         if (keepPanel) await showAlternatives(index, photo.photo_id, false, clipEndS);
         const newCard = $("scenes").querySelector(
           `[data-scene-index="${index}"]`,
@@ -5249,6 +5256,9 @@
         };
       }
       function closePhotoLightbox() {
+        flushAllLocations();
+        $("lightboxLocation").replaceChildren();
+        $("lightboxLocation").classList.add("hidden");
         clearTransientMessages();
         const lightboxVideo = $("lightboxVideo");
         if (document.pictureInPictureElement === lightboxVideo) document.exitPictureInPicture().catch(() => {});
@@ -5315,6 +5325,18 @@
           $("lightboxImage").classList.remove("hidden");
           $("lightboxImage").src = mediaUrl;
         }
+        const locationSlot = $("lightboxLocation");
+        locationSlot.replaceChildren();
+        const locationSceneIndex = actions?.sceneIndex;
+        if (Number.isInteger(locationSceneIndex) && media.media_type !== "video") {
+          const lightboxControl = buildLocationControl(
+            media.relative_path,
+            locationSceneIndex,
+            () => project?.storyboard?.scenes?.[locationSceneIndex]?.caption || "",
+          );
+          if (lightboxControl) locationSlot.append(lightboxControl);
+        }
+        locationSlot.classList.toggle("hidden", !locationSlot.firstChild);
         const cropScene = actions?.cropScene;
         const cropPreview = $("cropModalPreview");
         const cropControl = $("cropModalControl");
@@ -5937,6 +5959,7 @@
         if (event.target === $("mergePreviewModal")) closeMergePreview();
       });
       $("homeBtn").onclick = async () => {
+        setProjectRoute(null);
         clearTransientMessages();
         clearProjectDraft(project?.project_id);
         project = null;
@@ -6116,12 +6139,20 @@
           $("settingsStatus").textContent = e.message;
         }
       };
-      // --- Rozpoznane miejsca (GPS): panel w kroku 1 -------------------------------------
+      // --- Miejsca z GPS -----------------------------------------------------------------
+      // Krok 1 pokazuje tylko podsumowanie. Karta sceny i powiększenie mają selektor miejsca
+      // (per plik). Stan pochodzi z GET /locations (items), zmiany wysyłane są przez PATCH.
       const LOC_PROVIDER_LABELS = { "google+osm": "Google + OSM", google: "Google Places", osm: "OpenStreetMap", cache: "Cache" };
+      const LOC_SAVE_DELAY_MS = 350;
+      const LOC_SAVED_FLASH_MS = 1500;
       let locationsContext = { use_gps_locations: true, google_maps_key: { set: false } };
-      function mapsKeyStatusText(info) {
-        return info && info.set ? "Zapisany (" + info.masked + ")" : "Nieustawiony";
-      }
+      let locationItems = new Map(); // relative_path -> server state (only files with GPS)
+      let locationsRenderedSig = "";
+      let locationPending = new Map(); // relative_path -> { body, timer } (not yet sent)
+      let locationQueue = Promise.resolve(); // PATCH requests go one after another
+      let locationSavedAt = new Map();
+      let locationErrors = new Map();
+      let locationRewriteBusy = false;
       function locElement(tag, className = "", text = undefined) {
         const node = document.createElement(tag);
         if (className) node.className = className;
@@ -6129,10 +6160,9 @@
         return node;
       }
       function locationStamp(iso) {
-        const date = new Date(iso); // naive ISO strings are local time, as written by the scanner
-        if (!iso || Number.isNaN(date.getTime())) return "bez czasu";
-        const pad = (n) => String(n).padStart(2, "0");
-        return `${pad(date.getDate())}.${pad(date.getMonth() + 1)} · ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+        // "YYYY-MM-DDTHH:MM" is local time as the scanner writes it: read the digits, no Date() (no shift).
+        const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(typeof iso === "string" ? iso : "");
+        return match ? `${match[3]}.${match[2]} ${match[4]}:${match[5]}` : "bez czasu";
       }
       function locationsUrl(suffix = "") {
         return `/api/projects/${encodeURIComponent(project.project_id)}/locations${suffix}`;
@@ -6140,95 +6170,307 @@
       function setLocationsStatus(text) {
         $("locationsStatus").textContent = text || "";
       }
+      function locationsGpsOn() {
+        return locationsContext.use_gps_locations !== false;
+      }
+      function cleanLocationLabel(text) {
+        return String(text ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+      }
       async function loadLocationsPanel() {
         if (!project || !project.project_id) return;
         const data = await api(locationsUrl(), null, "GET");
         locationsContext = { use_gps_locations: data.use_gps_locations !== false, google_maps_key: data.google_maps_key || { set: false } };
+        locationItems = new Map((Array.isArray(data.items) ? data.items : []).map((entry) => [entry.item, entry]));
         $("locationsPanel").classList.remove("hidden");
         renderLocationsPanel(data.locations);
+        if (project.storyboard && locationsSignature(project.storyboard.scenes) !== locationsRenderedSig) {
+          renderEditor(project.storyboard);
+        } else {
+          refreshLocationControls();
+        }
       }
       function renderLocationsPanel(doc) {
-        const list = $("locationsList");
-        list.replaceChildren();
         const stops = doc && Array.isArray(doc.stops) ? doc.stops : [];
         const transit = doc && Array.isArray(doc.in_transit) ? doc.in_transit : [];
         const withoutGps = doc && Array.isArray(doc.items_without_gps) ? doc.items_without_gps.length : 0;
-        const provider = doc ? LOC_PROVIDER_LABELS[doc.provider_summary] || "—" : "—";
+        const provider = doc ? LOC_PROVIDER_LABELS[doc.provider_summary] || "" : "";
+        const first = stops[0];
+        const last = stops[stops.length - 1];
+        const range = first ? ` · ${locationStamp(first.start_time)} – ${locationStamp(last.end_time || last.start_time)}` : "";
         $("locationsSummary").textContent = doc
-          ? `${stops.length} przystanków · źródło: ${provider} · bez GPS: ${withoutGps} · w trasie: ${transit.length}`
-          : "Nie rozpoznano jeszcze miejsc z GPS.";
+          ? `Miejsca z GPS: ${stops.length} przystanków · ${locationItems.size} plików z GPS`
+            + (transit.length ? ` · w trasie: ${transit.length}` : "")
+            + (withoutGps ? ` · bez GPS: ${withoutGps}` : "")
+            + (provider ? ` · źródło: ${provider}` : "") + range
+          : "Miejsca z GPS: nie rozpoznano jeszcze.";
         $("locationsKeyHint").textContent = locationsContext.google_maps_key.set
-          ? "Nazwy z Google Places (klucz ustawiony w ⚙ Ustawieniach)."
-          : "Bez klucza Google Maps używany jest OpenStreetMap — klucz w ⚙ Ustawieniach daje dokładniejsze nazwy.";
-        $("locationsToggleHint").textContent = locationsContext.use_gps_locations
+          ? "Nazwy z Google Places (klucz w ⚙ Ustawieniach)."
+          : "Bez klucza Google używany jest OpenStreetMap (klucz w ⚙ Ustawieniach daje dokładniejsze nazwy).";
+        $("locationsToggleHint").textContent = locationsGpsOn()
           ? ""
           : "Rozpoznawanie GPS jest wyłączone w kroku 1. Zapisane dane zostały zachowane.";
-        const warnings = $("locationsWarnings");
-        warnings.replaceChildren(...((doc && doc.warnings) || []).map((text) => locElement("div", "help", "⚠ " + text)));
-        $("locationsTransit").textContent = transit.length
-          ? "W trasie (bez nazwy miejsca): " + transit.map((item) => item.region || item.item).join("; ")
-          : "";
-        if (!doc || (!stops.length && !transit.length)) {
-          list.append(locElement("div", "muted", doc ? "Brak danych GPS w zdjęciach tego projektu." : "Kliknij „Rozpoznaj / odśwież miejsca z GPS”, aby zobaczyć przystanki."));
+        const warnings = doc && Array.isArray(doc.warnings) ? doc.warnings : [];
+        const lines = warnings.slice(0, 3).map((text) => locElement("div", "help", "⚠ " + text));
+        if (warnings.length > 3) lines.push(locElement("div", "help", `⚠ i jeszcze ${warnings.length - 3} uwag.`));
+        $("locationsWarnings").replaceChildren(...lines);
+      }
+      function locationsSignature(scenes = []) {
+        // Which cards show a selector. A change here means the editor must be redrawn once.
+        if (!locationsGpsOn()) return "off";
+        return (scenes || []).map((scene) => {
+          if ((scene.scene_type || "photo") !== "photo") return "";
+          const name = allPhotos.find((photo) => photo.photo_id === scene.photo_id)?.relative_path;
+          return name && locationItems.get(name)?.has_gps ? name : "";
+        }).join("|");
+      }
+      // Effective state for display: the server state with any unsent choice applied on top.
+      function effectiveLocation(item) {
+        const info = locationItems.get(item);
+        if (!info || !info.has_gps) return null;
+        const pending = locationPending.get(item)?.body || {};
+        const disabled = "disabled" in pending ? pending.disabled === true : info.disabled === true;
+        const custom = "custom_label" in pending ? pending.custom_label : info.custom_label;
+        const active = disabled ? "" : (custom || info.place_label || info.region || "");
+        return { info, disabled, active, custom: custom || "" };
+      }
+      // Cycle order is stable: the candidates in the order the scanner gave them, then a custom name
+      // that is not among them (kept even while the file is "Brak"), then "Brak" (wraps around).
+      // The counter (n/N) is the position in this list.
+      function locationOptions(item) {
+        const view = effectiveLocation(item);
+        if (!view) return null;
+        const names = [];
+        for (const candidate of view.info.candidates || []) {
+          if (candidate && !names.includes(candidate)) names.push(candidate);
+        }
+        if (view.custom && !names.includes(view.custom)) names.push(view.custom);
+        if (view.active && !names.includes(view.active)) names.push(view.active);
+        const options = names.map((label) => ({ label, off: false }));
+        options.push({ label: "Brak", off: true });
+        const index = view.disabled || !view.active ? options.length - 1 : names.indexOf(view.active);
+        return { options, index, view };
+      }
+      function buildLocationControl(item, sceneIndex, getCaption) {
+        if (!item || !locationsGpsOn() || !locationItems.get(item)?.has_gps) return null;
+        const wrap = locElement("div", "loc-control");
+        wrap.dataset.item = item;
+        wrap.dataset.sceneIndex = String(sceneIndex);
+        wrap.setAttribute("role", "group");
+        wrap.setAttribute("aria-label", "Miejsce z GPS dla tego zdjęcia");
+        const pin = locElement("span", "loc-pin", "📍");
+        const prev = locElement("button", "btn secondary loc-step", "◀");
+        prev.type = "button";
+        prev.setAttribute("aria-label", "Poprzednie miejsce");
+        const name = locElement("button", "loc-name-btn");
+        name.type = "button";
+        name.title = "Kliknij, aby przełączyć na następne miejsce";
+        const next = locElement("button", "btn secondary loc-step", "▶");
+        next.type = "button";
+        next.setAttribute("aria-label", "Następne miejsce");
+        const edit = locElement("button", "btn secondary loc-edit-btn", "✎");
+        edit.type = "button";
+        edit.title = "Wpisz własną nazwę miejsca";
+        edit.setAttribute("aria-label", "Wpisz własną nazwę miejsca");
+        const rewrite = locElement("button", "btn secondary loc-rewrite", "↻ Dostosuj opis");
+        rewrite.type = "button";
+        rewrite.title = "Przepisz opis tej sceny z nazwą miejsca (albo bez niej, gdy Brak)";
+        const altitude = locElement("span", "loc-alt");
+        altitude.hidden = true;
+        const mark = locElement("span", "loc-mark");
+        const msg = locElement("span", "loc-msg");
+        msg.setAttribute("role", "status");
+        wrap.append(pin, prev, name, next, altitude, edit, rewrite, mark, msg);
+        const step = (delta) => {
+          const data = locationOptions(item);
+          if (!data || data.options.length < 2) return;
+          const count = data.options.length;
+          chooseLocationOption(item, data.options[(data.index + delta + count) % count]);
+        };
+        prev.onclick = () => step(-1);
+        next.onclick = () => step(1);
+        name.onclick = () => step(1);
+        wrap.addEventListener("keydown", (event) => {
+          if (event.target.tagName === "INPUT") return; // the inline name editor handles its own keys
+          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault();
+            event.stopPropagation();
+            step(event.key === "ArrowLeft" ? -1 : 1);
+          }
+        });
+        edit.onclick = () => startLocationEdit(wrap);
+        rewrite.onclick = () => rewriteSceneLocation(wrap);
+        wrap._getCaption = getCaption;
+        wrap._paint = () => paintLocationControl(wrap);
+        paintLocationControl(wrap);
+        return wrap;
+      }
+      function paintLocationControl(wrap) {
+        const item = wrap.dataset.item;
+        const data = locationOptions(item);
+        if (!data) {
+          wrap.classList.add("hidden");
           return;
         }
-        for (const stop of stops) list.append(renderStopRow(stop));
-      }
-      function renderStopRow(stop) {
-        const currentName = stop.custom_label || stop.place_label || "";
-        const row = locElement("div", "loc-row" + (stop.disabled ? " is-off" : ""));
-        const head = locElement("div", "loc-head");
-        const check = document.createElement("input");
-        check.type = "checkbox";
-        check.checked = !stop.disabled;
-        check.setAttribute("aria-label", "Uwzględnij przystanek w filmie");
-        check.onchange = () => patchLocation({ stop_id: stop.stop_id, disabled: !check.checked });
-        const media = `${stop.photo_count || 0} zdj.` + (stop.video_count ? ` · ${stop.video_count} wideo` : "");
-        head.append(check, locElement("span", "loc-meta", `${locationStamp(stop.start_time)} · ${media}`));
-        if (typeof stop.altitude_m === "number" && stop.altitude_m >= 250) {
-          head.append(locElement("span", "loc-badge", `${stop.altitude_m} m n.p.m.`));
+        wrap.classList.remove("hidden");
+        const current = data.options[data.index];
+        const count = data.options.length;
+        const pending = locationPending.has(item);
+        const name = wrap.querySelector(".loc-name-btn");
+        if (!wrap.querySelector(".loc-edit-input")) {
+          name.classList.remove("hidden");
+          name.textContent = `${current.off ? "Brak" : current.label} (${data.index + 1}/${count})`;
         }
-        row.append(head);
-
-        const name = document.createElement("input");
-        name.type = "text";
-        name.className = "loc-name";
-        name.maxLength = 120;
-        name.value = currentName;
-        name.placeholder = stop.region || "Dodaj nazwę miejsca";
-        name.setAttribute("aria-label", "Nazwa miejsca");
-        name.onchange = () => {
-          if (name.value.trim() !== currentName) patchLocation({ stop_id: stop.stop_id, custom_label: name.value });
-        };
-        row.append(name);
-
-        const candidates = (Array.isArray(stop.candidates) ? stop.candidates : []).filter((c) => c && c.place_label).slice(0, 5);
-        if (candidates.length > 1 || (candidates.length === 1 && candidates[0].place_label !== currentName)) {
-          const pills = locElement("div", "loc-pills");
-          for (const candidate of candidates) {
-            const pill = locElement("button", "loc-pill" + (candidate.place_label === currentName ? " current" : ""), candidate.place_label);
-            pill.type = "button";
-            const distance = Number.isFinite(candidate.distance_m) ? ` · ${candidate.distance_m} m` : "";
-            pill.title = `${candidate.category || "Miejsce"}${distance}`;
-            pill.onclick = () => patchLocation({ stop_id: stop.stop_id, custom_label: candidate.place_label });
-            pills.append(pill);
-          }
-          row.append(pills);
-        }
-
-        const subtitle = [stop.category, stop.region].filter(Boolean).join(" · ");
-        if (subtitle) row.append(locElement("div", "loc-meta", subtitle));
-        return row;
+        name.classList.toggle("is-off", current.off);
+        // Height badge only from 250 m; the scanner already drops lower values (altitude_m is null there).
+        const altitude = data.view.info.altitude_m;
+        const badge = wrap.querySelector(".loc-alt");
+        badge.hidden = !(typeof altitude === "number" && altitude >= 250);
+        badge.textContent = badge.hidden ? "" : `${Math.round(altitude)} m n.p.m.`;
+        wrap.classList.toggle("is-off", data.view.disabled);
+        wrap.querySelectorAll(".loc-step").forEach((button) => { button.disabled = count < 2; });
+        const mark = wrap.querySelector(".loc-mark");
+        mark.textContent = pending ? "…" : (Date.now() < (locationSavedAt.get(item) || 0) ? "✓" : "");
+        mark.title = pending ? "Zapisywanie…" : "Zapisano";
+        wrap.querySelector(".loc-msg").textContent = locationErrors.get(item) || "";
+        wrap.querySelector(".loc-rewrite").disabled = locationRewriteBusy;
       }
-      async function patchLocation(body) {
-        if (!project) return;
+      function refreshLocationControls() {
+        document.querySelectorAll(".loc-control").forEach((wrap) => wrap._paint?.());
+      }
+      function chooseLocationOption(item, option) {
+        const info = locationItems.get(item);
+        if (!info) return;
+        const changes = option.off
+          ? { disabled: true }
+          : { disabled: false, custom_label: option.label === info.place_label ? "" : option.label };
+        queueLocationChange(item, changes);
+      }
+      function queueLocationChange(item, changes, { immediate = false } = {}) {
+        const entry = locationPending.get(item) || { body: {}, timer: null };
+        Object.assign(entry.body, changes);
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        locationPending.set(item, entry);
+        if (immediate) return flushLocation(item);
+        entry.timer = setTimeout(() => flushLocation(item), LOC_SAVE_DELAY_MS);
+        locationErrors.delete(item);
+        refreshLocationControls();
+        return locationQueue;
+      }
+      function flushLocation(item) {
+        const entry = locationPending.get(item);
+        if (entry) {
+          clearTimeout(entry.timer);
+          locationPending.delete(item);
+          const body = { item, ...entry.body };
+          locationQueue = locationQueue.then(() => sendLocationChange(item, body));
+        }
+        refreshLocationControls();
+        return locationQueue;
+      }
+      function flushAllLocations() {
+        [...locationPending.keys()].forEach((item) => flushLocation(item));
+      }
+      async function sendLocationChange(item, body) {
         try {
-          const doc = await api(locationsUrl(), body, "PATCH");
-          renderLocationsPanel(doc);
-          setLocationsStatus("Zapisano zmiany miejsc.");
-        } catch (e) {
-          setLocationsStatus(e.message || "Nie udało się zapisać zmian miejsc.");
+          const response = await api(locationsUrl(), body, "PATCH");
+          if (response.item) locationItems.set(item, response.item);
+          locationErrors.delete(item);
+          locationSavedAt.set(item, Date.now());
+          setTimeout(refreshLocationControls, LOC_SAVED_FLASH_MS + 50);
+          renderLocationsPanel(response.locations);
+          setLocationsStatus("");
+          refreshLocationControls();
+        } catch (error) {
+          // Revert to what the server really has; an unsent newer choice for this file goes too.
+          locationPending.delete(item);
+          locationErrors.set(item, error.message || "Nie udało się zapisać miejsca. Przywrócono poprzedni wybór.");
           await loadLocationsPanel().catch(() => {});
+        }
+      }
+      function startLocationEdit(wrap) {
+        if (wrap.querySelector(".loc-edit-input")) return;
+        const item = wrap.dataset.item;
+        const view = effectiveLocation(item);
+        if (!view) return;
+        const initial = view.active || view.info.place_label || view.info.region || "";
+        const name = wrap.querySelector(".loc-name-btn");
+        const input = locElement("input", "loc-edit-input");
+        input.type = "text";
+        input.maxLength = 120;
+        input.value = initial;
+        input.placeholder = "Nazwa miejsca";
+        input.setAttribute("aria-label", "Własna nazwa miejsca");
+        name.classList.add("hidden");
+        name.after(input);
+        input.focus();
+        input.select();
+        let finished = false;
+        const finish = (save) => {
+          if (finished) return;
+          finished = true;
+          const value = cleanLocationLabel(input.value);
+          input.remove();
+          name.classList.remove("hidden");
+          if (save && value !== initial) {
+            const info = locationItems.get(item);
+            queueLocationChange(item, { disabled: false, custom_label: value === info.place_label ? "" : value }, { immediate: true });
+          } else {
+            refreshLocationControls();
+          }
+        };
+        input.onkeydown = (event) => {
+          event.stopPropagation();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            finish(true);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            finish(false);
+          }
+        };
+        input.onblur = () => finish(true);
+      }
+      async function waitForSceneEdit() {
+        for (let i = 0; i < 100 && sceneEditInFlight; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      async function rewriteSceneLocation(wrap) {
+        if (locationRewriteBusy) return;
+        const item = wrap.dataset.item;
+        const sceneIndex = Number(wrap.dataset.sceneIndex);
+        locationRewriteBusy = true;
+        locationErrors.delete(item);
+        refreshLocationControls();
+        try {
+          await waitForSceneEdit(); // a caption saved on blur must land before the rewrite reads it
+          await flushLocation(item);
+          const view = effectiveLocation(item);
+          if (!view) throw new Error("Brak danych GPS dla tego zdjęcia.");
+          const caption = typeof wrap._getCaption === "function" ? wrap._getCaption() : "";
+          const response = await api(
+            `/api/projects/${encodeURIComponent(project.project_id)}/scenes/${sceneIndex}/rewrite-location`,
+            {
+              item,
+              place_label: view.disabled ? "" : view.active,
+              disabled: view.disabled,
+              caption: caption || "",
+              category: view.info.category || "",
+              region: view.info.region || "",
+              altitude_m: view.info.altitude_m ?? null,
+            },
+          );
+          if (response.item) locationItems.set(item, response.item);
+          project.storyboard = response.storyboard;
+          renderEditor(project.storyboard);
+          toast("Opis sceny został przepisany.");
+        } catch (error) {
+          locationErrors.set(item, error.message || "Nie udało się przepisać opisu.");
+          await loadLocationsPanel().catch(() => {});
+        } finally {
+          locationRewriteBusy = false;
+          refreshLocationControls();
         }
       }
       $("locationsScanBtn").onclick = async () => {
@@ -6266,9 +6508,25 @@
           setLocationsStatus(e.message || "Nie udało się uruchomić rozpoznawania GPS.");
         }
       };
+      // --- Adres w URL: F5 wraca do tego samego projektu -----------------------------------
+      function setProjectRoute(id) {
+        const target = id ? `#project=${encodeURIComponent(id)}` : "";
+        if (location.hash !== target) history.replaceState(null, "", location.pathname + location.search + target);
+      }
+      function routedProjectId() {
+        const match = /^#project=(.+)$/.exec(location.hash);
+        return match ? decodeURIComponent(match[1]) : "";
+      }
       $("landing").classList.remove("hidden");
       creatorDefaultsReady = loadCreatorDefaults();
-      refreshProjects().catch(humanError);
+      refreshProjects()
+        .catch(humanError)
+        .then(async () => {
+          const id = routedProjectId();
+          if (!id) return;
+          await openProject(id);
+          if (!project?.project_id) setProjectRoute(null);
+        });
     </script>
   </body>
 </html>
