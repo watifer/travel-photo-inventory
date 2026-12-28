@@ -16,14 +16,14 @@ from urllib.parse import urlparse
 
 from ..locations import (
     COMMERCIAL_PRIMARY_TYPES,
+    GEO_PLACE_KEYWORDS,
     _atomic_write_text,
-    _has_geo_keyword,
     is_latin_name,
     is_technical_code,
     resolve_item_location,
 )
 
-FACTS_PROMPT_VERSION = "facts_v1"
+FACTS_PROMPT_VERSION = "facts_v2"  # v2: UTF-8 byte offsets and fixed source matching (v1 "brak" entries are stale)
 FACTS_CACHE_FILENAME = "place_facts_cache.json"
 FACTS_TTL_DAYS = 180
 FACTS_MODEL_FALLBACK = "unknown"
@@ -55,6 +55,27 @@ GRAY_ZONE_TYPES = frozenset({"point_of_interest", "establishment", ""})
 FACT_REQUEST_RE = re.compile(r"ciekawost|fakt|histori|informacj\w*\s+o\s+miejsc", re.IGNORECASE)
 _LINE_RE = re.compile(r"^(P\d+)\s*\|\s*(OK|BRAK)\s*\|\s*(.*)$", re.IGNORECASE)
 _DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+_LINE_PREFIX_RE = re.compile(r"^\s*P\d+\s*\|\s*(?:OK|BRAK)\s*\|\s*", re.IGNORECASE)
+_TRAILING_PUNCT = ".,;:!?…"
+
+
+def _word_pattern(words: Iterable[str]) -> re.Pattern[str]:
+    """Whole-word, case-insensitive match (so 'bar' does not match 'Barka')."""
+    ordered = sorted({word.casefold() for word in words}, key=len, reverse=True)
+    return re.compile(r"(?<![^\W\d_])(?:" + "|".join(re.escape(word) for word in ordered) + r")(?![^\W\d_])",
+                      re.IGNORECASE)
+
+
+# Commercial words in a name or category, with or without a Google primary type (OSM and older files).
+COMMERCIAL_WORD_RE = _word_pattern((
+    "resort", "hotel", "motel", "hostel", "inn", "villa", "apartment", "apartments", "restaurant", "cafe", "coffee",
+    "bistro", "bar", "pub", "bakery", "mall", "supermarket", "shop", "store", "pharmacy", "parking", "spa", "club",
+    "marina", "restauracja", "kawiarnia", "sklep", "apteka", "pensjonat", "hotel",
+))
+# Nature and heritage words for places without any Google data: geographic words minus hotel-like ones.
+_NATURE_HERITAGE_WORD_RE = _word_pattern(
+    word for word in GEO_PLACE_KEYWORDS if word not in {"resort", "marina", "harbor", "harbour"}
+)
 
 Place = dict[str, Any]
 
@@ -78,6 +99,9 @@ def is_curiosity_candidate(place: Mapping[str, Any]) -> bool:
     if primary in COMMERCIAL_PRIMARY_TYPES:
         return False
     name = str(place.get("name") or "").strip()
+    category = str(place.get("category") or "").strip()
+    if COMMERCIAL_WORD_RE.search(name) or COMMERCIAL_WORD_RE.search(category):
+        return False
     if not name or not is_latin_name(name) or is_technical_code(name):
         return False
     reviews = place.get("user_rating_count")
@@ -85,7 +109,7 @@ def is_curiosity_candidate(place: Mapping[str, Any]) -> bool:
     has_google = bool(str(place.get("place_id") or "").strip()) or reviews is not None
     if not has_google:
         # No Google ratings at all (OSM only): recognisable natural or heritage places only.
-        return primary in NATURE_CULTURE_TYPES or (primary == "" and _has_geo_keyword(name))
+        return primary in NATURE_CULTURE_TYPES or (primary == "" and bool(_NATURE_HERITAGE_WORD_RE.search(name)))
     count = int(reviews or 0)  # Google omits userRatingCount for places without reviews
     if rating is None:
         return False
@@ -143,7 +167,9 @@ def place_for_info(info: Mapping[str, Any], lat: Any, lon: Any) -> Place | None:
         "rating": info.get("rating"),
         "user_rating_count": info.get("user_rating_count"),
         "primary_type": str(info.get("primary_type") or ""),
-        "custom_label": str(info.get("custom_label") or "").strip(),
+        "category": str(info.get("category") or ""),
+        # A picked candidate is stored as custom_label but is still a Google place: only typed names are custom.
+        "custom_label": str(info.get("custom_label") or "").strip() if info.get("typed_custom") else "",
         "user_disabled": False,
     }
 
@@ -339,11 +365,16 @@ def _clean_fact(text: str) -> str:
 
 
 def parse_fact_lines(text: str) -> list[dict[str, Any]]:
-    """Lines 'P<n> | OK | fact' or 'P<n> | BRAK |', with character offsets in the whole text."""
+    """Lines 'P<n> | OK | fact' or 'P<n> | BRAK |'.
+
+    byte_start / byte_end are UTF-8 byte offsets of the raw line in the whole response text, the same unit
+    the grounding segments use (a newline counts as one byte).
+    """
     parsed: list[dict[str, Any]] = []
     offset = 0
     for raw in text.split("\n"):
-        start, end = offset, offset + len(raw)
+        start = offset
+        end = start + len(raw.encode("utf-8"))
         offset = end + 1
         line = raw.strip()
         if not line or line.startswith("```"):
@@ -356,8 +387,9 @@ def parse_fact_lines(text: str) -> list[dict[str, Any]]:
             "id": match.group(1).upper(),
             "status": "ok" if status == "OK" else "brak",
             "fact": _clean_fact(match.group(3)) if status == "OK" else "",
-            "start": start,
-            "end": end,
+            "raw": raw,
+            "byte_start": start,
+            "byte_end": end,
         })
     return parsed
 
@@ -373,23 +405,65 @@ def _grounding(response: Any) -> Any:
     return getattr(first, "grounding_metadata", None)
 
 
-def _segment_matches_line(segment: Any, line: Mapping[str, Any], fact: str) -> bool:
-    start = getattr(segment, "start_index", None)
+def _segment_bounds(segment: Any) -> tuple[int, int] | None:
+    """Byte bounds of a grounding segment. Gemini omits start_index for a segment at byte 0."""
     end = getattr(segment, "end_index", None)
-    if isinstance(start, int) and isinstance(end, int) and line["start"] <= start and end <= line["end"] and end > start:
-        return True
-    seg = _norm(getattr(segment, "text", ""))
-    target = _norm(fact)
-    if len(seg) < 12 or not target:
-        return False
-    if seg in target or target in seg:
-        return True
-    common = 0
-    for left, right in zip(seg, target):
-        if left != right:
+    start = getattr(segment, "start_index", None)
+    if isinstance(end, bool) or not isinstance(end, int):
+        return None
+    if start is None:
+        start = 0
+    if isinstance(start, bool) or not isinstance(start, int) or end <= start:
+        return None
+    return start, end
+
+
+def _text_key(text: Any) -> str:
+    """Normalised text without a 'P<n> | OK |' prefix and without trailing punctuation."""
+    cleaned = _LINE_PREFIX_RE.sub("", str(text or ""))
+    return _norm(cleaned).rstrip(_TRAILING_PUNCT + " ")
+
+
+def _common_prefix(left: str, right: str) -> int:
+    count = 0
+    for a, b in zip(left, right):
+        if a != b:
             break
-        common += 1
-    return common >= min(30, len(seg), len(target))
+        count += 1
+    return count
+
+
+def _segment_matches_line(segment: Any, line: Mapping[str, Any], fact: str) -> bool:
+    """Does this grounding segment belong to this line (and only to it)?
+
+    A segment that lies inside the line's byte range belongs to it. A segment that reaches into another
+    line is accepted only as a fragment of this line's text, so sources never cross from P1 into P2.
+    """
+    bounds = _segment_bounds(segment)
+    if bounds is not None:
+        start, end = bounds
+        byte_start, byte_end = int(line["byte_start"]), int(line["byte_end"])
+        overlap = min(end, byte_end) - max(start, byte_start)
+        spans_out = start < byte_start or end > byte_end
+        if overlap > 0 and overlap >= 0.8 * (end - start) and not spans_out:
+            return True
+    else:
+        spans_out = False
+    seg = _text_key(getattr(segment, "text", ""))
+    if len(seg) < 12:
+        return False
+    line_text = _text_key(line.get("raw", ""))
+    target = _text_key(fact)
+    if target and seg in target:
+        return True
+    if line_text and seg in line_text:
+        return True
+    if spans_out:
+        return False
+    for reference in (target, line_text):
+        if reference and _common_prefix(seg, reference) >= min(25, len(seg), len(reference)):
+            return True
+    return False
 
 
 def sources_for_line(line: Mapping[str, Any], metadata: Any) -> list[dict[str, str]]:

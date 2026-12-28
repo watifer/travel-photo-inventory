@@ -1,7 +1,6 @@
 """Offline tests for the verified place-facts module (Google gate, Search Grounding, cache, verification)."""
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -120,22 +119,22 @@ class CacheTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_keys_use_place_id_or_geo_with_prompt_version(self):
-        self.assertEqual(PF.fact_key(place(place_id="abc")), "facts_v1:pid:abc")
+        self.assertEqual(PF.fact_key(place(place_id="abc")), "facts_v2:pid:abc")
         geo = PF.fact_key(place(place_id="", lat=23.2, lon=58.6))
-        self.assertTrue(geo.startswith("facts_v1:geo:wadi shab|tiwi, dhofar, oman|oman|"))
+        self.assertTrue(geo.startswith("facts_v2:geo:wadi shab|tiwi, dhofar, oman|oman|"))
         self.assertTrue(geo.endswith("23.200,58.600"))
 
     def test_ok_and_brak_are_both_stored_and_survive_reload(self):
         cache = PF.PlaceFactsCache(self.path)
-        cache.put("facts_v1:pid:a", {"place_name": "A", "status": "ok", "fact": "Fakt o A dłuższy niż dwadzieścia znaków.",
+        cache.put(PF.fact_key(place(place_id="a")), {"place_name": "A", "status": "ok", "fact": "Fakt o A dłuższy niż dwadzieścia znaków.",
                                      "sources": [{"title": "unesco.org", "uri": "https://unesco.org/a"}],
                                      "fetched_at": NOW.date().isoformat(), "model": "m"})
-        cache.put("facts_v1:pid:b", {"place_name": "B", "status": "brak", "fact": "", "sources": [],
+        cache.put(PF.fact_key(place(place_id="b")), {"place_name": "B", "status": "brak", "fact": "", "sources": [],
                                      "fetched_at": NOW.date().isoformat(), "model": "m"})
         cache.save()
         reloaded = PF.PlaceFactsCache(self.path)
-        self.assertEqual(reloaded.get("facts_v1:pid:a", now=NOW)["status"], "ok")
-        self.assertEqual(reloaded.get("facts_v1:pid:b", now=NOW)["status"], "brak")
+        self.assertEqual(reloaded.get(PF.fact_key(place(place_id="a")), now=NOW)["status"], "ok")
+        self.assertEqual(reloaded.get(PF.fact_key(place(place_id="b")), now=NOW)["status"], "brak")
         self.assertIsNotNone(PF.cached_fact(reloaded, place(place_id="a"), now=NOW))
         self.assertIsNone(PF.cached_fact(reloaded, place(place_id="b"), now=NOW))
 
@@ -217,6 +216,21 @@ class RequestTests(unittest.TestCase):
         self.assertIsNone(models.calls[1]["config"].thinking_config)
 
 
+class PromptVersionTests(unittest.TestCase):
+    def test_prompt_version_is_v2_and_v1_entries_are_ignored(self):
+        self.assertEqual(PF.FACTS_PROMPT_VERSION, "facts_v2")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        cache = PF.PlaceFactsCache(Path(temp.name) / "c.json")
+        old_key = "facts_v1:pid:pid-1"
+        cache.entries[old_key] = {"status": "brak", "fact": "", "sources": [], "fetched_at": NOW.date().isoformat(),
+                                  "prompt_version": "facts_v1"}
+        cache.entries[PF.fact_key(place())] = {"status": "brak", "fact": "", "sources": [],
+                                               "fetched_at": NOW.date().isoformat(), "prompt_version": "facts_v1"}
+        self.assertIsNone(cache.get(old_key, now=NOW))
+        self.assertIsNone(cache.get(PF.fact_key(place()), now=NOW))
+
+
 class ParseAndVerifyTests(unittest.TestCase):
     def test_parser_cleans_word_count_citations_and_fences(self):
         text = ("```\nP1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m. (12 słów) [1][2]\n"
@@ -280,6 +294,117 @@ class ParseAndVerifyTests(unittest.TestCase):
         result = PF.verify_lines(response("P1 | BRAK |"), [place("A", place_id="a"), place("B", place_id="b")],
                                  fetched_at="2026-12-28", model="m")
         self.assertEqual(list(result), [PF.fact_key(place("A", place_id="a"))])
+
+
+class LiveShapeRegressionTests(unittest.TestCase):
+    """The shape of a real Gemini answer: UTF-8 bytes, a segment at byte 0 without start_index, two places."""
+
+    LINE1 = "P1 | OK | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych."
+    LINE2 = ("P2 | OK | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
+             "4500 kilometrów kwadratowych.")
+    SEG1 = "P1 | OK | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych"
+    SEG2 = ("P2 | OK | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
+            "4500 kilometrów kwadratowych")
+
+    def setUp(self):
+        self.text = self.LINE1 + "\n" + self.LINE2
+        self.mosque = place("Wielki Meczet", place_id="mosque-1")
+        self.reserve = place("Rezerwat", place_id="reserve-1")
+        self.batch = [self.mosque, self.reserve]
+        line1_bytes = len(self.LINE1.encode("utf-8"))
+        self.seg1 = SimpleNamespace(text=self.SEG1, start_index=None, end_index=len(self.SEG1.encode("utf-8")))
+        seg2_start = line1_bytes + 1
+        self.seg2 = SimpleNamespace(text=self.SEG2, start_index=seg2_start,
+                                    end_index=seg2_start + len(self.SEG2.encode("utf-8")))
+        self.chunks = [chunk("omantourism.gov.om", "https://omantourism.gov.om/mosque"),
+                       chunk("unesco.org", "https://whc.unesco.org/reserve")]
+
+    def test_both_lines_are_ok_and_each_keeps_only_its_own_source(self):
+        metadata = response(self.text, supports=[support(self.SEG1, [0]), support(self.SEG2, [1])],
+                            chunks=self.chunks)
+        metadata.candidates[0].grounding_metadata.grounding_supports[0].segment = self.seg1
+        metadata.candidates[0].grounding_metadata.grounding_supports[1].segment = self.seg2
+        results = PF.verify_lines(metadata, self.batch, fetched_at="2026-12-28", model="m")
+        first = results[PF.fact_key(self.mosque)]
+        second = results[PF.fact_key(self.reserve)]
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual([source["uri"] for source in first["sources"]], ["https://omantourism.gov.om/mosque"])
+        self.assertEqual([source["uri"] for source in second["sources"]], ["https://whc.unesco.org/reserve"])
+        self.assertTrue(first["fact"].startswith("Główna sala"))
+
+    def test_only_the_line_without_a_supporting_source_falls_to_brak(self):
+        metadata = response(self.text, supports=[support(self.SEG1, [0])], chunks=self.chunks)
+        metadata.candidates[0].grounding_metadata.grounding_supports[0].segment = self.seg1
+        results = PF.verify_lines(metadata, self.batch, fetched_at="2026-12-28", model="m")
+        self.assertEqual(results[PF.fact_key(self.mosque)]["status"], "ok")
+        self.assertEqual(results[PF.fact_key(self.reserve)]["status"], "brak")
+
+    def test_segment_spanning_both_lines_gives_no_source_to_either(self):
+        spanning = SimpleNamespace(text=self.text, start_index=0, end_index=len(self.text.encode("utf-8")))
+        metadata = response(self.text, supports=[support(self.text, [0, 1])], chunks=self.chunks)
+        metadata.candidates[0].grounding_metadata.grounding_supports[0].segment = spanning
+        results = PF.verify_lines(metadata, self.batch, fetched_at="2026-12-28", model="m")
+        self.assertEqual(results[PF.fact_key(self.mosque)]["status"], "brak")
+        self.assertEqual(results[PF.fact_key(self.reserve)]["status"], "brak")
+
+    def test_parser_reports_utf8_byte_offsets_of_each_raw_line(self):
+        lines = PF.parse_fact_lines(self.text)
+        self.assertEqual(lines[0]["byte_start"], 0)
+        self.assertEqual(lines[0]["byte_end"], len(self.LINE1.encode("utf-8")))
+        self.assertEqual(lines[1]["byte_start"], lines[0]["byte_end"] + 1)
+        self.assertEqual(lines[1]["byte_end"], len(self.text.encode("utf-8")))
+        self.assertEqual(lines[0]["raw"], self.LINE1)
+
+
+class FactsCommercialWordsTests(unittest.TestCase):
+    def test_resort_without_primary_type_or_google_rating_is_rejected(self):
+        osm = {"name": "Salalah Rotana Resort", "place_id": "", "user_rating_count": None, "rating": None,
+               "primary_type": ""}
+        self.assertFalse(PF.is_curiosity_candidate(osm))
+        self.assertFalse(PF.is_curiosity_candidate({**osm, "category": "Hotel / resort"}))
+
+    def test_commercial_words_reject_even_with_google_data(self):
+        self.assertFalse(PF.is_curiosity_candidate(place("Salalah Rotana Resort", primary="", reviews=3000, rating=4.8)))
+        self.assertFalse(PF.is_curiosity_candidate(place("Coffee House", primary="", reviews=900, rating=4.9)))
+
+    def test_whole_words_only(self):
+        self.assertTrue(PF.is_curiosity_candidate(place("Barka Cliff", primary="natural_feature", reviews=120, rating=4.5)))
+
+    def test_no_google_path_accepts_nature_but_not_marina_or_resort(self):
+        osm = {"name": "Wadi Shab", "place_id": "", "user_rating_count": None, "rating": None, "primary_type": ""}
+        self.assertTrue(PF.is_curiosity_candidate(osm))
+        self.assertFalse(PF.is_curiosity_candidate({**osm, "name": "Wadi Resort Marina"}))
+        self.assertFalse(PF.is_curiosity_candidate({**osm, "name": "Dhofar Marina"}))
+
+    def test_picked_candidate_stored_as_custom_label_is_judged_as_its_place(self):
+        """◀ ▶ stores a picked candidate as custom_label: it must keep its place_id, so the gate applies."""
+        from photo_inventory import locations as L
+
+        def stop(candidate):
+            return {"stop_id": "stop_001", "lat": 23.2, "lon": 58.6, "items": ["a.jpg"], "place_label": "Sala Hotel",
+                    "place_id": "main-1", "rating": 4.6, "user_rating_count": 900,
+                    "primary_type": "lodging", "region": "Dhofar", "country": "Oman",
+                    "candidates": [candidate], "custom_label": candidate["place_label"], "disabled": False,
+                    "category": ""}
+
+        wadi = {"place_label": "Wadi Shab", "place_id": "pid-wadi", "rating": 4.7, "user_rating_count": 600,
+                "primary_type": "tourist_attraction", "distance_m": 30, "category": "", "source": "google"}
+        document = {"stops": [stop(wadi)], "in_transit": []}
+        places = PF.document_places(document)
+        self.assertEqual(places[0]["place_id"], "pid-wadi")
+        self.assertEqual(places[0]["custom_label"], "")  # a picked candidate is not a typed name
+        self.assertTrue(PF.is_curiosity_candidate(places[0]))
+
+        lodging = {**wadi, "place_label": "Sunrise Lodge", "place_id": "pid-lodge", "primary_type": "lodging"}
+        places = PF.document_places({"stops": [stop(lodging)], "in_transit": []})
+        self.assertFalse(PF.is_curiosity_candidate(places[0]))  # the gate is not bypassed by the pick
+
+        typed = {"stops": [{**stop(wadi), "custom_label": "Mój punkt", "candidates": []}], "in_transit": []}
+        typed_place = PF.document_places(typed)[0]
+        self.assertEqual(typed_place["custom_label"], "Mój punkt")
+        self.assertTrue(PF.is_curiosity_candidate(typed_place))
+        self.assertEqual(L.resolve_item_location(document, "a.jpg")["place_id"], "pid-wadi")
 
 
 class FailureTests(unittest.TestCase):

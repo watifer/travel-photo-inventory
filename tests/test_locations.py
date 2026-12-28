@@ -1319,5 +1319,55 @@ class PopularityRankingTests(unittest.TestCase):
         self.assertEqual(info["active_label"], "Mój wąwóz")
         self.assertEqual(info["place_id"], "")
 
+
+class RefreshMetadataTests(unittest.TestCase):
+    """An old (v2) Google entry is refreshed on 'Odśwież folder', and the stop keeps the new place id."""
+
+    def test_v2_entry_is_refreshed_and_the_stop_gets_place_id_and_rating(self):
+        cache = L.GeocodeCache(None)
+        key = L.cache_key(*OMAN)
+        cache.entries[key] = {"source": "google", "place_label": "Old Fort", "region": "Dhofar", "country": "Oman",
+                              "category": "Zabytek", "candidates": [], "google_checked": True, "cache_version": 2}
+        calls = []
+
+        def google(lat, lon):
+            calls.append((lat, lon))
+            return {"place_label": "Wadi Shab", "category": "Atrakcja turystyczna", "region": "Dhofar",
+                    "country": "Oman", "candidates": [], "place_id": "pid-new", "rating": 4.7,
+                    "user_rating_count": 600, "primary_type": "tourist_attraction"}
+
+        resolver = L.PlaceResolver(cache, google_api_key="k", google_call=google, live=True)
+        document = build_project_locations([MediaItem("a.jpg", "photo", iso(0), OMAN)], resolver=resolver)
+        self.assertEqual(len(calls), 1)
+        stop = document["stops"][0]
+        self.assertEqual(stop["place_label"], "Wadi Shab")
+        self.assertEqual((stop["place_id"], stop["rating"], stop["user_rating_count"], stop["primary_type"]),
+                         ("pid-new", 4.7, 600, "tourist_attraction"))
+        self.assertEqual(cache.get(key)["cache_version"], L.CACHE_VERSION)
+        info = L.resolve_item_location(document, "a.jpg")
+        self.assertEqual(info["place_id"], "pid-new")
+
+
+class TypedVersusPickedNameTests(unittest.TestCase):
+    def _document(self, custom):
+        return {"stops": [{"stop_id": "stop_001", "lat": 23.2, "lon": 58.6, "items": ["a.jpg"], "place_label": "Main Fort",
+                           "place_id": "main-1", "rating": 4.5, "user_rating_count": 300,
+                           "primary_type": "castle", "region": "Dhofar", "country": "Oman",
+                           "candidates": [{"place_label": "Wadi Shab", "place_id": "pid-wadi", "rating": 4.7,
+                                           "user_rating_count": 600, "primary_type": "tourist_attraction",
+                                           "distance_m": 30, "category": "", "source": "google"}],
+                           "custom_label": custom, "disabled": False}], "in_transit": []}
+
+    def test_picked_candidate_keeps_its_identity(self):
+        info = L.resolve_item_location(self._document("Wadi Shab"), "a.jpg")
+        self.assertEqual(info["place_id"], "pid-wadi")
+        self.assertFalse(info["typed_custom"])
+
+    def test_typed_name_has_no_google_identity(self):
+        info = L.resolve_item_location(self._document("Mój punkt"), "a.jpg")
+        self.assertEqual(info["active_label"], "Mój punkt")
+        self.assertEqual(info["place_id"], "")
+        self.assertTrue(info["typed_custom"])
+
 if __name__ == "__main__":
     unittest.main()

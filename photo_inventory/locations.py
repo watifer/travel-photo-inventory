@@ -1216,6 +1216,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "country": "",
         "altitude_m": None,
         **place_metadata({}),
+        "typed_custom": False,
     }
     if not isinstance(locations_data, Mapping) or not isinstance(filename, str) or not filename:
         return empty
@@ -1241,7 +1242,15 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         candidates = [region]  # no usable point of interest: the clean Latin region is the only candidate
     # A user's custom_label is never filtered; the automatic choice falls back to the first clean candidate.
     active = "" if disabled else (custom_label or place_label or (candidates[0] if candidates else region))
-    meta = _stop_place_meta(record, active) if is_stop and active and not custom_label else place_metadata({})
+    meta = place_metadata({})
+    typed_custom = False
+    if is_stop and active and not disabled:
+        matched = _stop_place_match(record, active)
+        if matched is not None:
+            meta = matched
+    if custom_label:
+        # A typed name is not a Google place; a picked candidate (stored as custom_label) keeps its identity.
+        typed_custom = not is_stop or _stop_place_match(record, clean_candidate_name(custom_label)) is None
     return {
         "item": filename,
         "has_gps": True,
@@ -1255,17 +1264,24 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "country": str(record.get("country") or "").strip(),
         "altitude_m": altitude_m,
         **meta,
+        "typed_custom": typed_custom,
     }
 
 
-def _stop_place_meta(record: Mapping[str, Any], label: str) -> dict[str, Any]:
-    """Google metadata of the place that carries `label` (main place or one of its candidates)."""
-    if label and clean_candidate_name(record.get("place_label")) == label:
+def _stop_place_match(record: Mapping[str, Any], label: str) -> dict[str, Any] | None:
+    """Google metadata when `label` names the stop's main place or one of its candidates; None otherwise.
+
+    The ◀ ▶ selector stores a picked candidate as custom_label, so a custom label that equals a known
+    place is still that place (its place_id, rating and type apply), not a typed name.
+    """
+    if not label:
+        return None
+    if clean_candidate_name(record.get("place_label")) == label:
         return place_metadata(record)
     for candidate in record.get("candidates") or []:
         if isinstance(candidate, Mapping) and clean_candidate_name(candidate.get("place_label")) == label:
             return place_metadata(candidate)
-    return place_metadata({})
+    return None
 
 
 def gps_item_names(locations_data: Any) -> list[str]:
