@@ -713,13 +713,18 @@
       .feedback-prompt {
         display: block;
         width: 100%;
-        min-height: 120px;
+        min-height: 230px;
         resize: vertical;
         font: inherit;
         line-height: 1.5;
         padding: 11px;
         border: 1px solid #b9c6d2;
         border-radius: 9px;
+      }
+      .feedback-prompt::placeholder {
+        color: #6f7f8e;
+        opacity: 1;
+        line-height: 1.45;
       }
       .feedback-actions {
         display: flex;
@@ -1503,17 +1508,36 @@
             <div id="photoPicker" class="hidden"></div>
             <div id="feedbackBox" class="hidden">
               <p class="help">
-                Opisz, co chcesz zmienić: AI może poprawić same podpisy, zmienić
-                styl lub humor, dopisać podane fakty i nazwy miejsc, a także
-                podmienić albo usunąć sceny. Jeśli chcesz zachować obecne
-                zdjęcia i zmienić tylko teksty, napisz to wprost.
+                Opisz, co zmienić — im konkretniej wskażesz scenę lub dopiszesz «Zachowaj zdjęcia», tym szybciej AI wprowadzi poprawkę.
               </p>
               <textarea
                 id="feedbackText"
                 data-draft-key="feedback"
                 class="feedback-prompt"
-                rows="5"
-                placeholder="Przykłady: Zachowaj zdjęcia, popraw tylko podpisy. · Dodaj więcej humoru i skróć teksty. · Dopisz fakt: nocowaliśmy w Sur."
+                rows="10"
+                placeholder="Jak pisać poprawkę (wpisz cokolwiek, a ta podpowiedź zniknie):
+
+• Jedna lub kilka scen (najszybsze, kilka sekund):
+   W scenie 7 skróć podpis i dopisz, że było bardzo wietrznie.
+   W scenach 3 i 5 dodaj lżejszy, bardziej reportażowy ton.
+
+• Tylko teksty, bez zmiany zdjęć (szybkie):
+   Zachowaj zdjęcia, popraw tylko podpisy: dodaj więcej humoru i skróć zdania.
+   Zachowaj zdjęcia, usuń puste podpisy (oddechy) i dopisz krótsze zdania.
+
+• Własne fakty, nazwy i rekomendacje:
+   W scenie 8 dopisz: nocowaliśmy w Sur, a w tej budce jedliśmy świetną rybę z grilla.
+
+• Zweryfikowane ciekawostki z sieci (słowa kluczowe: ciekawostki, fakty, historia, informacje o miejscach):
+   Wzbogać podpisy o zweryfikowane ciekawostki i historię odwiedzanych miejsc.
+
+• Komentarze do klipów wideo (słowa kluczowe: komentarz, napis, opis + numer sceny albo wideo / klip):
+   Dodaj krótki komentarz do klipu wideo w scenie 5 (albo: dodaj komentarze do wszystkich klipów wideo).
+
+• Kadry, plansze i kolejność (pełna przebudowa, trwa dłużej):
+   Usuń scenę 12, podmień zdjęcie w scenie 4 na inne z plaży, dodaj planszę rozdziałową przed sceną 9.
+
+• Zasady: maks. 2000 znaków · nie wklejaj współrzędnych GPS ani ścieżek dyskowych · każdą poprawkę cofniesz przyciskiem „↩ Cofnij poprawkę AI”."
               ></textarea>
               <div class="feedback-actions">
                 <button class="btn" id="sendFeedback">Popraw scenariusz</button>
