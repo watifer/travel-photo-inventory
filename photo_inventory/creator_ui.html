@@ -1005,7 +1005,15 @@
       .loc-control .loc-mark { color: #2e7d32; min-width: 1em; }
       .loc-control .loc-alt { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
       .loc-control .loc-alt[hidden] { display: none; }
-      .loc-control .loc-source { font-size: 12px; color: #5f6b76; cursor: help; }
+      .loc-control .loc-source { font-size: 12px; color: #5f6b76; cursor: pointer; background: none; border: 0; padding: 0; text-decoration: underline; }
+      .loc-control .loc-search { padding: 2px 10px; min-height: 0; }
+      .loc-control .loc-search[hidden] { display: none; }
+      .loc-control .loc-facts-panel { flex-basis: 100%; border: 1px solid #d9dee4; border-radius: 8px; padding: 10px 12px; background: #fff; display: grid; gap: 8px; font-size: 13px; }
+      .loc-control .loc-facts-panel[hidden] { display: none; }
+      .loc-control .loc-fact { display: grid; gap: 2px; }
+      .loc-control .loc-fact-scope { font-size: 11px; text-transform: uppercase; color: #5f6b76; }
+      .loc-control .loc-fact-src { font-size: 11px; color: #5f6b76; }
+      .loc-control .loc-fact-option { display: flex; gap: 6px; align-items: flex-start; }
       .loc-control .loc-source[hidden] { display: none; }
       .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
       .loc-control .loc-msg:empty { display: none; }
@@ -6297,12 +6305,21 @@
         rewrite.title = "Przepisz opis tej sceny z nazwą miejsca (albo bez niej, gdy Brak)";
         const altitude = locElement("span", "loc-alt");
         altitude.hidden = true;
-        const source = locElement("span", "loc-source");
+        const search = locElement("button", "btn secondary loc-search", "🔍");
+        search.type = "button";
+        search.title = "Szukaj sprawdzonych ciekawostek dla tego miejsca (omija filtr komercji i próg opinii)";
+        search.setAttribute("aria-label", search.title);
+        search.hidden = true;
+        const source = locElement("button", "btn secondary loc-source");
+        source.type = "button";
         source.hidden = true;
+        source.setAttribute("aria-expanded", "false");
+        const factsPanel = locElement("div", "loc-facts-panel");
+        factsPanel.hidden = true;
         const mark = locElement("span", "loc-mark");
         const msg = locElement("span", "loc-msg");
         msg.setAttribute("role", "status");
-        wrap.append(pin, prev, name, next, altitude, source, edit, rewrite, mark, msg);
+        wrap.append(pin, prev, name, next, altitude, source, edit, rewrite, search, mark, msg, factsPanel);
         const step = (delta) => {
           const data = locationOptions(item);
           if (!data || data.options.length < 2) return;
@@ -6322,6 +6339,11 @@
         });
         edit.onclick = () => startLocationEdit(wrap);
         rewrite.onclick = () => rewriteSceneLocation(wrap);
+        search.onclick = () => searchLocationFacts(wrap);
+        source.onclick = (event) => {
+          event.stopPropagation();
+          toggleFactsPanel(wrap);
+        };
         wrap._getCaption = getCaption;
         wrap._paint = () => paintLocationControl(wrap);
         paintLocationControl(wrap);
@@ -6349,19 +6371,26 @@
         const badge = wrap.querySelector(".loc-alt");
         badge.hidden = !(typeof altitude === "number" && altitude >= 250);
         badge.textContent = badge.hidden ? "" : `${Math.round(altitude)} m n.p.m.`;
-        // A verified fact of the active place (never for Brak, never while a change is still unsaved).
+        // 🔍 is offered for an active place only (never for Brak); the cards refresh alone, nothing reloads.
+        const searchButton = wrap.querySelector(".loc-search");
+        searchButton.hidden = !!data.view.disabled || !data.view.active;
+        searchButton.disabled = !!wrap._searching;
+        // ℹ Źródła opens the fact panel when the place has 1–3 verified facts (never for Brak, never unsaved).
         const sourceBadge = wrap.querySelector(".loc-source");
-        const fact = data.view.info.fact;
-        const showFact = !!fact && !data.view.disabled && !!data.view.active && !pending;
-        sourceBadge.hidden = !showFact;
-        if (showFact) {
-          const domains = Array.isArray(data.view.info.fact_sources) ? data.view.info.fact_sources : [];
+        const facts = Array.isArray(data.view.info.facts) ? data.view.info.facts : [];
+        const showFacts = facts.length > 0 && !data.view.disabled && !!data.view.active && !pending;
+        sourceBadge.hidden = !showFacts;
+        if (showFacts) {
+          const domains = [...new Set(facts.flatMap((fact) => fact.domains || []))];
           sourceBadge.textContent = domains.length ? `ℹ Źródła: ${domains.slice(0, 3).join(", ")}` : "ℹ Ciekawostka";
-          sourceBadge.title = fact;
+          sourceBadge.title = "Pokaż zweryfikowane ciekawostki o tym miejscu";
+          sourceBadge.setAttribute("aria-expanded", wrap.querySelector(".loc-facts-panel").hidden ? "false" : "true");
         } else {
           sourceBadge.textContent = "";
           sourceBadge.title = "";
+          wrap.querySelector(".loc-facts-panel").hidden = true;
         }
+        if (!wrap.querySelector(".loc-facts-panel").hidden) renderFactsPanel(wrap, data);
         wrap.classList.toggle("is-off", data.view.disabled);
         wrap.querySelectorAll(".loc-step").forEach((button) => { button.disabled = count < 2; });
         const mark = wrap.querySelector(".loc-mark");
@@ -6370,6 +6399,117 @@
         wrap.querySelector(".loc-msg").textContent = locationErrors.get(item) || "";
         wrap.querySelector(".loc-rewrite").disabled = locationRewriteBusy;
       }
+      // The fact choice of a file: a queued (unsaved) choice first, then what the server holds.
+      function selectedFactFor(item) {
+        const pending = locationPending.get(item)?.body || {};
+        if ("selected_fact_id" in pending) return pending.selected_fact_id;
+        return locationItems.get(item)?.selected_fact_id ?? null;
+      }
+      function toggleFactsPanel(wrap) {
+        const panel = wrap.querySelector(".loc-facts-panel");
+        if (!panel) return;
+        if (panel.hidden) {
+          document.querySelectorAll(".loc-facts-panel").forEach((other) => { if (other !== panel) other.hidden = true; });
+          panel.hidden = false;
+          renderFactsPanel(wrap);
+        } else {
+          panel.hidden = true;
+        }
+        const source = wrap.querySelector(".loc-source");
+        if (source) source.setAttribute("aria-expanded", panel.hidden ? "false" : "true");
+      }
+      function renderFactsPanel(wrap, data = locationOptions(wrap.dataset.item)) {
+        const item = wrap.dataset.item;
+        const panel = wrap.querySelector(".loc-facts-panel");
+        if (!panel || !data) return;
+        const facts = Array.isArray(data.view.info.facts) ? data.view.info.facts : [];
+        const chosen = selectedFactFor(item);
+        panel.replaceChildren();
+        panel.append(locElement("strong", "", "Zweryfikowane ciekawostki o tym miejscu"));
+        const pick = (value, text) => {
+          const label = locElement("label", "loc-fact-option");
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = `fact-${item}`;
+          radio.value = value;
+          radio.checked = (chosen ?? "") === value;
+          radio.addEventListener("change", () => {
+            queueLocationChange(item, { selected_fact_id: value === "" ? null : value }, { immediate: true });
+          });
+          label.append(radio, document.createTextNode(` ${text}`));
+          return label;
+        };
+        panel.append(pick("", "Automatycznie"));
+        for (const fact of facts) {
+          const row = locElement("div", "loc-fact");
+          row.append(locElement("span", "loc-fact-scope", fact.scope === "region" ? "Region" : "Miejsce"));
+          row.append(pick(fact.id, fact.text));
+          const domains = (fact.domains || []).join(", ");
+          if (domains) row.append(locElement("span", "loc-fact-src", `Źródła: ${domains}`));
+          panel.append(row);
+        }
+        panel.append(pick("none", "Nie używaj faktu"));
+        panel.append(locElement("p", "help", "Wybrany fakt trafi do opisu tej sceny przy „↻ Dostosuj opis” i „Popraw przez AI”."));
+        const refresh = locElement("button", "btn secondary loc-fact-refresh", "↻ Odśwież");
+        refresh.type = "button";
+        refresh.disabled = !!wrap._searching;
+        refresh.onclick = (event) => {
+          event.stopPropagation();
+          searchLocationFacts(wrap, { force: true });
+        };
+        panel.append(refresh);
+        panel.onclick = (event) => event.stopPropagation();
+      }
+      // One 🔍 search for this file's active place (the commercial filter and the review threshold are skipped).
+      async function searchLocationFacts(wrap, { force = false } = {}) {
+        const item = wrap.dataset.item;
+        if (wrap._searching) return;
+        const data = locationOptions(item);
+        const msg = wrap.querySelector(".loc-msg");
+        if (!data || data.view.disabled || !data.view.active) {
+          msg.textContent = "Dla tego zdjęcia wybrano „Brak”, więc nie szukam ciekawostek.";
+          return;
+        }
+        const photo = allPhotos.find((p) => p.relative_path === item);
+        if (!photo || !photo.photo_id) {
+          msg.textContent = "Nie znaleziono tego zdjęcia w projekcie.";
+          return;
+        }
+        wrap._searching = true;
+        msg.textContent = "Szukam sprawdzonych ciekawostek…";
+        paintLocationControl(wrap);
+        try {
+          const response = await api(
+            `/api/projects/${encodeURIComponent(project.project_id)}/locations/facts/search`,
+            { photo_id: photo.photo_id, force },
+          );
+          const current = locationItems.get(item) || {};
+          const facts = Array.isArray(response.facts) ? response.facts : [];
+          locationItems.set(item, {
+            ...current,
+            facts,
+            fact_status: response.fact_status || "",
+            fact: facts[0]?.text || "",
+            fact_sources: facts[0]?.domains || [],
+          });
+          msg.textContent = response.fact_status === "brak" ? "Brak sprawdzonych faktów dla tego miejsca." : (response.message || "");
+          if (facts.length) wrap.querySelector(".loc-facts-panel").hidden = false;
+        } catch (error) {
+          msg.textContent = error.message || "Nie udało się wyszukać ciekawostek.";
+        } finally {
+          wrap._searching = false;
+          paintLocationControl(wrap);
+        }
+      }
+      document.addEventListener("click", (event) => {
+        document.querySelectorAll(".loc-facts-panel:not([hidden])").forEach((panel) => {
+          const wrap = panel.closest(".loc-control");
+          if (wrap && !wrap.contains(event.target)) {
+            panel.hidden = true;
+            wrap.querySelector(".loc-source")?.setAttribute("aria-expanded", "false");
+          }
+        });
+      });
       function refreshLocationControls() {
         document.querySelectorAll(".loc-control").forEach((wrap) => wrap._paint?.());
       }

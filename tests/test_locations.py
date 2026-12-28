@@ -812,12 +812,13 @@ class NamingAndRankingTests(unittest.TestCase):
         ]
         self.assertEqual(self._choose(places)["place_label"], "Zatoka Plaża")
 
-    def test_latin_name_with_diacritics_wins_a_tie_over_non_latin(self):
+    def test_non_latin_name_is_not_penalised_for_its_alphabet(self):
+        # v4: the alphabet alone never costs points; the nearer place wins, and the UI hides it until translated.
         places = [
             self._place("富士公園", primary="park", types=["park"], lat=self.LAT + 0.0001),
             self._place("Śląski Park", primary="park", types=["park"], lat=self.LAT + 0.0002),
         ]
-        self.assertEqual(self._choose(places)["place_label"], "Śląski Park")
+        self.assertEqual(self._choose(places)["place_label"], "富士公園")
 
     def test_single_non_latin_match_is_not_rejected(self):
         for label, primary in (("富士山", "natural_feature"), ("مسجد الشيخ", "mosque"), ("Ναός", "church")):
@@ -1084,7 +1085,7 @@ class ItemOverrideAndResolveTests(unittest.TestCase):
         doc = self._doc()
         info = L.update_item_override(doc, "day/a1.jpg", disabled=True, disabled_given=True)
         self.assertTrue(info["disabled"])
-        self.assertEqual(doc["item_overrides"]["day/a1.jpg"], {"custom_label": "", "disabled": True})
+        self.assertEqual(doc["item_overrides"]["day/a1.jpg"], {"custom_label": "", "disabled": True, "selected_fact_id": None})
         info = L.update_item_override(doc, "day/a1.jpg", custom_label="Nowa", label_given=True,
                                       disabled=False, disabled_given=True)
         self.assertEqual(info["active_label"], "Nowa")

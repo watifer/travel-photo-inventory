@@ -23,7 +23,7 @@ from ..locations import (
     resolve_item_location,
 )
 
-FACTS_PROMPT_VERSION = "facts_v2"  # v2: UTF-8 byte offsets and fixed source matching (v1 "brak" entries are stale)
+FACTS_PROMPT_VERSION = "facts_v3"  # v3: 2-3 facts per place, REGION lines, per-line grounding (v2 entries are ignored)
 FACTS_CACHE_FILENAME = "place_facts_cache.json"
 FACTS_TTL_DAYS = 180
 FACTS_MODEL_FALLBACK = "unknown"
@@ -33,7 +33,7 @@ MIN_FACT_RATING = 4.0
 GRAY_MIN_REVIEWS = 300  # point_of_interest / establishment without a more specific type
 GRAY_MIN_RATING = 4.0
 MAX_CURIOSITY_PLACES = 10
-BATCH_SIZE = 5
+BATCH_SIZE = 4
 MIN_FACT_CHARS = 20
 MAX_FACT_CHARS = 220
 FACTS_THINKING_BUDGET = 256
@@ -53,10 +53,10 @@ NATURE_CULTURE_TYPES = frozenset({
 GRAY_ZONE_TYPES = frozenset({"point_of_interest", "establishment", ""})
 
 FACT_REQUEST_RE = re.compile(r"ciekawost|fakt|histori|informacj\w*\s+o\s+miejsc", re.IGNORECASE)
-_LINE_RE = re.compile(r"^(P\d+)\s*\|\s*(OK|BRAK)\s*\|\s*(.*)$", re.IGNORECASE)
+_FACT_LINE_RE = re.compile(r"^(P\d+)\s*\|\s*(MIEJSCE|REGION|BRAK)\s*\|\s*(.*)$", re.IGNORECASE)
 _DOMAIN_RE = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
-_LINE_PREFIX_RE = re.compile(r"^\s*P\d+\s*\|\s*(?:OK|BRAK)\s*\|\s*", re.IGNORECASE)
 _TRAILING_PUNCT = ".,;:!?…"
+_LINE_PREFIX_RE = re.compile(r"^\s*P\d+\s*\|\s*(?:MIEJSCE|REGION|BRAK)\s*\|\s*", re.IGNORECASE)
 
 
 def _word_pattern(words: Iterable[str]) -> re.Pattern[str]:
@@ -293,6 +293,16 @@ def facts_for_document(document: Any, cache: PlaceFactsCache, *, now: datetime |
     return found
 
 
+def document_fact_entries(document: Any, cache: PlaceFactsCache, *, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+    """File name -> {"place", "entry"} for every file with a place. `entry` is the cached entry of any status
+    ('ok', 'brak') or None. Read-only and without the quality gate: the manual 🔍 search covers gated places."""
+    found: dict[str, dict[str, Any]] = {}
+    for name, place in _stop_placed_items(document):
+        if name not in found:
+            found[name] = {"place": place, "entry": cache.get(fact_key(place), now=now)}
+    return found
+
+
 def source_domain(source: Mapping[str, Any]) -> str:
     title = str(source.get("title") or "").strip().casefold()
     if _DOMAIN_RE.match(title):
@@ -312,6 +322,22 @@ def fact_view(entry: Mapping[str, Any]) -> dict[str, Any]:
     return {"fact": str(entry.get("fact") or ""), "fact_sources": domains}
 
 
+def facts_view(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Facts for the UI: id, scope, text, sources (title, uri) and the unique source domains. No network."""
+    view: list[dict[str, Any]] = []
+    for fact in entry_facts(entry):
+        sources = [{"title": str(source.get("title") or ""), "uri": str(source.get("uri") or "")}
+                   for source in fact.get("sources") or [] if isinstance(source, Mapping)]
+        domains: list[str] = []
+        for source in sources:
+            domain = source_domain(source)
+            if domain and domain not in domains:
+                domains.append(domain)
+        view.append({"id": fact.get("id"), "scope": fact.get("scope"), "text": fact.get("text"),
+                     "sources": sources, "domains": domains})
+    return view
+
+
 # ---------------------------------------------------------------- when to search
 
 
@@ -325,23 +351,38 @@ def facts_wanted(story_style: Any, feedback: Any) -> bool:
 # ---------------------------------------------------------------- prompt and parsing
 
 
-FACTS_INSTRUCTION = """Jesteś researcherem faktów do filmu dokumentalnego o podróży. Użyj wyszukiwania Google i dla każdego miejsca z listy znajdź JEDEN konkretny, sprawdzalny fakt dotyczący TYLKO tego miejsca.
+FACTS_INSTRUCTION = """Jesteś researcherem faktów do filmu dokumentalnego o podróży. Użyj wyszukiwania Google i dla każdego miejsca z listy znajdź 2 do 3 różnych, sprawdzalnych faktów. Fakty mają dotyczyć TYLKO tego miejsca (linia MIEJSCE), a jeden fakt najwyżej może dotyczyć przyrody całego regionu (linia REGION).
 Zasady:
-- Jedno krótkie, konkretne zdanie po polsku (10–15 słów) na miejsce.
+- Każdy fakt to jedno konkretne zdanie po polsku, 10–15 słów.
+- Priorytet mają wyróżniki: endemiczna fauna lub flora, geneza lub dekret powołujący, data, pierwotna funkcja, architektura, etymologia nazwy.
+- Zakaz suchych statystyk, marketingu, niesprawdzonych legend, superlatywów bez źródła („najważniejsze”, „jedyne”, „największe”).
 - Zakaz legend, spornych opowieści o pochodzeniu i anegdot bez potwierdzenia.
-- Zakaz superlatywów bez twardego źródła („najważniejsze”, „jedyne”, „największe”, „ostatnie”).
-- Zakaz banałów wynikających z samej nazwy (np. „klif wznosi się nad plażą”) i zakaz doklejania ogólnych cech regionu do pojedynczej plaży lub punktu widokowego.
-- Jeśli nie znajdziesz konkretnego faktu o TYM miejscu, napisz BRAK.
-Format odpowiedzi: dokładnie jedna linia na miejsce, bez nagłówków, bez markdownu i bez bloków kodu:
-P1 | OK | zdanie
-albo
+- Zakaz banałów wynikających z samej nazwy miejsca (np. „klif wznosi się nad plażą”).
+- Zakaz doklejania zjawisk regionu (np. khareef, odległe obiekty UNESCO) do pojedynczego obiektu.
+- REGION wolno użyć tylko dla przyrody i tylko raz na miejsce; dla miejsc komercyjnych REGION nie wolno.
+- Gastronomia (restauracja, kawiarnia, piekarnia, bar, fast food): podaj specjalność lub historię tego lokalu, bez ogólników z recenzji. Gdy nie ma konkretu, napisz BRAK.
+- Jeśli nie znajdziesz sprawdzalnego faktu o tym miejscu, napisz BRAK.
+Format odpowiedzi: wyłącznie linie w jednym z tych kształtów, bez nagłówków, numeracji, markdownu i bloków kodu:
+P1 | MIEJSCE | zdanie
+P1 | REGION | zdanie
 P1 | BRAK |
-Miejsca:"""
+Dla każdego miejsca najwyżej trzy linie. Miejsca:"""
+GASTRONOMY_PRIMARY_TYPES = frozenset({"restaurant", "cafe", "bakery", "bar", "fast_food_restaurant"})
+MAX_FACTS_PER_PLACE = 3
+_FACT_KINDS = {"MIEJSCE": "place", "REGION": "region"}
 
 
 def _safe_text(value: Any, limit: int) -> str:
     text = re.sub(r"[\r\n\t|]+", " ", str(value or ""))
     return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def is_commercial_place(place: Mapping[str, Any]) -> bool:
+    """A commercial place: a commercial Google type, or a commercial word in its name or category."""
+    if str(place.get("primary_type") or "") in COMMERCIAL_PRIMARY_TYPES:
+        return True
+    return bool(COMMERCIAL_WORD_RE.search(str(place.get("name") or "")) or
+                COMMERCIAL_WORD_RE.search(str(place.get("category") or "")))
 
 
 def build_prompt(batch: Sequence[Place]) -> str:
@@ -353,7 +394,13 @@ def build_prompt(batch: Sequence[Place]) -> str:
             _safe_text(place.get("country"), 60),
             _coords_text(place),
         ) if part)
-        lines.append(f"P{index}: {details}")
+        notes = []
+        if str(place.get("primary_type") or "") in GASTRONOMY_PRIMARY_TYPES:
+            notes.append("gastronomia: specjalność lub historia tego lokalu, bez ogólników")
+        if is_commercial_place(place):
+            notes.append("miejsce komercyjne: bez linii REGION")
+        suffix = f" ({'; '.join(notes)})" if notes else ""
+        lines.append(f"P{index}: {details}{suffix}")
     return "\n".join(lines)
 
 
@@ -365,10 +412,10 @@ def _clean_fact(text: str) -> str:
 
 
 def parse_fact_lines(text: str) -> list[dict[str, Any]]:
-    """Lines 'P<n> | OK | fact' or 'P<n> | BRAK |'.
+    """Lines 'P<n> | MIEJSCE | fact', 'P<n> | REGION | fact' or 'P<n> | BRAK |'.
 
-    byte_start / byte_end are UTF-8 byte offsets of the raw line in the whole response text, the same unit
-    the grounding segments use (a newline counts as one byte).
+    kind is "MIEJSCE", "REGION" or "BRAK". byte_start / byte_end are UTF-8 byte offsets of the raw line in the
+    whole response text, the unit the grounding segments use (a newline counts as one byte).
     """
     parsed: list[dict[str, Any]] = []
     offset = 0
@@ -379,14 +426,14 @@ def parse_fact_lines(text: str) -> list[dict[str, Any]]:
         line = raw.strip()
         if not line or line.startswith("```"):
             continue
-        match = _LINE_RE.match(line)
+        match = _FACT_LINE_RE.match(line)
         if match is None:
             continue
-        status = match.group(2).upper()
+        kind = match.group(2).upper()
         parsed.append({
             "id": match.group(1).upper(),
-            "status": "ok" if status == "OK" else "brak",
-            "fact": _clean_fact(match.group(3)) if status == "OK" else "",
+            "kind": kind,
+            "fact": _clean_fact(match.group(3)) if kind != "BRAK" else "",
             "raw": raw,
             "byte_start": start,
             "byte_end": end,
@@ -419,7 +466,7 @@ def _segment_bounds(segment: Any) -> tuple[int, int] | None:
 
 
 def _text_key(text: Any) -> str:
-    """Normalised text without a 'P<n> | OK |' prefix and without trailing punctuation."""
+    """Normalised text without a 'P<n> | MIEJSCE |' prefix and without trailing punctuation."""
     cleaned = _LINE_PREFIX_RE.sub("", str(text or ""))
     return _norm(cleaned).rstrip(_TRAILING_PUNCT + " ")
 
@@ -434,21 +481,19 @@ def _common_prefix(left: str, right: str) -> int:
 
 
 def _segment_matches_line(segment: Any, line: Mapping[str, Any], fact: str) -> bool:
-    """Does this grounding segment belong to this line (and only to it)?
+    """Does this grounding segment belong to this line, and only to it?
 
-    A segment that lies inside the line's byte range belongs to it. A segment that reaches into another
-    line is accepted only as a fragment of this line's text, so sources never cross from P1 into P2.
+    With byte bounds the segment must lie inside the line's byte range (a newline may end it). A segment
+    without bounds is matched by its text, as before.
     """
     bounds = _segment_bounds(segment)
     if bounds is not None:
         start, end = bounds
         byte_start, byte_end = int(line["byte_start"]), int(line["byte_end"])
         overlap = min(end, byte_end) - max(start, byte_start)
-        spans_out = start < byte_start or end > byte_end
-        if overlap > 0 and overlap >= 0.8 * (end - start) and not spans_out:
-            return True
-    else:
-        spans_out = False
+        if overlap <= 0 or _straddles(start, end, line):
+            return False
+        return overlap >= 0.8 * (end - start)
     seg = _text_key(getattr(segment, "text", ""))
     if len(seg) < 12:
         return False
@@ -458,22 +503,34 @@ def _segment_matches_line(segment: Any, line: Mapping[str, Any], fact: str) -> b
         return True
     if line_text and seg in line_text:
         return True
-    if spans_out:
-        return False
     for reference in (target, line_text):
         if reference and _common_prefix(seg, reference) >= min(25, len(seg), len(reference)):
             return True
     return False
 
 
-def sources_for_line(line: Mapping[str, Any], metadata: Any) -> list[dict[str, str]]:
-    """Sources of the grounding supports that cover this line. Empty when nothing is supported."""
+def _straddles(start: int, end: int, line: Mapping[str, Any]) -> bool:
+    """A segment that overlaps this line and reaches into a neighbouring line (a newline byte is allowed)."""
+    byte_start, byte_end = int(line["byte_start"]), int(line["byte_end"])
+    overlap = min(end, byte_end) - max(start, byte_start)
+    return overlap > 0 and (start < byte_start or end > byte_end + 1)
+
+
+def _line_grounding(line: Mapping[str, Any], metadata: Any) -> tuple[list[dict[str, str]], bool]:
+    """(sources of the supports that belong to this line, straddles). A straddling support rejects the line."""
     supports = getattr(metadata, "grounding_supports", None) or []
     chunks = getattr(metadata, "grounding_chunks", None) or []
     indices: list[int] = []
+    straddles = False
     for support in supports:
         segment = getattr(support, "segment", None)
-        if segment is None or not _segment_matches_line(segment, line, line.get("fact") or ""):
+        if segment is None:
+            continue
+        bounds = _segment_bounds(segment)
+        if bounds is not None and _straddles(bounds[0], bounds[1], line):
+            straddles = True
+            continue
+        if not _segment_matches_line(segment, line, line.get("fact") or ""):
             continue
         for index in getattr(support, "grounding_chunk_indices", None) or []:
             if isinstance(index, int) and index not in indices:
@@ -489,43 +546,118 @@ def sources_for_line(line: Mapping[str, Any], metadata: Any) -> list[dict[str, s
         title = str(getattr(web, "title", "") or "").strip() or urlparse(uri).netloc
         if all(source["uri"] != uri for source in sources):
             sources.append({"title": title[:120], "uri": uri[:500]})
-    return sources
+    return sources, straddles
+
+
+def sources_for_line(line: Mapping[str, Any], metadata: Any) -> list[dict[str, str]]:
+    """Sources of the grounding supports that cover this line. Empty when nothing is supported."""
+    return _line_grounding(line, metadata)[0]
+
+
+def _place_index(line_id: str, size: int) -> int | None:
+    try:
+        index = int(line_id[1:]) - 1
+    except ValueError:
+        return None
+    return index if 0 <= index < size else None
 
 
 def verify_lines(response: Any, batch: Sequence[Place], *, fetched_at: str, model: str) -> dict[str, dict[str, Any]]:
-    """Entries per place key for one batch. An 'ok' line without a supported source becomes 'brak'.
+    """Entries per place key for one batch. Each MIEJSCE/REGION line is verified on its own.
 
-    A place the model did not answer is absent from the result (it is retried next time, not stored as brak).
+    A line is kept only with its own grounding sources and without a segment that spans into another line.
+    REGION is refused for a commercial place and for a second time on the same place. Up to MAX_FACTS_PER_PLACE
+    unique facts; a place with at least one verified fact is 'ok', otherwise 'brak' with facts []. A place the
+    model did not answer at all is absent from the result (it is retried next time, never stored as brak).
     """
     text = _response_text(response)
     metadata = _grounding(response)
-    results: dict[str, dict[str, Any]] = {}
-    seen: set[str] = set()
+    answered: set[int] = set()
+    collected: dict[int, list[dict[str, Any]]] = {}
+    seen_text: dict[int, set[str]] = {}
     for line in parse_fact_lines(text):
-        if line["id"] in seen:
+        index = _place_index(line["id"], len(batch))
+        if index is None:
             continue
-        seen.add(line["id"])
-        try:
-            index = int(line["id"][1:]) - 1
-        except ValueError:
-            continue
-        if not 0 <= index < len(batch):
+        answered.add(index)
+        if line["kind"] == "BRAK":
             continue
         place = batch[index]
-        status, fact, sources = "brak", "", []
-        if line["status"] == "ok" and len(line["fact"]) >= MIN_FACT_CHARS:
-            sources = sources_for_line(line, metadata)
-            if sources:
-                status, fact = "ok", line["fact"]
+        facts = collected.setdefault(index, [])
+        seen = seen_text.setdefault(index, set())
+        if len(facts) >= MAX_FACTS_PER_PLACE or len(line["fact"]) < MIN_FACT_CHARS:
+            continue
+        key = line["fact"].casefold()
+        if key in seen:
+            continue
+        scope = _FACT_KINDS.get(line["kind"])
+        if scope is None:
+            continue
+        if scope == "region" and (is_commercial_place(place) or any(f["scope"] == "region" for f in facts)):
+            continue
+        sources, straddles = _line_grounding(line, metadata)
+        if straddles or not sources:
+            continue
+        seen.add(key)
+        facts.append({"scope": scope, "text": line["fact"], "sources": sources})
+
+    results: dict[str, dict[str, Any]] = {}
+    for index in sorted(answered):
+        place = batch[index]
+        ordered = sorted(collected.get(index, []), key=lambda fact: fact["scope"] != "place")[:MAX_FACTS_PER_PLACE]
+        facts = [{"id": f"f{number}", **fact} for number, fact in enumerate(ordered, start=1)]
+        first = facts[0] if facts else None
         results[fact_key(place)] = {
             "place_name": _safe_text(place.get("name"), 200),
-            "status": status,
-            "fact": fact,
-            "sources": sources if status == "ok" else [],
+            "status": "ok" if facts else "brak",
+            "facts": facts,
+            "fact": first["text"] if first else "",
+            "sources": list(first["sources"]) if first else [],
             "fetched_at": fetched_at,
             "model": model or FACTS_MODEL_FALLBACK,
         }
     return results
+
+
+def entry_facts(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The facts of a cache entry. A legacy entry with only fact/sources is read as one place fact."""
+    facts = entry.get("facts")
+    if isinstance(facts, list):
+        return [dict(fact) for fact in facts if isinstance(fact, Mapping) and str(fact.get("text") or "").strip()]
+    text = str(entry.get("fact") or "").strip()
+    if not text:
+        return []
+    return [{"id": "f1", "scope": "place", "text": text, "sources": list(entry.get("sources") or [])}]
+
+
+def choose_fact(entry: Mapping[str, Any] | None, *, selected_fact_id: Any = None, commercial: bool = False,
+                region_used: bool = False) -> dict[str, Any] | None:
+    """The one fact a scene may use. Pure.
+
+    An explicit choice wins: "none" means no fact, a fact id means that fact (even for a commercial place).
+    Without a choice a commercial place gets nothing; otherwise the first place fact, else a region fact
+    if no region fact was used yet in this film.
+    """
+    if not isinstance(entry, Mapping):
+        return None
+    facts = entry_facts(entry)
+    if not facts:
+        return None
+    if selected_fact_id == "none":
+        return None
+    if selected_fact_id:
+        for fact in facts:
+            if fact.get("id") == selected_fact_id:
+                return fact
+    if commercial:
+        return None
+    for fact in facts:
+        if fact.get("scope") == "place":
+            return fact
+    for fact in facts:
+        if fact.get("scope") == "region" and not region_used:
+            return fact
+    return None
 
 
 # ---------------------------------------------------------------- Gemini call
@@ -568,6 +700,48 @@ def _generate(client: Any, model: str, prompt: str, sleep: Callable[[float], Non
         sleep=sleep,
         model=model,
     )
+
+
+def fetch_single_place_facts(
+    place: Mapping[str, Any],
+    *,
+    client: Any,
+    model: str,
+    cache: PlaceFactsCache,
+    bypass_gate: bool = True,
+    force_refresh: bool = False,
+    now: datetime | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Verified facts for one place, from the cache or one search. Writes 'ok' and 'brak' under facts_v3.
+
+    bypass_gate=True is the manual 🔍 search: it skips the commercial filter and the review threshold.
+    A failed request returns status 'error' and stores nothing, so it never becomes a permanent 'brak'.
+    """
+    if not bypass_gate and not is_curiosity_candidate(place):
+        return {"status": "gate", "facts": [], "fact": "", "sources": [], "cached": False}
+    key = fact_key(place)
+    if not force_refresh:
+        cached = cache.get(key, now=now)
+        if cached is not None:
+            return {**cached, "cached": True}
+    fetched_at = (now or datetime.now(timezone.utc)).date().isoformat()
+    try:
+        response = _generate(client, model, build_prompt([place]), sleep)
+    except Exception as exc:  # network, quota or SDK errors: nothing is stored
+        message = str(exc) if type(exc).__name__ == "AiError" else f"Wyszukiwanie ciekawostek nie powiodło się ({type(exc).__name__})."
+        return {"status": "error", "message": message, "facts": [], "fact": "", "sources": [], "cached": False}
+    results = verify_lines(response, [place], fetched_at=fetched_at, model=model)
+    entry = results.get(key)
+    if entry is None:  # no answer for this place: not a verdict, so nothing is stored
+        return {"status": "error", "message": "Model nie odpowiedział dla tego miejsca.", "facts": [], "fact": "",
+                "sources": [], "cached": False}
+    cache.put(key, entry)
+    try:
+        cache.save()
+    except OSError:
+        return {**entry, "cached": False, "message": "Nie udało się zapisać data/place_facts_cache.json."}
+    return {**entry, "cached": False}
 
 
 def fetch_place_facts(
@@ -662,6 +836,7 @@ def prepare_place_facts(
 __all__ = [
     "FACTS_PROMPT_VERSION", "FACTS_CACHE_FILENAME", "FACTS_TTL_DAYS", "MIN_FACT_REVIEWS", "MIN_FACT_RATING",
     "MAX_CURIOSITY_PLACES", "BATCH_SIZE", "PlaceFactsCache", "is_curiosity_candidate", "select_curiosity_places",
-    "fact_key", "facts_wanted", "facts_for_document", "fact_view", "document_places", "prepare_place_facts",
-    "fetch_place_facts", "verify_lines", "parse_fact_lines",
+    "fact_key", "facts_wanted", "facts_for_document", "fact_view", "facts_view", "document_places",
+    "prepare_place_facts", "fetch_place_facts", "fetch_single_place_facts", "verify_lines", "parse_fact_lines",
+    "choose_fact", "entry_facts", "is_commercial_place", "build_prompt", "document_fact_entries",
 ]

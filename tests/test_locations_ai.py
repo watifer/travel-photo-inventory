@@ -562,7 +562,8 @@ class FactsWebTests(GpsWebBase):
         plain = self.app._ai_location_context(self.folder)
         self.assertNotIn("fact", plain["by_item"]["day/a1.jpg"])
         with_facts = self.app._ai_location_context(self.folder, facts=True)
-        self.assertEqual(with_facts["by_item"]["day/a1.jpg"]["fact"], "Wadi ma stały strumień przez cały rok.")
+        self.assertEqual(with_facts["by_item"]["day/a1.jpg"]["facts"][0]["text"], "Wadi ma stały strumień przez cały rok.")
+        self.assertNotIn("fact", with_facts["by_item"]["day/a1.jpg"])  # the scene reads the list, one fact is chosen later
         self.assertEqual(with_facts["by_item"]["day/a2.jpg"], {"place": "", "category": "", "region": "",
                                                                "country": "", "altitude_m": None,
                                                                "user_disabled": True})

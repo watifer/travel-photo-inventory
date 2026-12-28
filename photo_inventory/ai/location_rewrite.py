@@ -28,6 +28,7 @@ Zasady wspólne:
   encyklopedycznych. Nie dopisuj wykładu o historii miejsca. Używaj tylko tego, co jest w podpisie
   albo w danych miejsca.
 - Zwróć tylko tekst podpisu w polu "caption": bez cudzysłowów wokół całości, bez komentarzy i znaczników.
+- Gdy w danych jest zweryfikowana ciekawostka, wpleć ją naturalnie w podpis, a poza nią nie dodawaj żadnych faktów.
 
 Tryb „nazwa” (w danych jest nazwa miejsca):
 - Wpleć nazwę miejsca w poprawnej formie gramatycznej. Odmieniaj polskie nazwy przez przypadki
@@ -63,6 +64,7 @@ def build_user_prompt(
     category: str = "",
     region: str = "",
     altitude_m: float | None = None,
+    fact: str = "",
 ) -> str:
     lines = [f"Tryb: {'brak' if disabled else 'nazwa'}"]
     if not disabled:
@@ -73,6 +75,8 @@ def build_user_prompt(
         lines.append(f"Region: {region}")
     if altitude_m is not None and altitude_m >= 250:
         lines.append(f"Wysokość: {round(altitude_m)} m n.p.m.")
+    if fact and not disabled:
+        lines.append(f"Zweryfikowana ciekawostka do wplecenia: {fact}")
     lines.append(f"Podpis do przepisania: {caption}")
     return "\n".join(lines)
 
@@ -108,6 +112,7 @@ def rewrite_caption(
     category: str = "",
     region: str = "",
     altitude_m: float | None = None,
+    fact: str = "",
     api_key: str | None = None,
     model: str | None = None,
     client: Any = None,
@@ -121,7 +126,7 @@ def rewrite_caption(
         raise AiError("Nie ustawiono modelu tekstowego Gemini w config.yaml.")
     prompt = build_user_prompt(
         caption, place_label=place_label, disabled=disabled,
-        category=category, region=region, altitude_m=altitude_m,
+        category=category, region=region, altitude_m=altitude_m, fact=fact,
     )
     config = {
         "system_instruction": SYSTEM_INSTRUCTION,

@@ -2134,15 +2134,28 @@ class CreatorApp:
 
             if not caption:
                 raise ValueError("Ta scena nie ma podpisu do przepisania. Miejsce zostało zapisane, podpis bez zmian.")
-            from .ai import location_rewrite
+            from .ai import location_rewrite, place_facts
             from .ai.client import AiError
             from .ai.config import load_ai_config
+            # The scene uses the fact the user picked for this file (also a commercial one), else the automatic
+            # choice for a non-commercial place. Only the cache is read here.
+            fact_text = ""
+            if not disabled:
+                record, _is_stop = _locations._locate(document, name)
+                place = place_facts.place_for_info(info, (record or {}).get("lat"), (record or {}).get("lon"))
+                if place is not None:
+                    entry = place_facts.PlaceFactsCache(self._place_facts_path()).get(place_facts.fact_key(place))
+                    chosen = place_facts.choose_fact(
+                        entry, selected_fact_id=info.get("selected_fact_id"),
+                        commercial=place_facts.is_commercial_place(place), region_used=False,
+                    )
+                    fact_text = str(chosen.get("text") or "") if chosen else ""
             try:
                 api_key = load_api_key(self.repo_root / ".env")
                 model = load_ai_config().model
                 new_caption = location_rewrite.rewrite_caption(
                     caption, place_label=place_label, disabled=disabled,
-                    category=category, region=region, altitude_m=altitude,
+                    category=category, region=region, altitude_m=altitude, fact=fact_text,
                     api_key=api_key, model=model,
                 )
             except AiError as exc:
@@ -2175,6 +2188,19 @@ class CreatorApp:
     def _gps_enabled(self, folder: Path) -> bool:
         return self._state(folder).get("use_gps_locations") is not False
 
+    def _name_translation(self) -> tuple[Any, Callable[[list[str]], list[str]] | None]:
+        """The place-name cache and, only when a Gemini key is set, the batch translator. Never raises."""
+        cache = _locations.PlaceNameCache(self.data_root / _locations.NAME_CACHE_FILENAME)
+        translator = None
+        try:
+            from .ai import place_names
+            from .ai.config import load_ai_config
+
+            translator = place_names.make_name_translator(load_api_key(self.repo_root / ".env"), load_ai_config().model)
+        except Exception:  # no key or no model: names stay untranslated, so they stay hidden
+            translator = None
+        return cache, translator
+
     def _ai_location_context(self, folder: Path, *, facts: bool = False) -> dict[str, Any] | None:
         """Fresh, filtered place context for the AI prompts; None when GPS is off or unavailable (no GPS data sent).
 
@@ -2189,14 +2215,26 @@ class CreatorApp:
             names = [photo.get("relative_path") for photo in self._manifest(folder)["photos"]
                      if isinstance(photo, dict) and isinstance(photo.get("relative_path"), str)]
             context = _locations.build_ai_location_context(data, names)
-            if facts and context.get("enabled") is True:
+            if context.get("enabled") is True:
                 from .ai import place_facts
 
-                found = place_facts.facts_for_document(data, place_facts.PlaceFactsCache(self._place_facts_path()))
-                for name, entry in found.items():
+                # Cache reads only. Without `facts` (no documentary style, no request) a file gets facts only when
+                # the user picked one explicitly, so a chosen fact (also for a commercial place) always reaches
+                # the model, and nothing is added automatically.
+                found = place_facts.document_fact_entries(data, place_facts.PlaceFactsCache(self._place_facts_path()))
+                for name, info in found.items():
                     item = context["by_item"].get(name)
-                    if isinstance(item, dict) and item.get("place") and item.get("user_disabled") is not True:
-                        item["fact"] = str(entry.get("fact") or "")
+                    if not isinstance(item, dict) or not item.get("place") or item.get("user_disabled") is True:
+                        continue
+                    selected = _locations.resolve_item_location(data, name).get("selected_fact_id")
+                    if not facts and selected is None:
+                        continue
+                    entry = info["entry"]
+                    if entry is not None and entry.get("status") == "ok":
+                        item["facts"] = [{"id": f["id"], "scope": f["scope"], "text": f["text"]}
+                                         for f in place_facts.entry_facts(entry)]
+                    item["selected_fact_id"] = selected
+                    item["commercial"] = place_facts.is_commercial_place(info["place"])
             return context
         except Exception:  # GPS context is optional and must never block an AI job
             return None
@@ -2205,7 +2243,11 @@ class CreatorApp:
         return self.data_root / "place_facts_cache.json"
 
     def _prepare_place_facts(self, folder: Path, update: Callable[[int, int, str], None]) -> None:
-        """Search verified curiosities for the project's places (network, cached). Never raises."""
+        """Search verified curiosities for the project's places (network, cached). Never raises.
+
+        Before the search, well-rated places with a non-Latin name that is still untranslated get their Latin
+        name (one text request, only with a key), so they can take part in the curiosity search.
+        """
         from .ai import place_facts
         from .ai.config import load_ai_config
 
@@ -2213,6 +2255,11 @@ class CreatorApp:
             document = _locations.load_project_locations(folder)
             if not document:
                 return
+            cache, translator = self._name_translation()
+            if translator is not None and _locations.translate_stop_names(
+                document.get("stops") or [], cache, translator, high_rated_only=True,
+            ):
+                _locations.save_project_locations(folder, document)
             model = load_ai_config(self.config_path).model
             place_facts.prepare_place_facts(document, self._place_facts_path(), model=model, progress=update)
         except Exception:  # a failed search leaves the storyboard without facts, never without a storyboard
@@ -2249,8 +2296,14 @@ class CreatorApp:
             cache = _locations.GeocodeCache(self.data_root / _locations.CACHE_FILENAME)
             resolver = _ProgressPlaceResolver(cache, google_api_key=key, live=True, progress=update, total=total)
             previous = _locations.load_project_locations(folder)
+            name_cache, name_translator = self._name_translation()
             try:
-                document = _locations.build_project_locations(items, resolver=resolver, previous=previous)
+                document = _locations.build_project_locations(
+                    items, resolver=resolver, previous=previous, name_cache=name_cache, name_translator=name_translator,
+                )
+                name_cache.save()
+            except OSError:
+                item_warnings.append("Nie udało się zapisać data/place_names_cache.json.")
             finally:
                 try:
                     cache.save()
@@ -2300,16 +2353,90 @@ class CreatorApp:
         }
 
     def _location_items(self, document: Any) -> list[dict[str, Any]]:
-        from .ai.place_facts import fact_view
+        """Per file: the place as resolved, plus its cached facts (no network): facts, fact_status, selected_fact_id,
+        is_commercial. The facts are the verified cache entries of the active place."""
+        from .ai import place_facts
 
-        facts = self._place_facts_by_item(document)
+        try:
+            found = place_facts.document_fact_entries(document, place_facts.PlaceFactsCache(self._place_facts_path()))
+        except Exception:
+            found = {}
         items: list[dict[str, Any]] = []
         for name in _locations.gps_item_names(document):
             info = _locations.resolve_item_location(document, name)
-            if name in facts:
-                info = {**info, **fact_view(facts[name])}
+            facts_entry = found.get(name)
+            entry = facts_entry["entry"] if facts_entry else None
+            if entry is not None and entry.get("status") == "ok":
+                info["facts"] = place_facts.facts_view(entry)
+                info["fact"] = str(entry.get("fact") or "")
+                info["fact_sources"] = [domain for fact in info["facts"][:1] for domain in fact["domains"]]
+            else:
+                info["facts"] = []
+            info["fact_status"] = str(entry.get("status") or "") if entry is not None else ""
+            info["is_commercial"] = bool(facts_entry and place_facts.is_commercial_place(facts_entry["place"]))
             items.append(info)
         return items
+
+    def search_location_facts(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Manual 🔍 search for the file's active place. It bypasses the commercial filter and the review threshold.
+
+        Answers from the cache when it can; a 'Brak' file never calls the API. Only this place's entry is written.
+        """
+        if not isinstance(payload, dict):
+            raise ValueError("Nieprawidłowe dane wyszukiwania.")
+        from .ai import place_facts
+        from .ai.client import AiError, create_client
+        from .ai.config import load_ai_config
+
+        slug = safe_project_id(project_id)
+        folder = self._project_dir(slug)
+        document = _locations.load_project_locations(folder)
+        if document is None:
+            raise ValueError("Nie ma jeszcze rozpoznanych miejsc. Najpierw uruchom rozpoznawanie z GPS.")
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise ValueError("Pole force musi być włączone albo wyłączone.")
+        photo_id = payload.get("photo_id")
+        media = next((photo for photo in self._manifest(folder).get("photos", [])
+                      if isinstance(photo, dict) and photo.get("photo_id") == photo_id), None)
+        if media is None or not isinstance(media.get("relative_path"), str):
+            raise ValueError("Nie ma takiego zdjęcia w tym projekcie.")
+        name = media["relative_path"]
+        info = _locations.resolve_item_location(document, name)
+        if not info["has_gps"]:
+            raise ValueError("Nie ma GPS dla tego zdjęcia, więc nie ma miejsca do wyszukania.")
+        selected = info.get("selected_fact_id")
+        if info["disabled"]:
+            return {"status": "disabled", "facts": [], "selected_fact_id": selected,
+                    "message": "Dla tego zdjęcia wybrano „Brak”, więc nie szukam ciekawostek."}
+        record, _is_stop = _locations._locate(document, name)
+        place = place_facts.place_for_info(info, (record or {}).get("lat"), (record or {}).get("lon"))
+        if place is None:
+            return {"status": "none", "facts": [], "selected_fact_id": selected,
+                    "message": "To zdjęcie nie ma nazwy miejsca do wyszukania."}
+        try:
+            api_key = load_api_key(self.repo_root / ".env")
+            model = load_ai_config(self.config_path).model
+            client = create_client(api_key)
+        except AiError as exc:
+            return {"status": "error", "facts": [], "selected_fact_id": selected, "message": str(exc)}
+        except Exception:
+            return {"status": "error", "facts": [], "selected_fact_id": selected,
+                    "message": "Nie udało się uruchomić wyszukiwania ciekawostek."}
+        result = place_facts.fetch_single_place_facts(
+            place, client=client, model=model, cache=place_facts.PlaceFactsCache(self._place_facts_path()),
+            bypass_gate=True, force_refresh=force,
+        )
+        status = str(result.get("status") or "")
+        facts = place_facts.facts_view(result) if status in ("ok", "brak") else []
+        if status == "ok":
+            message = f"Znaleziono sprawdzonych faktów: {len(facts)}."
+        elif status == "brak":
+            message = "Brak zweryfikowanych faktów dla tego miejsca."
+        else:
+            message = str(result.get("message") or "Nie udało się wyszukać ciekawostek.")
+        return {"status": status, "fact_status": status if status in ("ok", "brak") else "", "facts": facts,
+                "selected_fact_id": selected, "message": message, "cached": bool(result.get("cached"))}
 
     def update_project_locations(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Save the user's edits only: enabled, custom_label and disabled per stop. Atomic write."""
@@ -2354,6 +2481,7 @@ class CreatorApp:
             raise ValueError("Nie ma takiego zdjęcia ani klipu w rozpoznanych miejscach.")
         label_given = "custom_label" in payload
         disabled_given = "disabled" in payload
+        selected_given = "selected_fact_id" in payload
         if disabled_given and not isinstance(payload["disabled"], bool):
             raise ValueError("Pole disabled musi być włączone albo wyłączone.")
         label = _clean_custom_label(payload.get("custom_label")) if label_given else None
@@ -2361,6 +2489,7 @@ class CreatorApp:
             document, name,
             custom_label=label, disabled=payload.get("disabled"),
             label_given=label_given, disabled_given=disabled_given,
+            selected_fact_id=payload.get("selected_fact_id"), selected_given=selected_given,
         )
         _locations.save_project_locations(folder, document)
         return {"item": info, "locations": document}
@@ -3940,6 +4069,8 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                     result = {"project_id": project_id, "job_id": job_id}
                 elif re.fullmatch(r"/api/projects/[^/]+/locations/scan", path):
                     result = app.start_locations_scan(path.split("/")[3])
+                elif re.fullmatch(r"/api/projects/[^/]+/locations/facts/search", path):
+                    result = app.search_location_facts(path.split("/")[3], data)
                 elif path == "/api/settings":
                     result = app.save_settings(data)
                 elif path == "/api/settings/models":
