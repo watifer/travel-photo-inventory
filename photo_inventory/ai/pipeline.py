@@ -31,6 +31,7 @@ from ..project_scan import (
     safe_project_id,
 )
 from .client import AiError, call_with_retry, create_client, http_status_code, list_generate_content_models
+from .place_facts import choose_fact
 from .config import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_INITIAL_DELAY_S,
@@ -175,6 +176,7 @@ def _gps_places_payload(
     if not isinstance(by_item, Mapping):
         return None
     by_photo_id: dict[str, dict[str, Any]] = {}
+    region_used = False  # a region fact is used at most once per film (automatic choice)
     for photo in photos:
         if not isinstance(photo, dict):
             continue
@@ -193,9 +195,12 @@ def _gps_places_payload(
         altitude = entry.get("altitude_m")
         if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= 250:
             safe["altitude_m"] = round(float(altitude))
-        fact = entry.get("fact")
-        if isinstance(fact, str) and fact.strip():
-            safe["fact"] = re.sub(r"\s+", " ", fact).strip()[:220]
+        chosen = _scene_fact(entry, region_used)
+        if chosen is not None:
+            if chosen.get("scope") == "region" and entry.get("selected_fact_id") in (None, ""):
+                region_used = True
+            safe["fact"] = re.sub(r"\s+", " ", str(chosen.get("text") or "")).strip()[:220]
+            safe["fact_scope"] = chosen.get("scope")
         if safe:
             by_photo_id[photo_id] = safe
     raw_summary = location_context.get("trip_summary")
@@ -207,11 +212,23 @@ def _gps_places_payload(
     return {"trip_summary": trip_summary[:1500], "by_photo_id": by_photo_id}
 
 
+def _scene_fact(entry: Mapping[str, Any], region_used: bool) -> dict[str, Any] | None:
+    """The fact this scene may use: the user's pick, or the automatic one (never for a commercial place)."""
+    if isinstance(entry.get("facts"), list):
+        return choose_fact({"facts": entry["facts"]}, selected_fact_id=entry.get("selected_fact_id"),
+                           commercial=entry.get("commercial") is True, region_used=region_used)
+    fact = entry.get("fact")  # legacy context: one ready-made sentence
+    if isinstance(fact, str) and fact.strip():
+        return {"text": fact, "scope": "place"}
+    return None
+
+
 FACTS_STORYBOARD_RULE = (
     "Pole fact w gps_places.by_photo_id to zweryfikowana ciekawostka o miejscu (wyszukiwanie Google ze źródłami). "
     "Gdy styl jest dokumentalny albo użytkownik poprosił o ciekawostki, a kadr pokazuje miejsce, przyrodę lub architekturę, "
     "wpleć ten fakt naturalnie w podpis (10–14 słów), bez dopisywania dat, legend i szczegółów spoza pola fact. "
-    "Gdy kadr nie ma pola fact, NIE wymyślaj ciekawostki z pamięci: zostań przy nazwie miejsca, wysokości i obrazie."
+    "Gdy kadr nie ma pola fact, NIE wymyślaj ciekawostki z pamięci: zostań przy nazwie miejsca, wysokości i obrazie. "
+    "Pole fact może być wybrane przez użytkownika także dla miejsca komercyjnego: wtedy uwzględnij je obowiązkowo."
 )
 FACTS_VISUAL_REVIEW_RULE = (
     "Pole fact w gps_places jest zweryfikowanym faktem o miejscu: traktuj je na równi z nazwą miejsca. "

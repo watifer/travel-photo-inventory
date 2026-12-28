@@ -67,7 +67,7 @@ GOOGLE_FIELD_MASK = (
 )
 # Soft ranking of the main place and candidates within GOOGLE_RADIUS_M (see _candidate_score).
 POPULARITY_LOG_CAP = 6.0  # log1p(user_rating_count) is capped here (about 400 reviews)
-POPULARITY_WEIGHT = 0.5
+POPULARITY_WEIGHT = 1.0  # v4: a well-reviewed place 200 m away beats a nearer one with few reviews
 LOW_RATING_THRESHOLD = 3.8
 LOW_RATING_PENALTY = 1.5
 PLACE_META_KEYS = ("place_id", "rating", "user_rating_count", "primary_type")
@@ -618,9 +618,8 @@ def _candidate_score(candidate: Mapping[str, Any]) -> float:
     stray point with a few reviews next to it, but a lone point 200 m away is still chosen.
     """
     score = -candidate["distance_m"] / 50.0
-    score += {PRIORITY_HIGH: 4.0, PRIORITY_LOW_RANK: -4.0}.get(candidate["priority"], 0.0)
-    if not candidate["latin"]:
-        score -= 1.0
+    score += {PRIORITY_HIGH: 4.0, PRIORITY_LOW_RANK: -4.0}.get(candidate.get("priority", PRIORITY_NORMAL), 0.0)
+    # A non-Latin name is never penalised for its alphabet: it is translated (or hidden) later.
     commercial = candidate["priority"] == PRIORITY_LOW_RANK or candidate.get("primary_type") in COMMERCIAL_PRIMARY_TYPES
     count = candidate.get("user_rating_count")
     if count and not commercial:
@@ -1046,6 +1045,8 @@ def build_project_locations(
     resolver: PlaceResolver | None = None,
     previous: Mapping[str, Any] | None = None,
     now: str | None = None,
+    name_cache: PlaceNameCache | None = None,
+    name_translator: Callable[[list[str]], Sequence[Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the locations.json document from media items. Pure except for `resolver` calls."""
     working = [item.copy() for item in items]
@@ -1085,6 +1086,8 @@ def build_project_locations(
         if resolver.cache is not None and resolver.cache.corrupt:
             warnings.append("Plik geocode_cache.json był uszkodzony i został pominięty.")
 
+    if name_cache is not None:
+        translate_stop_names(stops, name_cache, name_translator)
     if previous and isinstance(previous.get("stops"), list):
         apply_manual_edits(stops, [s for s in previous["stops"] if isinstance(s, dict)])
 
@@ -1115,6 +1118,10 @@ ITEM_NAME_MAX_CHARS = 500
 ALTITUDE_LABEL_MIN_M = 250.0  # below this the altitude is not shown or used
 
 
+# Which curiosity the user picked for a file: None (automatic), a fact id, or "none" (no fact).
+FACT_CHOICES = (None, "f1", "f2", "f3", "none")
+
+
 def clean_item_overrides(raw: Any) -> dict[str, dict[str, Any]]:
     """Old files have no `item_overrides` key: that means no overrides, never an error."""
     if not isinstance(raw, dict):
@@ -1124,9 +1131,11 @@ def clean_item_overrides(raw: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(name, str) or not name or not isinstance(entry, dict):
             continue
         label = entry.get("custom_label")
+        chosen = entry.get("selected_fact_id")
         cleaned[name] = {
             "custom_label": label.strip() if isinstance(label, str) else "",
             "disabled": entry.get("disabled") is True,
+            "selected_fact_id": chosen if chosen in FACT_CHOICES else None,
         }
     return cleaned
 
@@ -1217,6 +1226,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "altitude_m": None,
         **place_metadata({}),
         "typed_custom": False,
+        "selected_fact_id": None,
     }
     if not isinstance(locations_data, Mapping) or not isinstance(filename, str) or not filename:
         return empty
@@ -1225,6 +1235,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         return empty
     overrides = clean_item_overrides(locations_data.get("item_overrides"))
     override = overrides.get(filename)
+    selected_fact_id = override.get("selected_fact_id") if override is not None else None
     if override is not None:
         custom_label, disabled = override["custom_label"], override["disabled"]
     elif is_stop:
@@ -1265,6 +1276,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "altitude_m": altitude_m,
         **meta,
         "typed_custom": typed_custom,
+        "selected_fact_id": selected_fact_id,
     }
 
 
@@ -1282,6 +1294,172 @@ def _stop_place_match(record: Mapping[str, Any], label: str) -> dict[str, Any] |
         if isinstance(candidate, Mapping) and clean_candidate_name(candidate.get("place_label")) == label:
             return place_metadata(candidate)
     return None
+
+
+# ---------------------------------------------------------------- non-Latin place names
+
+NAME_CACHE_FILENAME = "place_names_cache.json"
+NAME_CACHE_VERSION = 1
+
+
+def default_name_cache_path() -> Path:
+    return repository_root() / "data" / NAME_CACHE_FILENAME
+
+
+def _name_norm(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _name_key(place_id: Any, name: Any) -> str:
+    pid = str(place_id or "").strip()
+    return f"pid:{pid}" if pid else f"name:{_name_norm(name)}"
+
+
+def is_usable_label(raw: Any) -> bool:
+    """A label that can reach the UI or TTS as it is (Latin, or bilingual with a usable Latin part)."""
+    return bool(clean_candidate_name(raw))
+
+
+class PlaceNameCache:
+    """`data/place_names_cache.json`: translations of non-Latin Google names. Keys are the place_id, or the
+    normalised original name when there is no place_id. Writes are atomic UTF-8; a corrupt file starts empty."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.entries: dict[str, dict[str, Any]] = {}
+        self.corrupt = False
+        self._dirty = False
+        if path is not None and path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                entries = data.get("entries") if isinstance(data, dict) else None
+                if isinstance(entries, dict):
+                    self.entries = {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+                else:
+                    self.corrupt = True
+            except (OSError, UnicodeError, ValueError):
+                self.corrupt = True
+
+    def get(self, place_id: Any, name: Any) -> str:
+        for key in (_name_key(place_id, name), _name_key("", name)):
+            entry = self.entries.get(key)
+            if entry and isinstance(entry.get("translated"), str) and is_usable_label(entry["translated"]):
+                return entry["translated"]
+        return ""
+
+    def put(self, place_id: Any, name: Any, translated: str) -> None:
+        pid = str(place_id or "").strip()
+        self.entries[_name_key(pid, name)] = {
+            "original": str(name or "")[:200], "translated": str(translated)[:200], "place_id": pid,
+        }
+        self._dirty = True
+
+    def save(self) -> None:
+        if self.path is None or not self._dirty:
+            return
+        payload = json.dumps({"version": NAME_CACHE_VERSION, "entries": self.entries}, ensure_ascii=False, indent=2)
+        _atomic_write_text(self.path, payload)
+        self._dirty = False
+
+
+def _stored_candidate_score(candidate: Mapping[str, Any]) -> float:
+    return _candidate_score({
+        "distance_m": candidate.get("distance_m") or 0,
+        "priority": place_priority([str(candidate.get("primary_type") or "")]) if candidate.get("primary_type") else PRIORITY_NORMAL,
+        "primary_type": candidate.get("primary_type") or "",
+        "user_rating_count": candidate.get("user_rating_count"),
+        "rating": candidate.get("rating"),
+    })
+
+
+def apply_name_translations(stops: Sequence[Any], cache: PlaceNameCache) -> int:
+    """Replace cached translations in the stops' candidates, keep original_name, and re-rank. No network.
+
+    The stop's main place follows the best candidate after re-ranking. Returns the number of changed stops.
+    """
+    changed = 0
+    for stop in stops:
+        if not isinstance(stop, dict):
+            continue
+        candidates = [c for c in stop.get("candidates") or [] if isinstance(c, dict)]
+        touched = False
+        for candidate in candidates:
+            raw = str(candidate.get("original_name") or candidate.get("place_label") or "")
+            if not raw or is_usable_label(raw):
+                continue
+            translated = cache.get(candidate.get("place_id"), raw)
+            if translated and candidate.get("place_label") != translated:
+                candidate["original_name"] = raw
+                candidate["place_label"] = translated
+                touched = True
+        if not touched:
+            continue
+        order = sorted(candidates, key=lambda c: (-_stored_candidate_score(c), c.get("distance_m") or 0))
+        stop["candidates"] = order[:MAX_CANDIDATES]
+        if order:
+            top = order[0]
+            stop["place_label"] = top.get("place_label", "")
+            stop["category"] = top.get("category", "")
+            for key in PLACE_META_KEYS:
+                stop[key] = top.get(key)
+        changed += 1
+    return changed
+
+
+def _is_well_rated(candidate: Mapping[str, Any]) -> bool:
+    rating = candidate.get("rating")
+    count = candidate.get("user_rating_count") or 0
+    return isinstance(rating, (int, float)) and rating >= MIN_FACT_RATING_FOR_NAMES and count >= MIN_FACT_REVIEWS_FOR_NAMES
+
+
+MIN_FACT_RATING_FOR_NAMES = 4.0  # the same bar as the curiosity gate (place_facts.MIN_FACT_RATING)
+MIN_FACT_REVIEWS_FOR_NAMES = 50  # place_facts.MIN_FACT_REVIEWS
+
+
+def translate_stop_names(
+    stops: Sequence[Any],
+    cache: PlaceNameCache,
+    translator: Callable[[list[str]], Sequence[Any]] | None,
+    *,
+    high_rated_only: bool = False,
+) -> int:
+    """Translate the non-Latin candidate names that the cache does not know yet, then re-rank.
+
+    One batched call through `translator` (a list of names in, a list of translations out, aligned by index).
+    Without a translator only the cache is applied. Never raises; returns the number of changed stops.
+    """
+    if translator is None:
+        return apply_name_translations(stops, cache)
+    pending: list[tuple[Any, str]] = []
+    seen: set[str] = set()
+    for stop in stops:
+        if not isinstance(stop, dict):
+            continue
+        for candidate in stop.get("candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            raw = str(candidate.get("original_name") or candidate.get("place_label") or "")
+            if not raw or is_usable_label(raw) or cache.get(candidate.get("place_id"), raw):
+                continue
+            if high_rated_only and not _is_well_rated(candidate):
+                continue
+            key = _name_key(candidate.get("place_id"), raw)
+            if key not in seen:
+                seen.add(key)
+                pending.append((candidate.get("place_id"), raw))
+    if pending:
+        try:
+            answers = list(translator([raw for _pid, raw in pending]))
+        except Exception:  # a translation problem never blocks the location result
+            answers = []
+        for (pid, raw), answer in zip(pending, answers):
+            if isinstance(answer, str) and is_usable_label(answer):
+                cache.put(pid, raw, clean_candidate_name(answer))
+        try:
+            cache.save()
+        except OSError:
+            pass
+    return apply_name_translations(stops, cache)
 
 
 def gps_item_names(locations_data: Any) -> list[str]:
@@ -1316,7 +1494,8 @@ def validate_item_name(name: Any) -> str:
 
 
 def update_item_override(document: dict[str, Any], filename: str, *, custom_label: Any = None, disabled: Any = None,
-                         label_given: bool = False, disabled_given: bool = False) -> dict[str, Any]:
+                         label_given: bool = False, disabled_given: bool = False,
+                         selected_fact_id: Any = None, selected_given: bool = False) -> dict[str, Any]:
     """Change one file's override in place and return its resolved state.
 
     A new override starts from what the file shows now, so the untouched field keeps its value.
@@ -1327,11 +1506,18 @@ def update_item_override(document: dict[str, Any], filename: str, *, custom_labe
     if not current["has_gps"]:
         raise ValueError("Nie ma GPS dla tego zdjęcia, więc nie ma czego zmieniać.")
     overrides = clean_item_overrides(document.get("item_overrides"))
-    entry = overrides.get(filename) or {"custom_label": current["custom_label"], "disabled": current["disabled"]}
+    entry = overrides.get(filename) or {"custom_label": current["custom_label"], "disabled": current["disabled"],
+                                        "selected_fact_id": current.get("selected_fact_id")}
     if label_given:
+        if (custom_label or "") != (entry["custom_label"] or ""):
+            entry["selected_fact_id"] = None  # a new place drops the fact picked for the old one
         entry["custom_label"] = custom_label
     if disabled_given:
         entry["disabled"] = disabled
+    if selected_given:
+        if selected_fact_id not in FACT_CHOICES:
+            raise ValueError("Nieprawidłowy wybór ciekawostki.")
+        entry["selected_fact_id"] = selected_fact_id
     overrides[filename] = entry
     document["item_overrides"] = overrides
     return resolve_item_location(document, filename)

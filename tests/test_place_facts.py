@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from photo_inventory.ai import place_facts as PF
 from photo_inventory.ai.client import AiError
+from photo_inventory.ai import usage_log as _usage_log
+_usage_log.set_sink(lambda line: None)  # quiet console in unit tests
 
 NOW = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
 
@@ -119,9 +121,9 @@ class CacheTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_keys_use_place_id_or_geo_with_prompt_version(self):
-        self.assertEqual(PF.fact_key(place(place_id="abc")), "facts_v2:pid:abc")
+        self.assertEqual(PF.fact_key(place(place_id="abc")), "facts_v3:pid:abc")
         geo = PF.fact_key(place(place_id="", lat=23.2, lon=58.6))
-        self.assertTrue(geo.startswith("facts_v2:geo:wadi shab|tiwi, dhofar, oman|oman|"))
+        self.assertTrue(geo.startswith("facts_v3:geo:wadi shab|tiwi, dhofar, oman|oman|"))
         self.assertTrue(geo.endswith("23.200,58.600"))
 
     def test_ok_and_brak_are_both_stored_and_survive_reload(self):
@@ -181,20 +183,20 @@ class RequestTests(unittest.TestCase):
 
     def test_prompt_has_anti_folklore_rules_and_format(self):
         prompt = PF.build_prompt([place()])
-        for phrase in ("Zakaz legend", "superlatywów", "banałów", "P1 | OK | zdanie", "P1 | BRAK |", "Wadi Shab"):
+        for phrase in ("Zakaz legend", "superlatywów", "banałów", "P1 | MIEJSCE | zdanie", "P1 | BRAK |", "Wadi Shab"):
             self.assertIn(phrase, prompt)
 
-    def test_places_are_sent_in_batches_of_five(self):
+    def test_places_are_sent_in_batches_of_four(self):
         places = [place(f"Miejsce {index}", place_id=f"p{index}") for index in range(7)]
         models = FakeModels([response("P1 | BRAK |"), response("P1 | BRAK |")])
         stats = PF.fetch_place_facts(places, client=FakeClient(models), model="m",
                                      cache=PF.PlaceFactsCache(self.path), now=NOW, sleep=lambda _s: None)
         self.assertEqual(len(models.calls), 2)
         first, second = models.calls[0]["contents"], models.calls[1]["contents"]
-        self.assertIn("P5:", first)
-        self.assertNotIn("P6:", first)
-        self.assertIn("P2:", second)
-        self.assertNotIn("P3:", second)
+        self.assertIn("P4:", first)
+        self.assertNotIn("P5:", first)
+        self.assertIn("P3:", second)
+        self.assertNotIn("P4:", second)
         self.assertEqual(stats["searched"], 7)
 
     def test_known_places_are_not_searched_again(self):
@@ -217,8 +219,8 @@ class RequestTests(unittest.TestCase):
 
 
 class PromptVersionTests(unittest.TestCase):
-    def test_prompt_version_is_v2_and_v1_entries_are_ignored(self):
-        self.assertEqual(PF.FACTS_PROMPT_VERSION, "facts_v2")
+    def test_prompt_version_is_v3_and_older_entries_are_ignored(self):
+        self.assertEqual(PF.FACTS_PROMPT_VERSION, "facts_v3")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         cache = PF.PlaceFactsCache(Path(temp.name) / "c.json")
@@ -233,15 +235,15 @@ class PromptVersionTests(unittest.TestCase):
 
 class ParseAndVerifyTests(unittest.TestCase):
     def test_parser_cleans_word_count_citations_and_fences(self):
-        text = ("```\nP1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m. (12 słów) [1][2]\n"
+        text = ("```\nP1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m. (12 słów) [1][2]\n"
                 "P2 | BRAK |\n```")
         lines = PF.parse_fact_lines(text)
         self.assertEqual([line["id"] for line in lines], ["P1", "P2"])
         self.assertEqual(lines[0]["fact"], "Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.")
-        self.assertEqual(lines[1]["status"], "brak")
+        self.assertEqual(lines[1]["kind"], "BRAK")
 
     def test_ok_line_with_supporting_source_is_kept_with_domain(self):
-        text = "P1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m. [1]\nP2 | BRAK |"
+        text = "P1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m. [1]\nP2 | BRAK |"
         metadata_response = response(
             text,
             supports=[support("Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.", [0])],
@@ -256,34 +258,34 @@ class ParseAndVerifyTests(unittest.TestCase):
         self.assertEqual(PF.fact_view(ok)["fact_sources"], ["unesco.org"])
 
     def test_ok_line_without_grounding_supports_degrades_to_brak(self):
-        metadata_response = response("P1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.",
+        metadata_response = response("P1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.",
                                      supports=[], chunks=[chunk("unesco.org", "https://u.example")])
         result = PF.verify_lines(metadata_response, [place()], fetched_at="2026-12-28", model="m")
         entry = result[PF.fact_key(place())]
         self.assertEqual((entry["status"], entry["fact"], entry["sources"]), ("brak", "", []))
 
     def test_ok_line_with_empty_chunks_degrades_to_brak(self):
-        metadata_response = response("P1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.",
+        metadata_response = response("P1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.",
                                      supports=[support("Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.", [0])],
                                      chunks=[])
         result = PF.verify_lines(metadata_response, [place()], fetched_at="2026-12-28", model="m")
         self.assertEqual(result[PF.fact_key(place())]["status"], "brak")
 
     def test_short_ok_fact_degrades_to_brak(self):
-        metadata_response = response("P1 | OK | Krótkie.", supports=[support("Krótkie.", [0])],
+        metadata_response = response("P1 | MIEJSCE | Krótkie.", supports=[support("Krótkie.", [0])],
                                      chunks=[chunk("x.example", "https://x.example")])
         result = PF.verify_lines(metadata_response, [place()], fetched_at="2026-12-28", model="m")
         self.assertEqual(result[PF.fact_key(place())]["status"], "brak")
 
     def test_support_pointing_to_missing_chunk_is_ignored(self):
-        text = "P1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m."
+        text = "P1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m."
         metadata_response = response(text, supports=[support("Wapienny płaskowyż wznosi się ponad 1700 m n.p.m.", [5])],
                                      chunks=[chunk("x.example", "https://x.example")])
         result = PF.verify_lines(metadata_response, [place()], fetched_at="2026-12-28", model="m")
         self.assertEqual(result[PF.fact_key(place())]["status"], "brak")
 
     def test_offsets_of_a_support_can_match_the_line(self):
-        text = "P1 | OK | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m."
+        text = "P1 | MIEJSCE | Wapienny płaskowyż wznosi się ponad 1700 m n.p.m."
         segment = SimpleNamespace(text="cokolwiek", start_index=0, end_index=len(text),)
         metadata_response = response(text, supports=[SimpleNamespace(segment=segment, grounding_chunk_indices=[0])],
                                      chunks=[chunk("unesco.org", "https://unesco.org/x")])
@@ -299,11 +301,11 @@ class ParseAndVerifyTests(unittest.TestCase):
 class LiveShapeRegressionTests(unittest.TestCase):
     """The shape of a real Gemini answer: UTF-8 bytes, a segment at byte 0 without start_index, two places."""
 
-    LINE1 = "P1 | OK | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych."
-    LINE2 = ("P2 | OK | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
+    LINE1 = "P1 | MIEJSCE | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych."
+    LINE2 = ("P2 | MIEJSCE | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
              "4500 kilometrów kwadratowych.")
-    SEG1 = "P1 | OK | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych"
-    SEG2 = ("P2 | OK | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
+    SEG1 = "P1 | MIEJSCE | Główna sala modlitewna tego otwartego w 2009 roku meczetu mieści 3200 wiernych"
+    SEG2 = ("P2 | MIEJSCE | Utworzony w 1997 roku na masywie rezerwat przyrody obejmuje obszar około "
             "4500 kilometrów kwadratowych")
 
     def setUp(self):

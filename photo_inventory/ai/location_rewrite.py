@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
+from . import usage_log
 from .client import AiError, create_client, http_status_code
 
 MAX_CAPTION_CHARS = 500
 REWRITE_MAX_OUTPUT_TOKENS = 1024
 REWRITE_TEMPERATURE = 0.4
+# A short Polish sentence needs little thinking; the default budget made a rewrite take about 15 s.
+REWRITE_THINKING_BUDGET = 128
 
 SYSTEM_INSTRUCTION = """Jesteś redaktorem polskich podpisów do pokazu zdjęć z podróży.
 Dostajesz jeden podpis jednej sceny oraz dane miejsca z GPS. Zwróć wyłącznie JSON {"caption": "..."}.
@@ -28,6 +32,7 @@ Zasady wspólne:
   encyklopedycznych. Nie dopisuj wykładu o historii miejsca. Używaj tylko tego, co jest w podpisie
   albo w danych miejsca.
 - Zwróć tylko tekst podpisu w polu "caption": bez cudzysłowów wokół całości, bez komentarzy i znaczników.
+- Gdy w danych jest zweryfikowana ciekawostka, wpleć ją naturalnie w podpis, a poza nią nie dodawaj żadnych faktów.
 
 Tryb „nazwa” (w danych jest nazwa miejsca):
 - Wpleć nazwę miejsca w poprawnej formie gramatycznej. Odmieniaj polskie nazwy przez przypadki
@@ -63,6 +68,7 @@ def build_user_prompt(
     category: str = "",
     region: str = "",
     altitude_m: float | None = None,
+    fact: str = "",
 ) -> str:
     lines = [f"Tryb: {'brak' if disabled else 'nazwa'}"]
     if not disabled:
@@ -73,6 +79,8 @@ def build_user_prompt(
         lines.append(f"Region: {region}")
     if altitude_m is not None and altitude_m >= 250:
         lines.append(f"Wysokość: {round(altitude_m)} m n.p.m.")
+    if fact and not disabled:
+        lines.append(f"Zweryfikowana ciekawostka do wplecenia: {fact}")
     lines.append(f"Podpis do przepisania: {caption}")
     return "\n".join(lines)
 
@@ -100,6 +108,25 @@ def _parse_caption(raw_text: Any) -> str:
     return clean_caption(data.get("caption"))
 
 
+def _generate(client: Any, model: str, prompt: str, config: dict[str, Any]) -> Any:
+    """One text call. A 400 that complains about thinking is retried once without thinking_config."""
+    started = time.monotonic()
+    try:
+        try:
+            response = client.models.generate_content(model=model, contents=prompt, config=config)
+        except Exception as exc:
+            if http_status_code(exc) == 400 and "thinking" in str(exc).lower() and "thinking_config" in config:
+                retry_config = {key: value for key, value in config.items() if key != "thinking_config"}
+                response = client.models.generate_content(model=model, contents=prompt, config=retry_config)
+            else:
+                raise
+    except Exception:
+        usage_log.record_call("location_rewrite", model, time.monotonic() - started, None, failed=True)
+        raise
+    usage_log.record_call("location_rewrite", model, time.monotonic() - started, response)
+    return response
+
+
 def rewrite_caption(
     caption: str,
     *,
@@ -108,6 +135,7 @@ def rewrite_caption(
     category: str = "",
     region: str = "",
     altitude_m: float | None = None,
+    fact: str = "",
     api_key: str | None = None,
     model: str | None = None,
     client: Any = None,
@@ -121,7 +149,7 @@ def rewrite_caption(
         raise AiError("Nie ustawiono modelu tekstowego Gemini w config.yaml.")
     prompt = build_user_prompt(
         caption, place_label=place_label, disabled=disabled,
-        category=category, region=region, altitude_m=altitude_m,
+        category=category, region=region, altitude_m=altitude_m, fact=fact,
     )
     config = {
         "system_instruction": SYSTEM_INSTRUCTION,
@@ -129,9 +157,10 @@ def rewrite_caption(
         "response_json_schema": _RESPONSE_SCHEMA,
         "max_output_tokens": REWRITE_MAX_OUTPUT_TOKENS,
         "temperature": REWRITE_TEMPERATURE,
+        "thinking_config": {"thinking_budget": REWRITE_THINKING_BUDGET},
     }
     try:
-        response = client.models.generate_content(model=model, contents=prompt, config=config)
+        response = _generate(client, model, prompt, config)
     except Exception as exc:  # the SDK message may echo request data: never show or log it
         status = http_status_code(exc)
         if status in (401, 403):

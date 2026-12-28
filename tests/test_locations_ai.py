@@ -15,6 +15,8 @@ from photo_inventory.ai import pipeline as P
 from photo_inventory.ai.config import load_film_facts
 from tests import test_project_ai as TPA
 from tests.test_locations_web import GpsWebBase
+from photo_inventory.ai import usage_log as _usage_log
+_usage_log.set_sink(lambda line: None)  # quiet console in unit tests
 
 
 def _stop(items, *, place="", category="", region="", country="", altitude=None, custom="", disabled=False):
@@ -562,7 +564,8 @@ class FactsWebTests(GpsWebBase):
         plain = self.app._ai_location_context(self.folder)
         self.assertNotIn("fact", plain["by_item"]["day/a1.jpg"])
         with_facts = self.app._ai_location_context(self.folder, facts=True)
-        self.assertEqual(with_facts["by_item"]["day/a1.jpg"]["fact"], "Wadi ma stały strumień przez cały rok.")
+        self.assertEqual(with_facts["by_item"]["day/a1.jpg"]["facts"][0]["text"], "Wadi ma stały strumień przez cały rok.")
+        self.assertNotIn("fact", with_facts["by_item"]["day/a1.jpg"])  # the scene reads the list, one fact is chosen later
         self.assertEqual(with_facts["by_item"]["day/a2.jpg"], {"place": "", "category": "", "region": "",
                                                                "country": "", "altitude_m": None,
                                                                "user_disabled": True})
