@@ -12,7 +12,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Mapping, TextIO
 
 from PIL import Image
 
@@ -92,11 +92,12 @@ STORY_STYLE_DIRECTIVES = {
         "(Przykład służy tylko do kalibracji tonu.) Nie wymyślaj niebezpieczeństw, wyczynów ani wydarzeń."
     ),
     "documentary": (
-        "Styl narracji: DOKUMENTALNY. Rzeczowy, spokojny ton reportażu lub lektora przyrodniczego, wyraźny kontrast wobec "
-        "stylów ciepłego, humorystycznego i przygodowego. Konkret zamiast ozdobnika; bez żartów, przenośni i emocjonalnych "
-        "wykrzykników; obserwacje i fakty z kadru ważniejsze niż nastrój. "
-        "Kontrast — zamiast „Jakże magiczne jest to miejsce!” → "
-        "„Przy brzegu woda jest płytka; dalej, w kadrze, widać już ciemniejszą toń.”"
+        "Styl narracji: DOKUMENTALNY · REPORTAŻ. Żywy, filmowy reportaż podróżniczy: konkretny, barwny i rzeczowy narrator, "
+        "jak w dobrym programie podróżniczym. Podpis nazywa miejsce, rzecz albo skalę i dopowiada kontekst lub jedną krótką, "
+        "pewną ciekawostkę; bez sztucznego patosu, bez żartów i wykrzykników, bez suchego inwentarza kadru. "
+        "Kontrast — zamiast „Kobieta w chuście stoi przed arkadami.” → "
+        "„Pod arkadami ruch na chwilę zwalnia, a światło prowadzi wzrok w głąb sali.” "
+        "(Przykład służy tylko do kalibracji tonu; nie kopiuj go.)"
     ),
 }
 STORY_STYLE_TRUST_RULE = (
@@ -118,11 +119,113 @@ def _story_style_instruction(story_style: Any) -> str:
     style = _validate_story_style(story_style)
     return STORY_STYLE_TRUST_RULE.format(directive=STORY_STYLE_DIRECTIVES[style])
 
+GPS_CONCEPTS_RULE = (
+    "MIEJSCA Z GPS (gps_places): trip_summary podaje potwierdzone kraje, regiony i miejsca z lokalizacji zdjęć. "
+    "Jeśli podaje kraj lub region, NIE pytaj użytkownika o kraj ani region podróży; pytania doprecyzowujące dotyczą "
+    "wyłącznie rzeczy niewidocznych w GPS (kim są osoby, okazja wyjazdu, osobiste szczegóły). Prawdziwe nazwy regionów "
+    "i miejsc możesz naturalnie użyć w tytułach koncepcji i rozdziałów. Miejsca z by_photo_id oznaczone user_disabled "
+    "nie mają nazwy w tekstach; nie wymyślaj ich."
+)
+
+GPS_STORYBOARD_RULES = (
+    "MIEJSCA Z GPS (gps_places): trip_summary i by_photo_id to nazwy z lokalizacji zdjęć. Notatki użytkownika "
+    "(facts_md, answers_to_questions, user_feedback) mają bezwzględne pierwszeństwo przed GPS w razie sprzeczności. "
+    "ZAKAZ WYMYŚLANIA PRZEŻYĆ: sąsiedztwo kawiarni, restauracji lub hotelu w GPS NIE oznacza, że bohaterowie tam jedli, "
+    "pili kawę albo spali; nie zmyślaj posiłków, cen, pogody ani zdarzeń niewidocznych na zdjęciu. "
+    "TŁO-DEKORACJA vs TŁO-BOHATER: portret pod zwykłym drzewem, żart sytuacyjny, zbliżenie twarzy, kawa albo wnętrze auta "
+    "→ zero geografii, zero nazw botanicznych drzewa, zero faktów z GPS. Gdy ludzie są na pierwszym planie na tle "
+    "unikalnego miejsca lub natury, obecność osób NIE blokuje krótkiego, trafnego nawiązania do miejsca w tle. "
+    "AKTYWNE NAZWY: gdy zdjęcie ma pewne miejsce w by_photo_id, a tło pokazuje miejsce, naturę lub architekturę, podpis ma je nazwać po polsku, także gdy nazwy nie widać na szyldzie w kadrze. Nazwy z numerami mapowymi czytaj naturalnie: „Fazayah Beach 2” → „na plaży Fazayah”, bez czytania cyfry. CZYSTA POLSZCZYZNA: zawsze poprawna polska odmiana przez przypadki albo polski rzeczownik rodzajowy przed nazwą "
+    "nieodmienną (np. „na plaży Fazayah”). Zakaz surowych współrzędnych GPS i obcych alfabetów (arabski, CJK, cyrylica) "
+    "w podpisach i planszach. RYTM 4–5 s: wzmianka o miejscu lub ciekawostka to jedno krótkie wtrącenie w budżecie słów "
+    "tempa, nigdy akapit encyklopedyczny. PLANSZE ROZDZIAŁOWE (title_card): używaj prawdziwych nazw regionów i miejsc "
+    "z GPS tam, gdzie pasują do rozdziału. ZAKAZ NAZWY MIEJSCA: w scenie z by_photo_id oznaczoną user_disabled=true nie "
+    "wstawiaj żadnej nazwy miejsca, chyba że użytkownik wprost o to prosi."
+)
+
+GPS_STYLE_DOSING = {
+    "documentary": (
+        "DAWKOWANIE GPS dla stylu Dokumentalny · reportaż: aktywnie nazywaj odwiedzane miejsca i istotne wysokości "
+        "(od 250 m) na kolejnych przystankach. Przy wyrazistych miejscach natury, geografii lub architektury dodaj jedną "
+        "krótką, pewną ciekawostkę w jednym zgrabnym zdaniu mieszczącym się w rytmie sceny; zakaz zmyślania dat, liczb "
+        "i niepewnych anegdot. Przy doborze kadrów z epizodów lekko faworyzuj szersze plany, krajobrazy, architekturę "
+        "i ujęcia z wyraźnym kontekstem miejsca; kadry czysto sytuacyjne i zbliżenia twarzy zostaw z lekkim opisem, "
+        "bez doklejania faktów."
+    ),
+    "personal": (
+        "DAWKOWANIE GPS dla stylów osobistych (ciepły, z humorem, przygodowy): priorytetem są ludzie, emocje i chwila. "
+        "GPS buduje nazwy rozdziałów, a w podpisach scen pojawia się oszczędnie: maks. 1–2 krótkie nawiązania do miejsca "
+        "lub wysokości na rozdział, tylko gdy tło jest wyraźnym bohaterem kadru."
+    ),
+}
+
+
+def _gps_style_dosing(story_style: Any) -> str:
+    return GPS_STYLE_DOSING["documentary" if story_style == "documentary" else "personal"]
+
+
+def _gps_places_payload(
+    location_context: Mapping[str, Any] | None,
+    photos: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Prompt-ready GPS places for the photos in the pool. None when there is nothing to send."""
+    if not isinstance(location_context, Mapping) or location_context.get("enabled") is not True:
+        return None
+    by_item = location_context.get("by_item")
+    if not isinstance(by_item, Mapping):
+        return None
+    by_photo_id: dict[str, dict[str, Any]] = {}
+    for photo in photos:
+        if not isinstance(photo, dict):
+            continue
+        name, photo_id = photo.get("relative_path"), photo.get("photo_id")
+        entry = by_item.get(name) if isinstance(name, str) else None
+        if not isinstance(photo_id, str) or not isinstance(entry, Mapping):
+            continue
+        if entry.get("user_disabled") is True:
+            by_photo_id[photo_id] = {"user_disabled": True}
+            continue
+        safe: dict[str, Any] = {}
+        for key in ("place", "category", "region", "country"):
+            value = _safe_place_label(entry.get(key)) if isinstance(entry.get(key), str) else None
+            if value:
+                safe[key] = value
+        altitude = entry.get("altitude_m")
+        if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= 250:
+            safe["altitude_m"] = round(float(altitude))
+        if safe:
+            by_photo_id[photo_id] = safe
+    raw_summary = location_context.get("trip_summary")
+    trip_summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
+    if _contains_private_location_data(trip_summary):
+        trip_summary = ""
+    if not trip_summary and not by_photo_id:
+        return None
+    return {"trip_summary": trip_summary[:1500], "by_photo_id": by_photo_id}
+
+
+GPS_VISUAL_REVIEW_RULE = (
+    "Dane GPS z gps_places (by_photo_id, trip_summary) są równorzędnym, zweryfikowanym źródłem obok obrazu i notatek "
+    "użytkownika: NIE usuwaj nazwy miejsca ani wysokości z podpisu tylko dlatego, że nie widać jej na szyldzie; usuwaj "
+    "wyłącznie fakty sprzeczne ze zdjęciem (zmyślony posiłek, pogodę, nazwę przy czystym zbliżeniu portretowym, gdzie "
+    "tło jest dekoracją). Zakaz suchego inwentarza: podpis dopowiada kontekst, nastrój, puentę albo nazwę miejsca i skalę."
+)
+
+def _gps_candidate_place(gps_places: Any, photo_id: str) -> str | None:
+    """Verified GPS place of one visual-review candidate; None for 'Brak' or when there is no GPS."""
+    if not isinstance(gps_places, Mapping) or not isinstance(gps_places.get("by_photo_id"), Mapping):
+        return None
+    entry = gps_places["by_photo_id"].get(photo_id)
+    if not isinstance(entry, Mapping) or entry.get("user_disabled") is True:
+        return None
+    return _safe_place_label(entry.get("place")) or _safe_place_label(entry.get("region"))
+
+
 VISION_SYSTEM_INSTRUCTION = """Describe only visible image content in concise, neutral Polish. Do not identify people, invent names, dishes, exact locations, events, or causes. Folder tags and place labels are user-provided context, not proof of what is visible. For each supplied alias return exactly one short factual visual description and preserve the alias unchanged. Do not return original photo identifiers, GPS coordinates, or file paths."""
 
 NARRATION_STYLE_RULES = """PRIORYTET: przy konflikcie wygrywają twarde fakty użytkownika/place_label, limity długości, reguły video/title_card i format odpowiedzi.
 Wszystkie przykłady w tych zasadach są wyłącznie ilustracją, nigdy szablonem do kopiowania.
-Widz widzi kadr: nie relacjonuj mechanicznie oczywistości („Na zdjęciu widać…”, „Oto…”). W stylach ciepłym, humorystycznym i przygodowym zakaz dosłownego opisywania kadru jest silny: podpis komentuje sytuację i buduje klimat, a nie streszcza to, co widać.
+Widz widzi kadr: nie relacjonuj mechanicznie oczywistości („Na zdjęciu widać…”, „Oto…”). W stylach ciepłym, humorystycznym i przygodowym zakaz dosłownego opisywania kadru jest silny: podpis komentuje sytuację i buduje klimat, a nie streszcza to, co widać. Zakaz suchego inwentarza we wszystkich stylach: nie pisz zdań-etykiet wyliczających obiekty z kadru (np. „Biały parasol osłania krzesła przed słońcem”, „Wysokie łuki wspierają sklepienie holu”). Podpis dopowiada kontekst, nastrój, puentę albo nazwę miejsca i skalę zgodną z kadrem.
 Podstawą caption photo jest konkretny fakt/notatka, place_label, czas taken_at albo widoczny szczegół z vision_notes.
 Captiony photo prowadzą wspólny wątek; poza mikro-sekwencją nawiązania pozostają lekkie, bez wiszących zaimków/odniesień ani powtarzanych otwarć, miejsc czy detali.
 Przykład samodzielny, bez domysłów, oparty na place_label, taken_at i świetle: „Poranek w Omanie, jeszcze w miękkim świetle”.
@@ -1418,6 +1521,8 @@ def _story_prompt(
     feedback: str | None = None,
     existing_storyboard: dict[str, Any] | None = None,
     moments: dict[str, Any] | None = None,
+    gps_places: dict[str, Any] | None = None,
+    story_style: str = DEFAULT_STORY_STYLE,
     ordering_mode: str = "auto",
     focus_person: str | None = None,
     narrator_mode: str = "auto",
@@ -1455,6 +1560,14 @@ def _story_prompt(
         "ai_include_videos": include_videos,
         "video_default_clip_s": video_default_clip_s,
     }
+    if gps_places:
+        payload["gps_places"] = gps_places
+    gps_guidance = (GPS_STORYBOARD_RULES + " " + _gps_style_dosing(story_style) + " ") if gps_places else ""
+    documentary_budget = (
+        " Styl documentary: sceny niosące miejsce, naturę, architekturę lub ciekawostkę mogą mieć podpis 10–14 słów "
+        "(ok. 6–7 s); duration_s dobierz do czasu czytania, a nie do 4–5 s. Sceny-oddechy i krótkie ujęcia sytuacyjne "
+        "pozostają zwięzłe."
+    ) if story_style == "documentary" else ""
     action = (
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
         if feedback else "Ułóż spójny storyboard całej historii po polsku. "
@@ -1496,11 +1609,11 @@ def _story_prompt(
         "" if facts.ids else "Brak identyfikatorów [F#] w notatkach: zwracaj facts_used: [] we wszystkich scenach. "
     )
     return (
-        action + voiceover_guidance + video_guidance + comment_scope_guidance + facts_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + comment_scope_guidance + facts_guidance + gps_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
-        "Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md, answers_to_questions, user_feedback lub place_label; nie wnioskuj ich z pikseli ani vision_notes. Nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Nie wymyślaj nazw, osób ani faktów. "
+        "Twarde fakty i nazwy miejsc czerp wyłącznie z facts_md, answers_to_questions, user_feedback, place_label lub gps_places; nie wnioskuj ich z pikseli ani vision_notes. Nie wnioskuj, że Oman lub inna lokalizacja jest błędna na podstawie stereotypowego wyglądu skał, plaży czy pustyni. Niepotwierdzenie lokalizacji przez vision_notes nie jest sprzecznością. Jeśli wykryjesz konflikt pomiędzy jawnymi danymi wejściowymi, dodaj ostrzeżenie w warnings z dokładnym polem i krótkim opisem, ale nie usuwaj sceny i nie blokuj storyboardu. facts_used może zawierać wyłącznie istniejące identyfikatory [F#]. Nie wymyślaj nazw, osób ani faktów. "
         "HIERARCHIA ordering_mode: auto — selected_concept ma pierwszeństwo; jego motyw i łuk prowadzą dobór oraz kolejność i mogą przestawiać kadry względem taken_at. Jeśli kolejność odbiega od chronologii, nie sugeruj fałszywego porządku łącznikami typu „potem”, „następnego dnia”, „wreszcie” ani „od razu”. chronological — rzeczywista chronologia taken_at ma bezwzględne pierwszeństwo; koncepcja nadaje ton i akcenty, ale nie przestawia wydarzeń. thematic/person — zachowaj wskazaną oś grupowania lub focus_person przy realizacji motywu koncepcji; przy odejściu od taken_at obowiązuje ten sam zakaz fałszywych łączników czasowych. "
         "STORY_PLAN: jeśli selected_concept_beats istnieją, rozpisz plan etapów w story_plan z beat_index numerowanym kolejno od 1 do N i przypisz sceny do tych etapów. Jeśli pomijasz nieosiągalny beat koncepcji, przenumeruj pozostałe etapy od 1. Oprzyj przypisania tylko na rzeczywistych moment_ids, taken_at, vision_notes i notatkach; gdy dla etapu brak realnych ujęć, pomiń beat zamiast wymyślać sceny. Zachowaj znaczenie etapów, lecz nie obiecuj niepotwierdzonych zdarzeń. Przy ordering_mode=auto realizuj plan, nawet gdy wymaga przestawienia czasu; w chronological nie przestawiaj żadnego photo ani video względem taken_at — przypisz beat_index do materiału w rzeczywistej kolejności. W innych trybach umieszczaj klipy video w kontekście ich taken_at/moment, nie losowo w środku innego dnia. anchor_photo_ids z wybranego beatu są wyłącznie podpowiedziami/kandydatami; nie są obowiązkowymi scenami i nie wciskaj ich na siłę, jeśli lepsze zdjęcie realizuje beat albo kandydat nie pasuje. "
         "TITLE_CARD: stosuj wyłącznie na rzeczywistej granicy rozdziału/etapu, nigdy jako Scena 1 (otwarcie obsługuje INTRO) ani wewnątrz mikro-sekwencji 2–3 photo; nie rozdzielaj mikro-sekwencji planszą ani video. Przy rewizji zachowaj istniejącą ręczną planszę otwierającą, jeśli była już pierwsza w existing_storyboard_to_revise. "
@@ -1511,7 +1624,7 @@ def _story_prompt(
         "Każde zdjęcie domyślnie ma krótki, konkretny caption. Pusty caption photo jest rzadkim wyjątkiem: wyłącznie bezpośrednie drugie ujęcie tej samej chwili/miejsca po ujęciu wprowadzającym albo pojedyncza pauza muzyczna po co najmniej 4–5 podpisanych zdjęciach na mocnym, samodzielnym kadrze. "
         "Nigdy dwa puste zdjęcia pod rząd ani puste pierwsze/ostatnie zdjęcie; maksymalnie ok. 10–15% scen zdjęciowych, a przy najwyżej 12 zdjęciach 0–1. Jeśli storyboard zawiera klipy wideo, one są naturalnym oddechem — ogranicz puste podpisy zdjęć do minimum, najlepiej zera. "
         "Ciągłość narracji: nie dziel zdań między sceny ani nie używaj urwanych zawieszeń lub wielokropków; każdy niepusty caption photo zamknij składniowo, a wspólny wątek buduj lekkimi nawiązaniami poza dozwoloną mikro-sekwencją. Nie zostawiaj wiszących zaimków/odniesień bez punktu odniesienia i nie zaczynaj kolejnych podpisów tym samym rytmem (np. imię + czasownik); nie powtarzaj w każdym zdaniu oczywistego miejsca ani detalu z poprzedniego kadru. "
-        f"Tempo {pace}: {pace_guidance}. Zwróć duration_s, caption, uncertain, facts_used i opcjonalne warnings[]. "
+        f"Tempo {pace}: {pace_guidance}.{documentary_budget} Zwróć duration_s, caption, uncertain, facts_used i opcjonalne warnings[]. "
         "Każde warnings[] ma wskazać field i krótkie message; ostrzeżenie jest informacyjne i nie blokuje zapisu ani renderowania. "
         "Jeśli lokalizacji/kontekstu nie da się potwierdzić wyłącznie z pikseli, uncertain=true, ale nie podważaj jawnej informacji użytkownika. JSON wejściowy:\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -1807,6 +1920,7 @@ def run_concepts(
     client: Any | None = None,
     sleep=time.sleep,
     stream: TextIO | None = None,
+    location_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     output = stream or sys.stdout
     ordering_mode, focus_person = _validate_story_preferences(ordering_mode, focus_person)
@@ -1818,6 +1932,7 @@ def run_concepts(
     folder = _project_dir(slug, project_dir)
     _manifest, all_photos = _read_manifest(slug, folder)
     photos = _story_photo_pool(folder, all_photos)
+    gps_places = _gps_places_payload(location_context, photos)
     vision_notes = _clean_vision_document(folder / "vision_notes.json", photos)
     moments_document = _load_moments(folder / "moments.json", all_photos)
     vision_notes = _vision_notes_with_burst_ids(vision_notes, moments_document)
@@ -1862,6 +1977,8 @@ def run_concepts(
         ),
         "beat_guidance": "Zwróć 3–5 beatów na każdą koncepcję. Gdy moments zawiera epizody, wybierz co najmniej jeden ich moment_id; podaj 2–3 anchor_photo_ids z photo_id przekazanych w vision_notes (lub mniej, jeśli pula jest mniejsza). Wybieraj wyłącznie istniejące ID; beat musi mieć co najmniej jedno zakotwiczenie moment_id lub anchor_photo_id. Nie dopisuj faktów ani łuku sprzecznego z projektem.",
     }
+    if gps_places:
+        request_payload["gps_places"] = gps_places
     api_key = load_api_key()
     gemini = client or create_client(api_key)
     concept_response_schema = copy.deepcopy(STORY_CONCEPTS_RESPONSE_SCHEMA)
@@ -1870,7 +1987,8 @@ def run_concepts(
     anchor_schema["maxItems"] = min(3, len(photos))
     request_config = _generate_config(
         concept_response_schema,
-        CONCEPTS_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style),
+        CONCEPTS_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style)
+        + ("\n\n" + GPS_CONCEPTS_RULE if gps_places else ""),
         config.storyboard_max_output_tokens,
     )
     max_attempts = max(1, config.max_retries + 1)
@@ -2426,7 +2544,7 @@ def _validate_storyboard(
             used_photo_ids.add(photo_id)
             caption = scene.get("caption", "")
             duration = scene.get("duration_s", 4.0)
-            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 2.5 <= float(duration) <= 6.5:
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)) or not 2.5 <= float(duration) <= 7.5:
                 duration = 4.0
             uncertain = scene.get("uncertain", False)
             if not isinstance(uncertain, bool):
@@ -2722,6 +2840,8 @@ def _storyboard_visual_review_contents(
     min_scenes: int,
     max_scenes: int,
     style_examples: list[dict[str, Any]],
+    gps_places: dict[str, Any] | None = None,
+    story_style: str = DEFAULT_STORY_STYLE,
 ) -> list[Any]:
     try:
         from google.genai import types
@@ -2749,9 +2869,16 @@ def _storyboard_visual_review_contents(
     }
     if style_examples:
         context["style_examples"] = style_examples
+    if gps_places:
+        context["gps_places"] = gps_places
+    gps_guidance = (" " + GPS_STORYBOARD_RULES + " " + GPS_VISUAL_REVIEW_RULE + " " + _gps_style_dosing(story_style)) if gps_places else ""
+    caption_words = (
+        "4–8 słów, a w stylu documentary do 10–14 słów dla scen z miejscem lub ciekawostką (ok. 6–7 s)"
+        if story_style == "documentary" else "4–8 słów"
+    )
     instructions = (
         "Przejrzyj wszystkie miniatury i kandydatów po kolei. Wybieraj najmocniejsze, różnorodne ujęcia zgodne z jawnym "
-        "target_scene_range; pomijaj duplikaty i kadry bez wartości dla historii. Każdy caption photo ma mieć 4–8 słów, być konkretny "
+        "target_scene_range; pomijaj duplikaty i kadry bez wartości dla historii. Każdy caption photo ma mieć " + caption_words + ", być konkretny "
         "i tworzyć samodzielną, pełną myśl po polsku. Kieruj się widoczną treścią miniatury, bezpiecznymi metadanymi projektu i "
         "wyłącznie faktami podanymi przez użytkownika. Nie dopisuj niepotwierdzonych osób, nazw, relacji, własności, zamiarów, działań, "
         "powodów, pogody, emocji czy zdarzeń; nie przypisuj fotografującemu ani osobie przedmiotu lub czynności bez potwierdzenia. "
@@ -2769,7 +2896,7 @@ def _storyboard_visual_review_contents(
         "Akcent i brzmienie podpisów dopasuj do selected_concept.narrative_approach, tone, bieżącego beat z selected_concept.beats/"
         "story_plan oraz narrator_guidance/focus_person; nie etykietuj kadrów w oderwaniu od wątku. "
         "selected_concept, opisy beatów, anchor_aliases i story_plan wyznaczają tylko kąt, akcent i ton — nie są źródłem faktów/nazw "
-        "ani dowodem motywu w kadrze. Nazwy własne bierz wyłącznie z facts_md, answers_to_questions, bezpiecznego place_label lub "
+        "ani dowodem motywu w kadrze. Nazwy własne bierz wyłącznie z facts_md, answers_to_questions, bezpiecznego place_label, zweryfikowanego miejsca z gps_places (jeśli podano) lub "
         "czytelnego napisu na miniaturze (nigdy z krajobrazu); osoby/zdarzenia mogą wynikać z tych źródeł lub widocznej treści, bez "
         "niepotwierdzonych nazw i identyfikacji ludzi po wyglądzie. "
         "Dla twierdzeń wizualnych rozstrzyga miniatura: nie przypisuj kadrowi obiektu, pogody ani czynności, których nie pokazuje "
@@ -2803,7 +2930,7 @@ def _storyboard_visual_review_contents(
         "opis obrazu niewidoczny dla widza. W odpowiedzi zbierz ciszę wyłącznie w silent_aliases."
     )
     parts: list[Any] = [types.Part.from_text(text=(
-        instructions + "\nKontekst storyboardu (bez roboczych podpisów):\n"
+        instructions + gps_guidance + "\nKontekst storyboardu (bez roboczych podpisów):\n"
         + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     ))]
     for candidate in package.candidates:
@@ -2813,7 +2940,7 @@ def _storyboard_visual_review_contents(
             taken_at = "brak"
         else:
             taken_at = taken_at[:40]
-        place = _safe_place_label(metadata.get("place_label")) or "brak"
+        place = _safe_place_label(metadata.get("place_label")) or _gps_candidate_place(gps_places, candidate.photo_id) or "brak"
         beat_index = candidate.scene.get("beat_index")
         beat_text = str(beat_index) if isinstance(beat_index, int) and not isinstance(beat_index, bool) else "brak"
         label = f"[{candidate.alias}] data={taken_at} miejsce={place} beat={beat_text}"
@@ -3158,6 +3285,7 @@ def run_storyboard(
     execute: bool = False,
     force: bool = False,
     no_visual_review: bool = False,
+    location_context: Mapping[str, Any] | None = None,
     client: Any | None = None,
     sleep=time.sleep,
     stream: TextIO | None = None,
@@ -3172,6 +3300,7 @@ def run_storyboard(
     folder = _project_dir(slug, project_dir)
     _manifest, all_photos = _read_manifest(slug, folder)
     photos = _story_photo_pool(folder, all_photos, include_videos=include_videos)
+    gps_places = _gps_places_payload(location_context, photos)
     config = load_ai_config(config_path)
     facts = load_film_facts(facts_path)
     resolved_topic, resolved_tone = resolve_topic_tone(facts, topic, tone)
@@ -3418,6 +3547,8 @@ def run_storyboard(
         feedback=feedback_text or None,
         existing_storyboard=existing_storyboard,
         moments=moments,
+        gps_places=gps_places,
+        story_style=story_style,
         ordering_mode=ordering_mode,
         focus_person=focus_person,
         narrator_mode=narrator_mode,
@@ -3668,6 +3799,8 @@ def run_storyboard(
                         min_scenes=target_min_scenes,
                         max_scenes=target_max_scenes,
                         style_examples=style_examples,
+                        gps_places=gps_places,
+                        story_style=story_style,
                     )
                     visual_review_diagnostics["facts_truncated"] = facts_truncated
                     visual_review_diagnostics["answers_truncated"] = answers_truncated

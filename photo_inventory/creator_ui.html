@@ -993,7 +993,21 @@
       .render-test-item { display: grid; gap: 6px; }
       .render-test-video { width: 360px; max-width: 100%; }
       .scene-min-hint { display: block; }
-    </style>
+          .loc-control { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; font-size: 13px; }
+      .loc-control.hidden { display: none; }
+      .loc-control .loc-pin { font-size: 14px; }
+      .loc-control .loc-step, .loc-control .loc-edit-btn { padding: 2px 8px; min-height: 0; }
+      .loc-control .loc-rewrite { padding: 2px 10px; min-height: 0; }
+      .loc-control .loc-name-btn { max-width: 22em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--line, #d9d2c5); background: #fff; border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+      .loc-control .loc-name-btn.is-off { font-style: italic; color: var(--muted, #6b6558); }
+      .loc-control .loc-name-btn.hidden { display: none; }
+      .loc-control .loc-edit-input { min-width: 14em; max-width: 22em; padding: 3px 8px; }
+      .loc-control .loc-mark { color: #2e7d32; min-width: 1em; }
+      .loc-control .loc-alt { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
+      .loc-control .loc-alt[hidden] { display: none; }
+      .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
+      .loc-control .loc-msg:empty { display: none; }
+</style>
   </head>
   <body>
     <header>
@@ -1101,6 +1115,10 @@
               </div>
             </div>
           </div>
+          <div class="field" id="gpsPrivacyField">
+            <label class="video-option-label"><input id="useGpsLocations" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
+            <div class="muted">Wysyła wyłącznie współrzędne przystanków do OpenStreetMap / Google Maps. Zdjęcia nigdy nie opuszczają komputera.</div>
+          </div>
           <div class="grid">
             <div class="field">
               <label for="projectName">Nazwa projektu (na liście)</label
@@ -1201,11 +1219,14 @@
                 <option value="warm">Ciepły · serdeczny</option>
                 <option value="humorous">Z humorem · lekki dowcip</option>
                 <option value="adventurous">Przygodowy · dynamiczny</option>
-                <option value="documentary">Dokumentalny · rzeczowy</option>
+                <option value="documentary">Dokumentalny · reportaż</option>
               </select>
               <div class="help">
                 Ton opowiadania: ciepły, z humorem, przygodowy albo dokumentalny. Działa przy pomysłach, scenariuszu,
                 „Popraw przez AI” i przeglądzie zdjęć. Nie zmienia faktów, nazw ani dat z notatek.
+                Trzy style osobiste używają miejsc z GPS oszczędnie (nazwy rozdziałów, maks. 1–2 nawiązania na rozdział).
+                „Dokumentalny · reportaż” stawia na opowieść krajoznawczą: nazywa przystanki, podaje wysokości
+                i dodaje jedną pewną ciekawostkę tam, gdzie miejsce jest wyraźne.
               </div>
             </div>
             <div class="field hidden" id="focusWrap">
@@ -1344,6 +1365,16 @@
             </button>
           </div>
           <div class="status" id="createStatus"></div>
+          <div class="card loc-panel hidden" id="locationsPanel" style="box-shadow: none; margin-top: 12px">
+            <div class="row scan-summary-row">
+              <div class="muted" id="locationsSummary"></div>
+              <button class="btn secondary" id="locationsScanBtn" type="button">↻ Rozpoznaj / odśwież miejsca z GPS</button>
+            </div>
+            <div class="help" id="locationsKeyHint"></div>
+            <div class="help" id="locationsToggleHint"></div>
+            <div id="locationsWarnings"></div>
+            <div class="status" id="locationsStatus" aria-live="polite"></div>
+          </div>
         </section>
       </div>
       <section class="card hidden" id="workspace">
@@ -1636,6 +1667,18 @@
           <button class="btn ghost" id="clearElevenlabsKey" type="button">Usuń zapisany klucz ElevenLabs</button>
         </div>
         <div class="field">
+          <label for="googleMapsKey">Klucz Google Maps (Places API New)</label
+          ><input
+            id="googleMapsKey"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Wklej klucz, aby zapisać lub zmienić"
+          />
+          <div class="muted" id="googleMapsKeyStatus"></div>
+          <button class="btn ghost" id="clearGoogleMapsKey" type="button">Usuń zapisany klucz Google Maps</button>
+          <div class="help">Opcjonalny klucz Google Places API (New) — dokładniejsze nazwy atrakcji, hoteli i plaż z GPS. Bez klucza działa darmowy OpenStreetMap.</div>
+        </div>
+        <div class="field">
           <label for="elevenlabsModel">Model ElevenLabs</label>
           <select id="elevenlabsModel">
             <option value="eleven_v4_turbo">eleven_v4_turbo — oszczędny (2× więcej znaków)</option>
@@ -1785,6 +1828,7 @@
           class="hidden"
           style="display:block;max-width:100%;max-height:62vh;margin:12px auto;object-fit:contain"
         ></video>
+        <div class="loc-slot hidden" id="lightboxLocation" style="margin: 8px 0"></div>
         <div class="row">
           <button
             class="btn secondary hidden"
@@ -2624,6 +2668,7 @@
           music_volume: normalizeMusicVolume($("musicVolume").value),
           ...((allPhotos.some((media) => media.media_type === "video") || aiVideoOptionTouched) ? { ai_include_videos: $("aiIncludeVideos").checked } : {}),
           narration_mode: $("narrationMode").value,
+          use_gps_locations: $("useGpsLocations").checked,
           voice_id: $("voiceId").value,
           voice_speed: $("voiceSpeed").value,
         };
@@ -2651,6 +2696,8 @@
         $("renderIncludeCredits").checked = s.include_credits !== false;
         $("renderIncludeOutro").checked = s.include_outro !== false;
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
+        $("useGpsLocations").checked = s.use_gps_locations !== false;
+        loadLocationsPanel().catch(() => {});
         $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
         aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
@@ -2694,6 +2741,7 @@
         updateCustomScenes();
       }
       async function openProject(id) {
+        locationErrors.clear(); // errors belong to the project that produced them
         if (project?.project_id && project.project_id !== id) clearProjectDraft(project.project_id);
         clearTransientMessages();
         resetTransientProjectUi();
@@ -2703,6 +2751,7 @@
             null,
             "GET",
           );
+          setProjectRoute(id);
           const mediaList = await api(`/api/project/${encodeURIComponent(id)}/photos`, null, "GET");
           allPhotos = mediaList.photos || [];
           $("feedbackText").value = restoreDraft("feedback");
@@ -3189,6 +3238,7 @@
             changes,
           );
           project.state = saved.state;
+          loadLocationsPanel().catch(() => {});
           project.title = saved.state.project_name || project.title;
           $("projectHeading").textContent = project.title;
           $("createStatus").textContent =
@@ -3254,6 +3304,7 @@
             state,
             busy: true,
           };
+          setProjectRoute(r.project_id);
           $("landing").classList.add("hidden");
           $("workspace").classList.remove("hidden");
           $("projectHeading").textContent = state.project_name;
@@ -3329,6 +3380,8 @@
           } while (job.status !== "done" && job.status !== "error");
           if (job.status === "error") throw new Error(job.error || job.message || "Nie udało się odświeżyć folderu.");
           await refreshProject();
+          await loadLocationsPanel().catch(() => {});
+          if (job.result?.locations?.status === "error") toast(job.result.locations.message);
           if (typeof onRefreshed === "function") await onRefreshed();
           else if (!$("photoPicker").classList.contains("hidden") && typeof refreshPhotoPickerAfterRescan === "function") {
             await refreshPhotoPickerAfterRescan();
@@ -3661,27 +3714,41 @@
           title: $("storyboardTitle").value.trim(),
         });
 
+      // Effective on-screen time of one scene, as render.py computes it: a captioned photo in subtitles mode is never
+      // shorter than its reading time; voiceover mode, title cards and clips keep duration_s (voiceover clips are
+      // only known at render time, so they are not estimated here).
+      function sceneEffectiveSeconds(scene, subtitleMode) {
+        const base = Number(scene.duration_s) || 0;
+        const isPhoto = (scene.scene_type || "photo") === "photo";
+        if (!isPhoto || !subtitleMode || !String(scene.caption || "").trim()) return base;
+        return Math.max(base, Number(scene.min_reading_s) || 0);
+      }
+      // Predicted length of the finished film: the sum of effective scene times plus the opening, end and
+      // credits overhead. render.py adds the scene durations as they are (crossfades do not shorten the total),
+      // so no per-scene subtraction is made here.
+      function estimateFilmSeconds(scenes, subtitleMode, includeCredits) {
+        let total = 0;
+        for (const scene of scenes) {
+          const isTitleCard = scene.scene_type === "title_card";
+          total += sceneEffectiveSeconds(scene, subtitleMode) || (isTitleCard ? 2.5 : 0);
+        }
+        return total + (includeCredits ? 29 : 5);
+      }
       function refreshFilmSummary() {
         const scenes = project?.storyboard?.scenes || [];
-        let total = 0;
         let titleCards = 0;
         let videoCount = 0;
         renderRenderTests(project?.render_tests || []);
         for (const scene of scenes) {
-          const isTitleCard = scene.scene_type === "title_card";
-          const isVideo = scene.scene_type === "video";
-          if (isTitleCard) titleCards += 1;
-          if (isVideo) videoCount += 1;
-          // min_reading_s is always reported for captioned photos; it only lengthens scenes in subtitle mode.
-          const subtitleMode = $("narrationMode").value !== "voiceover";
-          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, subtitleMode ? Number(scene.min_reading_s) || 0 : 0);
-          total += sceneSeconds || (isTitleCard ? 2.5 : 0);
+          if (scene.scene_type === "title_card") titleCards += 1;
+          if (scene.scene_type === "video") videoCount += 1;
         }
         const count = scenes.length;
         const sceneLabel = polishCount(count, "scena", "sceny", "scen");
         const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
         const videoLabel = polishCount(videoCount, "klip wideo", "klipy wideo", "klipów wideo");
-        const estimated = total + (project?.state?.include_credits ? 29 : 5) - count;
+        const subtitleMode = $("narrationMode").value !== "voiceover";
+        const estimated = estimateFilmSeconds(scenes, subtitleMode, !!project?.state?.include_credits);
         $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         $("filmDuration").textContent = fmt(estimated);
         refreshMinReadingHints();
@@ -4032,6 +4099,7 @@
         return section;
       }
       function renderEditor(storyboard) {
+        locationErrors.clear(); // a message from the previous storyboard must not stick to a scene with the same file
         if (!storyboard?.scenes) return;
         if (step2Mode === "editor") $("editor").classList.remove("hidden");
         $("storyboardTitle").value = storyboard.title || project.state.title || "";
@@ -4050,7 +4118,7 @@
             videoCount += 1;
             if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
           }
-          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, Number(scene.min_reading_s) || 0);
+          const sceneSeconds = sceneEffectiveSeconds(scene, $("narrationMode").value !== "voiceover");
           total += sceneSeconds || (isTitleCard ? 2.5 : 0);
           const card = document.createElement("article");
           card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "") + (isVideo ? " video-scene-card" : "");
@@ -4291,6 +4359,10 @@
             minHint.textContent = `Przy napisach min. ${Number(scene.min_reading_s).toFixed(1).replace(".", ",")} s (auto)`;
           }
           body.append(title, label);
+          if (!isTitleCard && !isVideo) {
+            const locationControl = buildLocationControl(media.relative_path, i, () => caption.value);
+            if (locationControl) body.append(locationControl);
+          }
           if (!isTitleCard && !isVideo && project?.state?.landscape_fit === "fill" && scene.crop_eligible === true) {
             const preserveLabel = document.createElement("label");
             preserveLabel.className = "preserve-frame-control";
@@ -4308,6 +4380,7 @@
           $("scenes").append(card);
           buttons.forEach(([text, action]) => actions.append(makeSceneAction(text, action, i, scene)));
         });
+        locationsRenderedSig = locationsSignature(storyboard.scenes);
         refreshFilmSummary();
       }
       function makeSceneAction(text, action, index, scene = null) {
@@ -4408,6 +4481,7 @@
           allow_duplicate: allowUsed,
         });
         if (!result) return;
+        await loadLocationsPanel().catch(() => {});
         if (keepPanel) await showAlternatives(index, photo.photo_id, false, clipEndS);
         const newCard = $("scenes").querySelector(
           `[data-scene-index="${index}"]`,
@@ -5201,6 +5275,9 @@
         };
       }
       function closePhotoLightbox() {
+        flushAllLocations();
+        $("lightboxLocation").replaceChildren();
+        $("lightboxLocation").classList.add("hidden");
         clearTransientMessages();
         const lightboxVideo = $("lightboxVideo");
         if (document.pictureInPictureElement === lightboxVideo) document.exitPictureInPicture().catch(() => {});
@@ -5267,6 +5344,18 @@
           $("lightboxImage").classList.remove("hidden");
           $("lightboxImage").src = mediaUrl;
         }
+        const locationSlot = $("lightboxLocation");
+        locationSlot.replaceChildren();
+        const locationSceneIndex = actions?.sceneIndex;
+        if (Number.isInteger(locationSceneIndex) && media.media_type !== "video") {
+          const lightboxControl = buildLocationControl(
+            media.relative_path,
+            locationSceneIndex,
+            () => project?.storyboard?.scenes?.[locationSceneIndex]?.caption || "",
+          );
+          if (lightboxControl) locationSlot.append(lightboxControl);
+        }
+        locationSlot.classList.toggle("hidden", !locationSlot.firstChild);
         const cropScene = actions?.cropScene;
         const cropPreview = $("cropModalPreview");
         const cropControl = $("cropModalControl");
@@ -5889,6 +5978,7 @@
         if (event.target === $("mergePreviewModal")) closeMergePreview();
       });
       $("homeBtn").onclick = async () => {
+        setProjectRoute(null);
         clearTransientMessages();
         clearProjectDraft(project?.project_id);
         project = null;
@@ -5954,6 +6044,7 @@
           $("ttsModel").value = s.tts_model || "gemini-2.5-flash-preview-tts";
           $("googleTtsKeyStatus").textContent = cloudKeyStatusText(s.google_cloud_key, "Google Cloud");
           $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(s.elevenlabs_key, "ElevenLabs");
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(s.google_maps_key);
           $("elevenlabsModel").value = s.elevenlabs_model || "eleven_v4_turbo";
           populateTtsModelChoices($("ttsModel").value);
           $("ttsRequestsPerMinute").value = String(s.tts_max_requests_per_minute ?? 9);
@@ -6001,6 +6092,15 @@
       };
       $("clearGoogleTtsKey").onclick = () => clearCloudKey("google_cloud", "googleTtsKeyStatus", "Google Cloud");
       $("clearElevenlabsKey").onclick = () => clearCloudKey("elevenlabs", "elevenlabsKeyStatus", "ElevenLabs");
+      $("clearGoogleMapsKey").onclick = async () => {
+        try {
+          const s = await api("/api/settings", { clear_provider_key: "google_maps" });
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(s.google_maps_key);
+          toast("Zapisany klucz Google Maps usunięty");
+        } catch (e) {
+          toast(e.message);
+        }
+      };
       $("fetchModels").onclick = async () => {
         try {
           const keepMain = $("mainModel").value,
@@ -6038,12 +6138,15 @@
             tts_max_requests_per_minute: ttsRpm,
             google_cloud_api_key: $("googleTtsKey").value,
             elevenlabs_api_key: $("elevenlabsKey").value,
+            google_maps_api_key: $("googleMapsKey").value,
             elevenlabs_model: $("elevenlabsModel").value,
             use_folder_tags: $("useFolderTags").checked,
           });
           $("apiKey").value = "";
           $("googleTtsKey").value = "";
           $("elevenlabsKey").value = "";
+          $("googleMapsKey").value = "";
+          $("googleMapsKeyStatus").textContent = mapsKeyStatusText(r.google_maps_key);
           $("googleTtsKeyStatus").textContent = cloudKeyStatusText(r.google_cloud_key, "Google Cloud");
           $("elevenlabsKeyStatus").textContent = cloudKeyStatusText(r.elevenlabs_key, "ElevenLabs");
           $("keyStatus").textContent = r.key.masked
@@ -6055,9 +6158,394 @@
           $("settingsStatus").textContent = e.message;
         }
       };
+      // --- Miejsca z GPS -----------------------------------------------------------------
+      // Krok 1 pokazuje tylko podsumowanie. Karta sceny i powiększenie mają selektor miejsca
+      // (per plik). Stan pochodzi z GET /locations (items), zmiany wysyłane są przez PATCH.
+      const LOC_PROVIDER_LABELS = { "google+osm": "Google + OSM", google: "Google Places", osm: "OpenStreetMap", cache: "Cache" };
+      const LOC_SAVE_DELAY_MS = 350;
+      const LOC_SAVED_FLASH_MS = 1500;
+      let locationsContext = { use_gps_locations: true, google_maps_key: { set: false } };
+      let locationItems = new Map(); // relative_path -> server state (only files with GPS)
+      let locationsRenderedSig = "";
+      let locationPending = new Map(); // relative_path -> { body, timer } (not yet sent)
+      let locationQueue = Promise.resolve(); // PATCH requests go one after another
+      let locationSavedAt = new Map();
+      let locationErrors = new Map();
+      let locationRewriteBusy = false;
+      function locElement(tag, className = "", text = undefined) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined) node.textContent = text;
+        return node;
+      }
+      function locationStamp(iso) {
+        // "YYYY-MM-DDTHH:MM" is local time as the scanner writes it: read the digits, no Date() (no shift).
+        const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(typeof iso === "string" ? iso : "");
+        return match ? `${match[3]}.${match[2]} ${match[4]}:${match[5]}` : "bez czasu";
+      }
+      function locationsUrl(suffix = "") {
+        return `/api/projects/${encodeURIComponent(project.project_id)}/locations${suffix}`;
+      }
+      function setLocationsStatus(text) {
+        $("locationsStatus").textContent = text || "";
+      }
+      function locationsGpsOn() {
+        return locationsContext.use_gps_locations !== false;
+      }
+      function cleanLocationLabel(text) {
+        return String(text ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+      }
+      async function loadLocationsPanel() {
+        if (!project || !project.project_id) return;
+        const data = await api(locationsUrl(), null, "GET");
+        locationsContext = { use_gps_locations: data.use_gps_locations !== false, google_maps_key: data.google_maps_key || { set: false } };
+        locationItems = new Map((Array.isArray(data.items) ? data.items : []).map((entry) => [entry.item, entry]));
+        $("locationsPanel").classList.remove("hidden");
+        renderLocationsPanel(data.locations);
+        if (project.storyboard && locationsSignature(project.storyboard.scenes) !== locationsRenderedSig) {
+          renderEditor(project.storyboard);
+        } else {
+          refreshLocationControls();
+        }
+      }
+      function renderLocationsPanel(doc) {
+        const stops = doc && Array.isArray(doc.stops) ? doc.stops : [];
+        const transit = doc && Array.isArray(doc.in_transit) ? doc.in_transit : [];
+        const withoutGps = doc && Array.isArray(doc.items_without_gps) ? doc.items_without_gps.length : 0;
+        const provider = doc ? LOC_PROVIDER_LABELS[doc.provider_summary] || "" : "";
+        const first = stops[0];
+        const last = stops[stops.length - 1];
+        const range = first ? ` · ${locationStamp(first.start_time)} – ${locationStamp(last.end_time || last.start_time)}` : "";
+        $("locationsSummary").textContent = doc
+          ? `Miejsca z GPS: ${stops.length} przystanków · ${locationItems.size} plików z GPS`
+            + (transit.length ? ` · w trasie: ${transit.length}` : "")
+            + (withoutGps ? ` · bez GPS: ${withoutGps}` : "")
+            + (provider ? ` · źródło: ${provider}` : "") + range
+          : "Miejsca z GPS: nie rozpoznano jeszcze.";
+        $("locationsKeyHint").textContent = locationsContext.google_maps_key.set
+          ? "Nazwy z Google Places (klucz w ⚙ Ustawieniach)."
+          : "Bez klucza Google używany jest OpenStreetMap (klucz w ⚙ Ustawieniach daje dokładniejsze nazwy).";
+        $("locationsToggleHint").textContent = locationsGpsOn()
+          ? ""
+          : "Rozpoznawanie GPS jest wyłączone w kroku 1. Zapisane dane zostały zachowane.";
+        const warnings = doc && Array.isArray(doc.warnings) ? doc.warnings : [];
+        const lines = warnings.slice(0, 3).map((text) => locElement("div", "help", "⚠ " + text));
+        if (warnings.length > 3) lines.push(locElement("div", "help", `⚠ i jeszcze ${warnings.length - 3} uwag.`));
+        $("locationsWarnings").replaceChildren(...lines);
+      }
+      function locationsSignature(scenes = []) {
+        // Which cards show a selector. A change here means the editor must be redrawn once.
+        if (!locationsGpsOn()) return "off";
+        return (scenes || []).map((scene) => {
+          if ((scene.scene_type || "photo") !== "photo") return "";
+          const name = allPhotos.find((photo) => photo.photo_id === scene.photo_id)?.relative_path;
+          return name && locationItems.get(name)?.has_gps ? name : "";
+        }).join("|");
+      }
+      // Effective state for display: the server state with any unsent choice applied on top.
+      function effectiveLocation(item) {
+        const info = locationItems.get(item);
+        if (!info || !info.has_gps) return null;
+        const pending = locationPending.get(item)?.body || {};
+        const disabled = "disabled" in pending ? pending.disabled === true : info.disabled === true;
+        const custom = "custom_label" in pending ? pending.custom_label : info.custom_label;
+        const active = disabled ? "" : (custom || info.place_label || info.region || "");
+        return { info, disabled, active, custom: custom || "" };
+      }
+      // Cycle order is stable: the candidates in the order the scanner gave them, then a custom name
+      // that is not among them (kept even while the file is "Brak"), then "Brak" (wraps around).
+      // The counter (n/N) is the position in this list.
+      function locationOptions(item) {
+        const view = effectiveLocation(item);
+        if (!view) return null;
+        const names = [];
+        for (const candidate of view.info.candidates || []) {
+          if (candidate && !names.includes(candidate)) names.push(candidate);
+        }
+        if (view.custom && !names.includes(view.custom)) names.push(view.custom);
+        if (view.active && !names.includes(view.active)) names.push(view.active);
+        const options = names.map((label) => ({ label, off: false }));
+        options.push({ label: "Brak", off: true });
+        const index = view.disabled || !view.active ? options.length - 1 : names.indexOf(view.active);
+        return { options, index, view };
+      }
+      function buildLocationControl(item, sceneIndex, getCaption) {
+        if (!item || !locationsGpsOn() || !locationItems.get(item)?.has_gps) return null;
+        const wrap = locElement("div", "loc-control");
+        wrap.dataset.item = item;
+        wrap.dataset.sceneIndex = String(sceneIndex);
+        wrap.setAttribute("role", "group");
+        wrap.setAttribute("aria-label", "Miejsce z GPS dla tego zdjęcia");
+        const pin = locElement("span", "loc-pin", "📍");
+        const prev = locElement("button", "btn secondary loc-step", "◀");
+        prev.type = "button";
+        prev.setAttribute("aria-label", "Poprzednie miejsce");
+        const name = locElement("button", "loc-name-btn");
+        name.type = "button";
+        name.title = "Kliknij, aby przełączyć na następne miejsce";
+        const next = locElement("button", "btn secondary loc-step", "▶");
+        next.type = "button";
+        next.setAttribute("aria-label", "Następne miejsce");
+        const edit = locElement("button", "btn secondary loc-edit-btn", "✎");
+        edit.type = "button";
+        edit.title = "Wpisz własną nazwę miejsca";
+        edit.setAttribute("aria-label", "Wpisz własną nazwę miejsca");
+        const rewrite = locElement("button", "btn secondary loc-rewrite", "↻ Dostosuj opis");
+        rewrite.type = "button";
+        rewrite.title = "Przepisz opis tej sceny z nazwą miejsca (albo bez niej, gdy Brak)";
+        const altitude = locElement("span", "loc-alt");
+        altitude.hidden = true;
+        const mark = locElement("span", "loc-mark");
+        const msg = locElement("span", "loc-msg");
+        msg.setAttribute("role", "status");
+        wrap.append(pin, prev, name, next, altitude, edit, rewrite, mark, msg);
+        const step = (delta) => {
+          const data = locationOptions(item);
+          if (!data || data.options.length < 2) return;
+          const count = data.options.length;
+          chooseLocationOption(item, data.options[(data.index + delta + count) % count]);
+        };
+        prev.onclick = () => step(-1);
+        next.onclick = () => step(1);
+        name.onclick = () => step(1);
+        wrap.addEventListener("keydown", (event) => {
+          if (event.target.tagName === "INPUT") return; // the inline name editor handles its own keys
+          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+            event.preventDefault();
+            event.stopPropagation();
+            step(event.key === "ArrowLeft" ? -1 : 1);
+          }
+        });
+        edit.onclick = () => startLocationEdit(wrap);
+        rewrite.onclick = () => rewriteSceneLocation(wrap);
+        wrap._getCaption = getCaption;
+        wrap._paint = () => paintLocationControl(wrap);
+        paintLocationControl(wrap);
+        return wrap;
+      }
+      function paintLocationControl(wrap) {
+        const item = wrap.dataset.item;
+        const data = locationOptions(item);
+        if (!data) {
+          wrap.classList.add("hidden");
+          return;
+        }
+        wrap.classList.remove("hidden");
+        const current = data.options[data.index];
+        const count = data.options.length;
+        const pending = locationPending.has(item);
+        const name = wrap.querySelector(".loc-name-btn");
+        if (!wrap.querySelector(".loc-edit-input")) {
+          name.classList.remove("hidden");
+          name.textContent = `${current.off ? "Brak" : current.label} (${data.index + 1}/${count})`;
+        }
+        name.classList.toggle("is-off", current.off);
+        // Height badge only from 250 m; the scanner already drops lower values (altitude_m is null there).
+        const altitude = data.view.info.altitude_m;
+        const badge = wrap.querySelector(".loc-alt");
+        badge.hidden = !(typeof altitude === "number" && altitude >= 250);
+        badge.textContent = badge.hidden ? "" : `${Math.round(altitude)} m n.p.m.`;
+        wrap.classList.toggle("is-off", data.view.disabled);
+        wrap.querySelectorAll(".loc-step").forEach((button) => { button.disabled = count < 2; });
+        const mark = wrap.querySelector(".loc-mark");
+        mark.textContent = pending ? "…" : (Date.now() < (locationSavedAt.get(item) || 0) ? "✓" : "");
+        mark.title = pending ? "Zapisywanie…" : "Zapisano";
+        wrap.querySelector(".loc-msg").textContent = locationErrors.get(item) || "";
+        wrap.querySelector(".loc-rewrite").disabled = locationRewriteBusy;
+      }
+      function refreshLocationControls() {
+        document.querySelectorAll(".loc-control").forEach((wrap) => wrap._paint?.());
+      }
+      function chooseLocationOption(item, option) {
+        const info = locationItems.get(item);
+        if (!info) return;
+        const changes = option.off
+          ? { disabled: true }
+          : { disabled: false, custom_label: option.label === info.place_label ? "" : option.label };
+        queueLocationChange(item, changes);
+      }
+      function queueLocationChange(item, changes, { immediate = false } = {}) {
+        const entry = locationPending.get(item) || { body: {}, timer: null };
+        Object.assign(entry.body, changes);
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        locationPending.set(item, entry);
+        if (immediate) return flushLocation(item);
+        entry.timer = setTimeout(() => flushLocation(item), LOC_SAVE_DELAY_MS);
+        locationErrors.delete(item);
+        refreshLocationControls();
+        return locationQueue;
+      }
+      function flushLocation(item) {
+        const entry = locationPending.get(item);
+        if (entry) {
+          clearTimeout(entry.timer);
+          locationPending.delete(item);
+          const body = { item, ...entry.body };
+          locationQueue = locationQueue.then(() => sendLocationChange(item, body));
+        }
+        refreshLocationControls();
+        return locationQueue;
+      }
+      function flushAllLocations() {
+        [...locationPending.keys()].forEach((item) => flushLocation(item));
+      }
+      async function sendLocationChange(item, body) {
+        try {
+          const response = await api(locationsUrl(), body, "PATCH");
+          if (response.item) locationItems.set(item, response.item);
+          locationErrors.delete(item);
+          locationSavedAt.set(item, Date.now());
+          setTimeout(refreshLocationControls, LOC_SAVED_FLASH_MS + 50);
+          renderLocationsPanel(response.locations);
+          setLocationsStatus("");
+          refreshLocationControls();
+        } catch (error) {
+          // Revert to what the server really has; an unsent newer choice for this file goes too.
+          locationPending.delete(item);
+          locationErrors.set(item, error.message || "Nie udało się zapisać miejsca. Przywrócono poprzedni wybór.");
+          await loadLocationsPanel().catch(() => {});
+        }
+      }
+      function startLocationEdit(wrap) {
+        if (wrap.querySelector(".loc-edit-input")) return;
+        const item = wrap.dataset.item;
+        const view = effectiveLocation(item);
+        if (!view) return;
+        const initial = view.active || view.info.place_label || view.info.region || "";
+        const name = wrap.querySelector(".loc-name-btn");
+        const input = locElement("input", "loc-edit-input");
+        input.type = "text";
+        input.maxLength = 120;
+        input.value = initial;
+        input.placeholder = "Nazwa miejsca";
+        input.setAttribute("aria-label", "Własna nazwa miejsca");
+        name.classList.add("hidden");
+        name.after(input);
+        input.focus();
+        input.select();
+        let finished = false;
+        const finish = (save) => {
+          if (finished) return;
+          finished = true;
+          const value = cleanLocationLabel(input.value);
+          input.remove();
+          name.classList.remove("hidden");
+          if (save && value !== initial) {
+            const info = locationItems.get(item);
+            queueLocationChange(item, { disabled: false, custom_label: value === info.place_label ? "" : value }, { immediate: true });
+          } else {
+            refreshLocationControls();
+          }
+        };
+        input.onkeydown = (event) => {
+          event.stopPropagation();
+          if (event.key === "Enter") {
+            event.preventDefault();
+            finish(true);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            finish(false);
+          }
+        };
+        input.onblur = () => finish(true);
+      }
+      async function waitForSceneEdit() {
+        for (let i = 0; i < 100 && sceneEditInFlight; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      async function rewriteSceneLocation(wrap) {
+        if (locationRewriteBusy) return;
+        const item = wrap.dataset.item;
+        const sceneIndex = Number(wrap.dataset.sceneIndex);
+        locationRewriteBusy = true;
+        locationErrors.delete(item);
+        refreshLocationControls();
+        try {
+          await waitForSceneEdit(); // a caption saved on blur must land before the rewrite reads it
+          await flushLocation(item);
+          const view = effectiveLocation(item);
+          if (!view) throw new Error("Brak danych GPS dla tego zdjęcia.");
+          const caption = typeof wrap._getCaption === "function" ? wrap._getCaption() : "";
+          const response = await api(
+            `/api/projects/${encodeURIComponent(project.project_id)}/scenes/${sceneIndex}/rewrite-location`,
+            {
+              item,
+              place_label: view.disabled ? "" : view.active,
+              disabled: view.disabled,
+              caption: caption || "",
+              category: view.info.category || "",
+              region: view.info.region || "",
+              altitude_m: view.info.altitude_m ?? null,
+            },
+          );
+          if (response.item) locationItems.set(item, response.item);
+          project.storyboard = response.storyboard;
+          renderEditor(project.storyboard);
+          toast("Opis sceny został przepisany.");
+        } catch (error) {
+          locationErrors.set(item, error.message || "Nie udało się przepisać opisu.");
+          await loadLocationsPanel().catch(() => {});
+        } finally {
+          locationRewriteBusy = false;
+          refreshLocationControls();
+        }
+      }
+      $("locationsScanBtn").onclick = async () => {
+        if (!project || $("locationsScanBtn").disabled) return;
+        const button = $("locationsScanBtn");
+        button.disabled = true;
+        try {
+          const started = await api(locationsUrl("/scan"), {});
+          if (started.skipped) {
+            setLocationsStatus(started.message);
+            button.disabled = false;
+            return;
+          }
+          project.busy = true;
+          project.busy_message = "Rozpoznaję miejsca z GPS…";
+          syncActions();
+          setLocationsStatus("Rozpoznaję miejsca z GPS… przystanki są zapisywane po kolei, więc dla większej liczby miejsc może to potrwać chwilę.");
+          pollJob(started.job_id, async (job) => {
+            if (job.status !== "done" && job.status !== "error") {
+              setLocationsStatus(job.message || "Rozpoznaję miejsca z GPS…");
+              return;
+            }
+            const result = job.result || {};
+            const message = job.status === "error" ? job.message : (result.message || job.message || "Gotowe.");
+            setLocationsStatus(message);
+            if (result.status === "error") toast(result.message);
+            project.busy = false;
+            project.busy_message = "";
+            syncActions();
+            button.disabled = false;
+            await loadLocationsPanel().catch(() => {});
+          }, { unlockProjectOnFailure: true });
+        } catch (e) {
+          button.disabled = false;
+          setLocationsStatus(e.message || "Nie udało się uruchomić rozpoznawania GPS.");
+        }
+      };
+      // --- Adres w URL: F5 wraca do tego samego projektu -----------------------------------
+      function setProjectRoute(id) {
+        const target = id ? `#project=${encodeURIComponent(id)}` : "";
+        if (location.hash !== target) history.replaceState(null, "", location.pathname + location.search + target);
+      }
+      function routedProjectId() {
+        const match = /^#project=(.+)$/.exec(location.hash);
+        return match ? decodeURIComponent(match[1]) : "";
+      }
       $("landing").classList.remove("hidden");
       creatorDefaultsReady = loadCreatorDefaults();
-      refreshProjects().catch(humanError);
+      refreshProjects()
+        .catch(humanError)
+        .then(async () => {
+          const id = routedProjectId();
+          if (!id) return;
+          await openProject(id);
+          if (!project?.project_id) setProjectRoute(null);
+        });
     </script>
   </body>
 </html>
