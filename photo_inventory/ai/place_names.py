@@ -6,8 +6,10 @@ caller and never include the API key; a failed batch simply leaves the names unt
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Callable, Sequence
 
+from . import usage_log
 from .client import create_client
 
 NAME_BATCH_MAX = 20
@@ -42,10 +44,17 @@ def translate_place_names(names: Sequence[str], *, client: Any, model: str) -> l
         "temperature": NAME_TEMPERATURE,
         "thinking_config": {"thinking_budget": 0},
     }
+    label = f"place_names_translate ({len(items)} nazw)"
+    started = time.monotonic()
     try:
         response = client.models.generate_content(model=model, contents=prompt, config=config)
+    except Exception:  # network, quota: the names stay untranslated (and hidden)
+        usage_log.record_call(label, model, time.monotonic() - started, None, failed=True)
+        return [""] * len(items)
+    usage_log.record_call(label, model, time.monotonic() - started, response)
+    try:
         data = json.loads(getattr(response, "text", None) or "{}")
-    except Exception:  # network, quota, bad JSON: the names stay untranslated (and hidden)
+    except Exception:  # bad JSON: the names stay untranslated (and hidden)
         return [""] * len(items)
     answers = data.get("names") if isinstance(data, dict) else None
     if not isinstance(answers, list):

@@ -13,9 +13,11 @@ from photo_inventory import locations as L
 from photo_inventory.ai import place_facts as PF
 from photo_inventory.ai import pipeline as P
 from photo_inventory.ai import place_names as PN
+from photo_inventory.ai import usage_log
 from tests.test_locations_web import GpsWebBase
 
 NOW = datetime(2026, 12, 19, tzinfo=timezone.utc)
+usage_log.set_sink(lambda line: None)  # keep unit-test output clean; the console line is tested separately
 ARABIC_GROVE = "عين حشير وأشجار التبلدي"
 ARABIC_OMAN = "عين حشير"
 
@@ -420,6 +422,54 @@ class SearchEndpointTests(GpsWebBase):
         self.app.update_project_locations(self.slug, {"item": "day/a1.jpg", "custom_label": "Inne miejsce"})
         info = {i["item"]: i for i in self.app.locations_document(self.slug)["items"]}["day/a1.jpg"]
         self.assertIsNone(info["selected_fact_id"])
+
+
+    def test_switching_candidates_keeps_or_hides_the_facts_of_the_place_on_screen(self):
+        self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": False})  # fills the cache
+        away = self.app.update_project_locations(self.slug, {"item": "day/a1.jpg", "custom_label": "Inne miejsce"})
+        self.assertEqual(away["item"]["facts"], [])  # a place without a cache entry shows no source link
+        self.assertEqual(away["item"]["fact_status"], "")
+        back = self.app.update_project_locations(self.slug, {"item": "day/a1.jpg", "custom_label": ""})
+        self.assertEqual(back["item"]["fact_status"], "ok")  # the save answer carries the cached facts again
+        self.assertEqual(back["item"]["facts"][0]["domains"], ["example.org"])
+        self.assertTrue(back["item"]["is_commercial"])
+        self.assertEqual(len(self.calls), 1)  # switching never calls the API
+
+    def test_cache_hit_answers_without_loading_the_key_config_or_sdk(self):
+        self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": False})
+        calls_before = len(self.calls)
+        with patch("photo_inventory.creator_web.load_api_key", side_effect=AssertionError("no key lookup")), \
+                patch("photo_inventory.ai.client.create_client", side_effect=AssertionError("no SDK client")), \
+                patch("photo_inventory.ai.config.load_ai_config", side_effect=AssertionError("no config")):
+            result = self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": False})
+        self.assertTrue(result["from_cache"])
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["facts"][0]["id"], "f1")
+        self.assertEqual(len(self.calls), calls_before)
+
+    def test_force_searches_again_and_says_so(self):
+        self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": False})
+        result = self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": True})
+        self.assertFalse(result["from_cache"])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_brak_entry_is_answered_from_cache_too(self):
+        from photo_inventory.ai import place_facts as PF
+        cache = PF.PlaceFactsCache(self.app._place_facts_path())
+        place = PF.place_for_info(self.app_info(), 23.2, 58.6)
+        cache.put(PF.fact_key(place), {"status": "brak", "facts": [], "fact": "", "sources": [],
+                                       "fetched_at": "2026-12-19", "model": "m"})
+        cache.save()
+        with patch("photo_inventory.creator_web.load_api_key", side_effect=AssertionError("no key lookup")):
+            result = self.app.search_location_facts(self.slug, {"photo_id": self.photo_id, "force": False})
+        self.assertEqual(result["status"], "brak")
+        self.assertTrue(result["from_cache"])
+        self.assertEqual(len(self.calls), 0)
+
+    def app_info(self):
+        from photo_inventory.locations import resolve_item_location
+
+        return resolve_item_location(self.doc, "day/a1.jpg")
 
 
 if __name__ == "__main__":

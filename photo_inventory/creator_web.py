@@ -2172,7 +2172,7 @@ class CreatorApp:
             scenes[index] = scene
             saved = self.save_storyboard(slug, {**storyboard, "scenes": scenes})
             decorated = self._summary(slug, folder).get("storyboard") or saved
-            return {"storyboard": decorated, "caption": new_caption, "item": info}
+            return {"storyboard": decorated, "caption": new_caption, "item": self._location_item_view(document, name)}
 
     # --- GPS place names (Część 2): settings key, privacy switch, scan, edits --------
 
@@ -2352,41 +2352,50 @@ class CreatorApp:
             "items": self._location_items(document),
         }
 
-    def _location_items(self, document: Any) -> list[dict[str, Any]]:
-        """Per file: the place as resolved, plus its cached facts (no network): facts, fact_status, selected_fact_id,
-        is_commercial. The facts are the verified cache entries of the active place."""
+    def _facts_by_file(self, document: Any) -> dict[str, dict[str, Any]]:
+        """File name -> {"place", "entry"} from the local cache only (no network, no SDK)."""
         from .ai import place_facts
 
         try:
-            found = place_facts.document_fact_entries(document, place_facts.PlaceFactsCache(self._place_facts_path()))
+            return place_facts.document_fact_entries(document, place_facts.PlaceFactsCache(self._place_facts_path()))
         except Exception:
-            found = {}
-        items: list[dict[str, Any]] = []
-        for name in _locations.gps_item_names(document):
-            info = _locations.resolve_item_location(document, name)
-            facts_entry = found.get(name)
-            entry = facts_entry["entry"] if facts_entry else None
-            if entry is not None and entry.get("status") == "ok":
-                info["facts"] = place_facts.facts_view(entry)
-                info["fact"] = str(entry.get("fact") or "")
-                info["fact_sources"] = [domain for fact in info["facts"][:1] for domain in fact["domains"]]
-            else:
-                info["facts"] = []
-            info["fact_status"] = str(entry.get("status") or "") if entry is not None else ""
-            info["is_commercial"] = bool(facts_entry and place_facts.is_commercial_place(facts_entry["place"]))
-            items.append(info)
-        return items
+            return {}
+
+    def _location_item_view(self, document: Any, name: str, found: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """One file as the UI needs it: the resolved place plus its cached facts. The same shape from every
+        endpoint (/locations, a saved change, a rewrite), so the card never loses its ℹ Źródła link."""
+        from .ai import place_facts
+
+        if found is None:
+            found = self._facts_by_file(document)
+        info = _locations.resolve_item_location(document, name)
+        facts_entry = found.get(name)
+        entry = facts_entry["entry"] if facts_entry else None
+        if entry is not None and entry.get("status") == "ok":
+            info["facts"] = place_facts.facts_view(entry)
+            info["fact"] = str(entry.get("fact") or "")
+            info["fact_sources"] = [domain for fact in info["facts"][:1] for domain in fact["domains"]]
+        else:
+            info["facts"] = []  # no verified fact: no fact keys at all (the legacy contract)
+        info["fact_status"] = str(entry.get("status") or "") if entry is not None else ""
+        info["is_commercial"] = bool(facts_entry and place_facts.is_commercial_place(facts_entry["place"]))
+        return info
+
+    def _location_items(self, document: Any) -> list[dict[str, Any]]:
+        """Per file, from the cache only: facts, fact_status, selected_fact_id, is_commercial."""
+        found = self._facts_by_file(document)
+        return [self._location_item_view(document, name, found) for name in _locations.gps_item_names(document)]
 
     def search_location_facts(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Manual 🔍 search for the file's active place. It bypasses the commercial filter and the review threshold.
 
-        Answers from the cache when it can; a 'Brak' file never calls the API. Only this place's entry is written.
+        Order matters for speed: the local cache is read FIRST. A fresh entry ('ok' or 'brak') is returned at once
+        with from_cache=True, without loading the key, the config or the Gemini SDK. Only without an entry, or with
+        force=True, is the client created and Google Search called. A 'Brak' file never calls the API.
         """
         if not isinstance(payload, dict):
             raise ValueError("Nieprawidłowe dane wyszukiwania.")
-        from .ai import place_facts
-        from .ai.client import AiError, create_client
-        from .ai.config import load_ai_config
+        from .ai import place_facts, usage_log
 
         slug = safe_project_id(project_id)
         folder = self._project_dir(slug)
@@ -2407,36 +2416,54 @@ class CreatorApp:
             raise ValueError("Nie ma GPS dla tego zdjęcia, więc nie ma miejsca do wyszukania.")
         selected = info.get("selected_fact_id")
         if info["disabled"]:
-            return {"status": "disabled", "facts": [], "selected_fact_id": selected,
-                    "message": "Dla tego zdjęcia wybrano „Brak”, więc nie szukam ciekawostek."}
+            return {"status": "disabled", "fact_status": "", "facts": [], "selected_fact_id": selected,
+                    "from_cache": False, "message": "Dla tego zdjęcia wybrano „Brak”, więc nie szukam ciekawostek."}
         record, _is_stop = _locations._locate(document, name)
         place = place_facts.place_for_info(info, (record or {}).get("lat"), (record or {}).get("lon"))
         if place is None:
-            return {"status": "none", "facts": [], "selected_fact_id": selected,
-                    "message": "To zdjęcie nie ma nazwy miejsca do wyszukania."}
+            return {"status": "none", "fact_status": "", "facts": [], "selected_fact_id": selected,
+                    "from_cache": False, "message": "To zdjęcie nie ma nazwy miejsca do wyszukania."}
+
+        cache = place_facts.PlaceFactsCache(self._place_facts_path())
+        label = f"place_facts_single ({place_facts._safe_text(place.get('name'), 60)})"
+        if not force:
+            entry = cache.get(place_facts.fact_key(place))
+            if entry is not None:  # answered locally: no key, no config, no SDK, no tokens
+                usage_log.record_cache_hit(label)
+                return self._search_answer(entry, selected, from_cache=True)
+
         try:
+            from .ai.config import load_ai_config
+
             api_key = load_api_key(self.repo_root / ".env")
             model = load_ai_config(self.config_path).model
+            from .ai.client import create_client
+
             client = create_client(api_key)
-        except AiError as exc:
-            return {"status": "error", "facts": [], "selected_fact_id": selected, "message": str(exc)}
-        except Exception:
-            return {"status": "error", "facts": [], "selected_fact_id": selected,
-                    "message": "Nie udało się uruchomić wyszukiwania ciekawostek."}
+        except Exception as exc:  # AiError carries a safe Polish message; anything else gets a generic one
+            message = str(exc) if type(exc).__name__ == "AiError" else "Nie udało się uruchomić wyszukiwania ciekawostek."
+            return {"status": "error", "fact_status": "", "facts": [], "selected_fact_id": selected,
+                    "from_cache": False, "message": message}
         result = place_facts.fetch_single_place_facts(
-            place, client=client, model=model, cache=place_facts.PlaceFactsCache(self._place_facts_path()),
-            bypass_gate=True, force_refresh=force,
+            place, client=client, model=model, cache=cache, bypass_gate=True, force_refresh=force,
         )
-        status = str(result.get("status") or "")
-        facts = place_facts.facts_view(result) if status in ("ok", "brak") else []
+        if result.get("status") not in ("ok", "brak"):
+            return {"status": "error", "fact_status": "", "facts": [], "selected_fact_id": selected,
+                    "from_cache": False, "message": str(result.get("message") or "Nie udało się wyszukać ciekawostek.")}
+        return self._search_answer(result, selected, from_cache=False)
+
+    @staticmethod
+    def _search_answer(entry: dict[str, Any], selected: Any, *, from_cache: bool) -> dict[str, Any]:
+        from .ai import place_facts
+
+        status = str(entry.get("status") or "")
+        facts = place_facts.facts_view(entry) if status == "ok" else []
         if status == "ok":
-            message = f"Znaleziono sprawdzonych faktów: {len(facts)}."
-        elif status == "brak":
-            message = "Brak zweryfikowanych faktów dla tego miejsca."
+            message = f"Znaleziono sprawdzonych faktów: {len(facts)}." + (" (z pamięci)" if from_cache else "")
         else:
-            message = str(result.get("message") or "Nie udało się wyszukać ciekawostek.")
-        return {"status": status, "fact_status": status if status in ("ok", "brak") else "", "facts": facts,
-                "selected_fact_id": selected, "message": message, "cached": bool(result.get("cached"))}
+            message = "Brak zweryfikowanych faktów dla tego miejsca."
+        return {"status": status, "fact_status": status, "facts": facts, "selected_fact_id": selected,
+                "from_cache": from_cache, "message": message}
 
     def update_project_locations(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Save the user's edits only: enabled, custom_label and disabled per stop. Atomic write."""
@@ -2492,7 +2519,7 @@ class CreatorApp:
             selected_fact_id=payload.get("selected_fact_id"), selected_given=selected_given,
         )
         _locations.save_project_locations(folder, document)
-        return {"item": info, "locations": document}
+        return {"item": self._location_item_view(document, name), "locations": document}
 
     def _mask_key(self) -> dict[str, Any]:
         try:

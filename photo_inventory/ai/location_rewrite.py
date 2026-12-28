@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any
 
+from . import usage_log
 from .client import AiError, create_client, http_status_code
 
 MAX_CAPTION_CHARS = 500
 REWRITE_MAX_OUTPUT_TOKENS = 1024
 REWRITE_TEMPERATURE = 0.4
+# A short Polish sentence needs little thinking; the default budget made a rewrite take about 15 s.
+REWRITE_THINKING_BUDGET = 128
 
 SYSTEM_INSTRUCTION = """Jesteś redaktorem polskich podpisów do pokazu zdjęć z podróży.
 Dostajesz jeden podpis jednej sceny oraz dane miejsca z GPS. Zwróć wyłącznie JSON {"caption": "..."}.
@@ -104,6 +108,25 @@ def _parse_caption(raw_text: Any) -> str:
     return clean_caption(data.get("caption"))
 
 
+def _generate(client: Any, model: str, prompt: str, config: dict[str, Any]) -> Any:
+    """One text call. A 400 that complains about thinking is retried once without thinking_config."""
+    started = time.monotonic()
+    try:
+        try:
+            response = client.models.generate_content(model=model, contents=prompt, config=config)
+        except Exception as exc:
+            if http_status_code(exc) == 400 and "thinking" in str(exc).lower() and "thinking_config" in config:
+                retry_config = {key: value for key, value in config.items() if key != "thinking_config"}
+                response = client.models.generate_content(model=model, contents=prompt, config=retry_config)
+            else:
+                raise
+    except Exception:
+        usage_log.record_call("location_rewrite", model, time.monotonic() - started, None, failed=True)
+        raise
+    usage_log.record_call("location_rewrite", model, time.monotonic() - started, response)
+    return response
+
+
 def rewrite_caption(
     caption: str,
     *,
@@ -134,9 +157,10 @@ def rewrite_caption(
         "response_json_schema": _RESPONSE_SCHEMA,
         "max_output_tokens": REWRITE_MAX_OUTPUT_TOKENS,
         "temperature": REWRITE_TEMPERATURE,
+        "thinking_config": {"thinking_budget": REWRITE_THINKING_BUDGET},
     }
     try:
-        response = client.models.generate_content(model=model, contents=prompt, config=config)
+        response = _generate(client, model, prompt, config)
     except Exception as exc:  # the SDK message may echo request data: never show or log it
         status = http_status_code(exc)
         if status in (401, 403):

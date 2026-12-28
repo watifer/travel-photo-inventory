@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from photo_inventory.ai import place_facts as PF
 from photo_inventory.ai.client import AiError
+from photo_inventory.ai import usage_log as _usage_log
+_usage_log.set_sink(lambda line: None)  # quiet console in unit tests
 
 NOW = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
 

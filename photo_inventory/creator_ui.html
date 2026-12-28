@@ -1014,6 +1014,8 @@
       .loc-control .loc-fact-scope { font-size: 11px; text-transform: uppercase; color: #5f6b76; }
       .loc-control .loc-fact-src { font-size: 11px; color: #5f6b76; }
       .loc-control .loc-fact-option { display: flex; gap: 6px; align-items: flex-start; }
+      .loc-control .loc-fact-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      .loc-control .loc-fact-refresh { font-size: 12px; padding: 2px 8px; min-height: 0; color: #5f6b76; }
       .loc-control .loc-source[hidden] { display: none; }
       .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
       .loc-control .loc-msg:empty { display: none; }
@@ -6449,25 +6451,45 @@
           panel.append(row);
         }
         panel.append(pick("none", "Nie używaj faktu"));
-        panel.append(locElement("p", "help", "Wybrany fakt trafi do opisu tej sceny przy „↻ Dostosuj opis” i „Popraw przez AI”."));
-        const refresh = locElement("button", "btn secondary loc-fact-refresh", "↻ Odśwież");
+        panel.append(locElement("p", "help", "Kliknij „Zastosuj w opisie”, aby od razu wpleść wybrany fakt, albo użyj później „Popraw przez AI”."));
+        const applying = !!wrap._applying;
+        const actions = locElement("div", "loc-fact-actions");
+        const apply = locElement("button", "btn loc-fact-apply", applying ? "Przepisywanie opisu…" : "Zastosuj w opisie");
+        apply.type = "button";
+        apply.title = "Zapisuje wybrany fakt i przepisuje opis tej sceny";
+        apply.disabled = applying || !!wrap._searching || locationRewriteBusy;
+        apply.onclick = (event) => {
+          event.stopPropagation();
+          applyFactToScene(wrap);
+        };
+        const refresh = locElement("button", "btn secondary loc-fact-refresh", "↻ Szukaj ponownie w sieci");
         refresh.type = "button";
-        refresh.disabled = !!wrap._searching;
+        refresh.title = "Pomija cache i szuka nowych faktów w internecie (zużywa zapytanie API)";
+        refresh.disabled = applying || !!wrap._searching;
         refresh.onclick = (event) => {
           event.stopPropagation();
           searchLocationFacts(wrap, { force: true });
         };
-        panel.append(refresh);
+        actions.append(apply, refresh);
+        panel.append(actions);
         panel.onclick = (event) => event.stopPropagation();
       }
       // One 🔍 search for this file's active place (the commercial filter and the review threshold are skipped).
       async function searchLocationFacts(wrap, { force = false } = {}) {
         const item = wrap.dataset.item;
         if (wrap._searching) return;
-        const data = locationOptions(item);
         const msg = wrap.querySelector(".loc-msg");
+        // A queued change is saved now (no debounce wait), so the search runs for the place on screen.
+        if (locationPending.has(item)) await flushLocation(item);
+        const data = locationOptions(item);
         if (!data || data.view.disabled || !data.view.active) {
           msg.textContent = "Dla tego zdjęcia wybrano „Brak”, więc nie szukam ciekawostek.";
+          return;
+        }
+        // Facts of this place already on the card: open them without any request (refresh is the button inside).
+        if (!force && (data.view.info.facts || []).length) {
+          wrap.querySelector(".loc-facts-panel").hidden = false;
+          paintLocationControl(wrap);
           return;
         }
         const photo = allPhotos.find((p) => p.relative_path === item);
@@ -6612,8 +6634,22 @@
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
       }
+      // "Zastosuj w opisie": the fact choice is saved first (flushLocation), then the scene is rewritten with it.
+      async function applyFactToScene(wrap) {
+        if (wrap._applying || locationRewriteBusy) return;
+        wrap._applying = true;
+        paintLocationControl(wrap);
+        try {
+          await flushLocation(wrap.dataset.item);
+          const ok = await rewriteSceneLocation(wrap);
+          if (ok) wrap.querySelector(".loc-facts-panel").hidden = true;
+        } finally {
+          wrap._applying = false;
+          paintLocationControl(wrap);
+        }
+      }
       async function rewriteSceneLocation(wrap) {
-        if (locationRewriteBusy) return;
+        if (locationRewriteBusy) return false;
         const item = wrap.dataset.item;
         const sceneIndex = Number(wrap.dataset.sceneIndex);
         locationRewriteBusy = true;
@@ -6641,9 +6677,11 @@
           project.storyboard = response.storyboard;
           renderEditor(project.storyboard);
           toast("Opis sceny został przepisany.");
+          return true;
         } catch (error) {
           locationErrors.set(item, error.message || "Nie udało się przepisać opisu.");
           await loadLocationsPanel().catch(() => {});
+          return false;
         } finally {
           locationRewriteBusy = false;
           refreshLocationControls();

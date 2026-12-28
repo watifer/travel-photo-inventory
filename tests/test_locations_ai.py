@@ -15,6 +15,8 @@ from photo_inventory.ai import pipeline as P
 from photo_inventory.ai.config import load_film_facts
 from tests import test_project_ai as TPA
 from tests.test_locations_web import GpsWebBase
+from photo_inventory.ai import usage_log as _usage_log
+_usage_log.set_sink(lambda line: None)  # quiet console in unit tests
 
 
 def _stop(items, *, place="", category="", region="", country="", altitude=None, custom="", disabled=False):

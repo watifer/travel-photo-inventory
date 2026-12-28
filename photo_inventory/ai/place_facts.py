@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 
+from . import usage_log
 from ..locations import (
     COMMERCIAL_PRIMARY_TYPES,
     GEO_PLACE_KEYWORDS,
@@ -680,7 +681,20 @@ def _generate_once(client: Any, model: str, prompt: str, thinking_budget: int | 
     return client.models.generate_content(model=model, contents=prompt, config=_request_config(types, thinking_budget))
 
 
-def _generate(client: Any, model: str, prompt: str, sleep: Callable[[float], None]) -> Any:
+def _generate(client: Any, model: str, prompt: str, sleep: Callable[[float], None],
+              label: str = "place_facts_batch") -> Any:
+    """One Search-grounded call (retries included). Every call is printed and counted by usage_log."""
+    started = time.monotonic()
+    try:
+        response = _generate_with_retry(client, model, prompt, sleep)
+    except Exception:
+        usage_log.record_call(label, model, time.monotonic() - started, None, search=True, failed=True)
+        raise
+    usage_log.record_call(label, model, time.monotonic() - started, response, search=True)
+    return response
+
+
+def _generate_with_retry(client: Any, model: str, prompt: str, sleep: Callable[[float], None]) -> Any:
     from .client import call_with_retry, http_status_code
 
     def operation() -> Any:
@@ -724,10 +738,12 @@ def fetch_single_place_facts(
     if not force_refresh:
         cached = cache.get(key, now=now)
         if cached is not None:
+            usage_log.record_cache_hit(f"place_facts_single ({_safe_text(place.get('name'), 60)})")
             return {**cached, "cached": True}
     fetched_at = (now or datetime.now(timezone.utc)).date().isoformat()
     try:
-        response = _generate(client, model, build_prompt([place]), sleep)
+        response = _generate(client, model, build_prompt([place]), sleep,
+                             label=f"place_facts_single ({_safe_text(place.get('name'), 60)})")
     except Exception as exc:  # network, quota or SDK errors: nothing is stored
         message = str(exc) if type(exc).__name__ == "AiError" else f"Wyszukiwanie ciekawostek nie powiodło się ({type(exc).__name__})."
         return {"status": "error", "message": message, "facts": [], "fact": "", "sources": [], "cached": False}
@@ -779,7 +795,8 @@ def fetch_place_facts(
             progress(number - 1, len(batches), "Szukam zweryfikowanych ciekawostek o miejscach…")
         stats["searched"] += len(batch)
         try:
-            response = _generate(client, model, build_prompt(batch), sleep)
+            response = _generate(client, model, build_prompt(batch), sleep,
+                                 label=f"place_facts_batch [{len(batch)} miejsca]")
         except Exception as exc:  # network, quota or SDK errors: never block the storyboard
             stats["errors"] += 1
             message = str(exc) if type(exc).__name__ == "AiError" else f"Wyszukiwanie ciekawostek nie powiodło się ({type(exc).__name__})."
