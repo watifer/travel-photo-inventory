@@ -489,5 +489,88 @@ class FilmEstimateUiTests(unittest.TestCase):
         self.assertIn('const sceneSeconds = sceneEffectiveSeconds(scene, $("narrationMode").value !== "voiceover");', html)
         self.assertNotIn("- count;", html.split("function refreshFilmSummary()")[1].split("function ")[0])
 
+
+class VerifiedFactsPromptTests(unittest.TestCase):
+    """A verified fact reaches the stage-two prompt; without one nothing is invented."""
+
+    # Reuse the stage-two helpers without inheriting (and re-running) their tests.
+    _package = VisualReviewGpsAndStyleTests._package
+    _parts = VisualReviewGpsAndStyleTests._parts
+    GPS = VisualReviewGpsAndStyleTests.GPS
+
+    FACT_GPS = {"trip_summary": "Kraje: Oman.", "by_photo_id": {
+        "000000000001": {"place": "Jabal Samhan", "region": "Dhofar", "altitude_m": 1264,
+                         "fact": "Wapienny płaskowyż wznosi się ponad 1700 m n.p.m."}}}
+
+    def test_fact_is_woven_in_for_documentary_and_protected_in_stage_two(self):
+        text = self._parts(style="documentary", gps=self.FACT_GPS)
+        self.assertIn("Pole fact w gps_places", text)
+        self.assertIn("wpleć ten fakt", text)
+        self.assertIn("Wapienny płaskowyż", text)
+        self.assertIn("usuń je wyłącznie, gdy zdjęcie to czysty portret-zbliżenie", text)
+
+    def test_no_fact_no_fact_rules(self):
+        text = self._parts(style="documentary", gps=self.GPS)
+        self.assertNotIn("Pole fact w gps_places", text)
+        self.assertNotIn("wpleć ten fakt", text)
+
+
+class FactsWebTests(GpsWebBase):
+    """Step 2 data and the AI location context read verified facts from the local cache only."""
+
+    def setUp(self):
+        super().setUp()
+        self.scan()
+        from datetime import datetime, timezone
+        from photo_inventory.ai import place_facts as PF
+
+        self.doc = {
+            "version": L.SCHEMA_VERSION, "enabled": True, "updated_at": "2026-05-01T10:00:00",
+            "provider_summary": "google", "warnings": [], "items_without_gps": [], "in_transit": [],
+            "item_overrides": {"day/a2.jpg": {"custom_label": "", "disabled": True}},
+            "stops": [{
+                "stop_id": "stop_001", "lat": 23.2, "lon": 58.6, "start_time": "2026-05-01T08:00:00",
+                "end_time": "2026-05-01T08:10:00", "photo_count": 2, "video_count": 0,
+                "items": ["day/a1.jpg", "day/a2.jpg"], "altitude_m": None, "place_label": "Wadi Shab",
+                "category": "Atrakcja turystyczna", "region": "Tiwi, Dhofar, Oman", "country": "Oman",
+                "source": "google", "candidates": [], "custom_label": "", "disabled": False,
+                "place_id": "pid-wadi", "rating": 4.7, "user_rating_count": 600,
+                "primary_type": "tourist_attraction",
+            }],
+        }
+        L.save_project_locations(self.folder, self.doc)
+        place = PF.document_places(self.doc)[0]
+        cache = PF.PlaceFactsCache(self.app._place_facts_path())
+        cache.put(PF.fact_key(place), {
+            "place_name": "Wadi Shab", "status": "ok", "fact": "Wadi ma stały strumień przez cały rok.",
+            "sources": [{"title": "unesco.org", "uri": "https://vertexaisearch.example/abc"}],
+            "fetched_at": datetime.now(timezone.utc).date().isoformat(), "model": "gemini-test",
+        })
+        cache.save()
+        create_patch = patch("photo_inventory.ai.client.create_client", side_effect=AssertionError("no network"))
+        create_patch.start()
+        self.addCleanup(create_patch.stop)
+
+    def test_locations_endpoint_returns_fact_and_domains_only_from_cache(self):
+        items = {item["item"]: item for item in self.app.locations_document(self.slug)["items"]}
+        self.assertEqual(items["day/a1.jpg"]["fact_sources"], ["unesco.org"])
+        self.assertEqual(items["day/a1.jpg"]["fact"], "Wadi ma stały strumień przez cały rok.")
+        self.assertNotIn("uri", json.dumps(items["day/a1.jpg"].get("fact_sources")))
+        self.assertNotIn("fact", items["day/a2.jpg"])  # Brak never shows a fact
+
+    def test_location_context_gets_facts_only_when_asked_and_never_for_brak(self):
+        plain = self.app._ai_location_context(self.folder)
+        self.assertNotIn("fact", plain["by_item"]["day/a1.jpg"])
+        with_facts = self.app._ai_location_context(self.folder, facts=True)
+        self.assertEqual(with_facts["by_item"]["day/a1.jpg"]["fact"], "Wadi ma stały strumień przez cały rok.")
+        self.assertEqual(with_facts["by_item"]["day/a2.jpg"], {"place": "", "category": "", "region": "",
+                                                               "country": "", "altitude_m": None,
+                                                               "user_disabled": True})
+
+    def test_missing_cache_means_no_fact_and_no_error(self):
+        self.app._place_facts_path().unlink()
+        self.assertNotIn("fact", self.app.locations_document(self.slug)["items"][0])
+        self.assertNotIn("fact", self.app._ai_location_context(self.folder, facts=True)["by_item"]["day/a1.jpg"])
+
 if __name__ == "__main__":
     unittest.main()

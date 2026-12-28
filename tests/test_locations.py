@@ -364,7 +364,7 @@ class GoogleTests(unittest.TestCase):
         self.assertNotIn(SECRET, request.full_url)
         self.assertEqual(request.get_header("X-goog-api-key"), SECRET)
         mask = request.get_header("X-goog-fieldmask")
-        for forbidden in ("reviews", "editorialSummary", "priceLevel", "regularOpeningHours", "rating"):
+        for forbidden in ("reviews", "editorialSummary", "generativeSummary", "reviewSummary", "priceLevel", "regularOpeningHours"):
             self.assertNotIn(forbidden, mask)
         body = json.loads(request.data.decode("utf-8"))
         self.assertEqual(body["locationRestriction"]["circle"]["radius"], 200.0)
@@ -680,9 +680,10 @@ class NamingAndRankingTests(unittest.TestCase):
         opener = FakeOpener([b'{"places": []}'])
         google_nearby(self.LAT, self.LON, SECRET, opener=opener)
         mask = opener.requests[0].get_header("X-goog-fieldmask")
-        for wanted in ("places.primaryType", "places.types", "places.addressComponents"):
+        for wanted in ("places.primaryType", "places.types", "places.addressComponents", "places.id",
+                       "places.rating", "places.userRatingCount"):
             self.assertIn(wanted, mask)
-        for forbidden in ("reviews", "editorialSummary", "priceLevel", "regularOpeningHours", "rating"):
+        for forbidden in ("reviews", "editorialSummary", "generativeSummary", "reviewSummary", "priceLevel", "regularOpeningHours"):
             self.assertNotIn(forbidden, mask)
 
     def test_address_components_give_region_and_country_for_oman_with_arabic_comma_and_plus_code(self):
@@ -834,7 +835,8 @@ class NamingAndRankingTests(unittest.TestCase):
         candidates = chosen["candidates"]
         self.assertLessEqual(len(candidates), 5)
         self.assertEqual(len({c["place_label"] for c in candidates}), len(candidates))
-        self.assertEqual(set(candidates[0].keys()), {"place_label", "category", "distance_m", "source"})
+        self.assertEqual(set(candidates[0].keys()), {"place_label", "category", "distance_m", "source",
+                                                     "place_id", "rating", "user_rating_count", "primary_type"})
         self.assertTrue(all("🌟" not in c["place_label"] for c in candidates))
         self.assertTrue(all(c["source"] == "google" for c in candidates))
         self.assertEqual(candidates[0]["place_label"], chosen["place_label"])
@@ -988,7 +990,7 @@ class ProductionDefaultsTests(unittest.TestCase):
         self.assertEqual(L.GOOGLE_LANGUAGE, "en")
         self.assertEqual(L.GOOGLE_RADIUS_M, 200.0)
         self.assertEqual(L.GOOGLE_MAX_RESULTS, 10)
-        self.assertEqual(L.CACHE_VERSION, 2)
+        self.assertEqual(L.CACHE_VERSION, 3)
         self.assertEqual(L.MAX_CANDIDATES, 5)
         self.assertEqual(L.NOMINATIM_MAX_LIVE_REQUESTS, 40)
         self.assertNotIn("pl,en", L.GOOGLE_FIELD_MASK)
@@ -1221,6 +1223,151 @@ class CandidateCleanupTests(unittest.TestCase):
         info = L.resolve_item_location(doc, "day/a1.jpg")
         self.assertEqual(info["custom_label"], "زهور عرش الملهم")
         self.assertEqual(info["active_label"], "زهور عرش الملهم")
+
+
+class PopularityRankingTests(unittest.TestCase):
+    """Soft ranking within 200 m: distance and category first, popularity as a bonus, low rating a penalty."""
+
+    LAT, LON = 23.2, 58.6
+    M = 1 / 111195.0  # degrees of latitude per metre
+
+    def _place(self, name, metres, *, primary="point_of_interest", types=None, reviews=None, rating=None, pid=None):
+        place = {
+            "id": pid or f"id-{name}",
+            "displayName": {"text": name},
+            "location": {"latitude": self.LAT + metres * self.M, "longitude": self.LON},
+            "formattedAddress": "Tiwi, Dhofar, Oman",
+            "primaryType": primary,
+            "types": types or [primary],
+        }
+        if reviews is not None:
+            place["userRatingCount"] = reviews
+        if rating is not None:
+            place["rating"] = rating
+        return place
+
+    def test_popular_attraction_beats_a_stray_point_next_to_it(self):
+        places = [
+            self._place("Stray Point", 40, reviews=8, rating=4.6),
+            self._place("Wadi Shab", 150, primary="tourist_attraction", reviews=600, rating=4.7, pid="pid-wadi"),
+        ]
+        chosen = L.choose_google_place(places, self.LAT, self.LON)
+        self.assertEqual(chosen["place_label"], "Wadi Shab")
+        self.assertEqual(chosen["place_id"], "pid-wadi")
+        self.assertEqual(chosen["user_rating_count"], 600)
+        self.assertEqual(chosen["rating"], 4.7)
+        self.assertEqual(chosen["primary_type"], "tourist_attraction")
+
+    def test_a_lone_point_far_away_is_still_the_main_place(self):
+        chosen = L.choose_google_place([self._place("Lonely Rock", 190, reviews=8, rating=4.2)], self.LAT, self.LON)
+        self.assertEqual(chosen["place_label"], "Lonely Rock")
+
+    def test_low_rating_is_a_small_penalty(self):
+        places = [self._place("Weak", 50, reviews=600, rating=3.5), self._place("Strong", 50, reviews=600, rating=4.5)]
+        self.assertEqual(L.choose_google_place(places, self.LAT, self.LON)["place_label"], "Strong")
+
+    def test_commercial_places_get_no_popularity_bonus(self):
+        places = [
+            self._place("Busy Diner", 0, primary="restaurant", reviews=3000, rating=4.8),
+            self._place("Quiet Spot", 0, reviews=10, rating=4.5),
+        ]
+        self.assertEqual(L.choose_google_place(places, self.LAT, self.LON)["place_label"], "Quiet Spot")
+
+    def test_candidates_carry_their_metadata(self):
+        places = [self._place("Wadi Shab", 10, primary="tourist_attraction", reviews=600, rating=4.7, pid="p1"),
+                  self._place("Old Fort", 60, primary="castle", reviews=300, rating=4.4, pid="p2")]
+        chosen = L.choose_google_place(places, self.LAT, self.LON)
+        second = next(item for item in chosen["candidates"] if item["place_label"] == "Old Fort")
+        self.assertEqual((second["place_id"], second["rating"], second["user_rating_count"], second["primary_type"]),
+                         ("p2", 4.4, 300, "castle"))
+
+    def test_invalid_metadata_becomes_none(self):
+        place = self._place("Odd", 5, reviews=-4, rating=9.0)
+        place["userRatingCount"] = True
+        chosen = L.choose_google_place([place], self.LAT, self.LON)
+        self.assertIsNone(chosen["rating"])
+        self.assertIsNone(chosen["user_rating_count"])
+
+    def test_old_stop_without_metadata_resolves_with_defaults(self):
+        document = {"stops": [{"stop_id": "stop_001", "lat": self.LAT, "lon": self.LON, "items": ["a.jpg"],
+                               "place_label": "Old Fort", "region": "Dhofar", "country": "Oman", "candidates": []}],
+                    "in_transit": []}
+        info = L.resolve_item_location(document, "a.jpg")
+        self.assertEqual(info["active_label"], "Old Fort")
+        self.assertEqual((info["place_id"], info["rating"], info["user_rating_count"], info["primary_type"]),
+                         ("", None, None, ""))
+
+    def test_active_candidate_reports_its_own_place_id(self):
+        document = {"stops": [{"stop_id": "stop_001", "lat": self.LAT, "lon": self.LON, "items": ["a.jpg"],
+                               "place_label": "", "region": "Dhofar", "country": "Oman",
+                               "candidates": [{"place_label": "Wadi Shab", "place_id": "pid-wadi", "rating": 4.7,
+                                               "user_rating_count": 600, "primary_type": "tourist_attraction",
+                                               "distance_m": 10, "category": "", "source": "google"}]}],
+                    "in_transit": []}
+        info = L.resolve_item_location(document, "a.jpg")
+        self.assertEqual(info["active_label"], "Wadi Shab")
+        self.assertEqual(info["place_id"], "pid-wadi")
+        self.assertEqual(info["user_rating_count"], 600)
+
+    def test_custom_label_has_no_google_identity(self):
+        document = {"stops": [{"stop_id": "stop_001", "lat": self.LAT, "lon": self.LON, "items": ["a.jpg"],
+                               "place_label": "Wadi Shab", "place_id": "pid-wadi", "rating": 4.7,
+                               "user_rating_count": 600, "primary_type": "tourist_attraction",
+                               "region": "Dhofar", "country": "Oman", "candidates": [], "custom_label": "Mój wąwóz"}],
+                    "in_transit": []}
+        info = L.resolve_item_location(document, "a.jpg")
+        self.assertEqual(info["active_label"], "Mój wąwóz")
+        self.assertEqual(info["place_id"], "")
+
+
+class RefreshMetadataTests(unittest.TestCase):
+    """An old (v2) Google entry is refreshed on 'Odśwież folder', and the stop keeps the new place id."""
+
+    def test_v2_entry_is_refreshed_and_the_stop_gets_place_id_and_rating(self):
+        cache = L.GeocodeCache(None)
+        key = L.cache_key(*OMAN)
+        cache.entries[key] = {"source": "google", "place_label": "Old Fort", "region": "Dhofar", "country": "Oman",
+                              "category": "Zabytek", "candidates": [], "google_checked": True, "cache_version": 2}
+        calls = []
+
+        def google(lat, lon):
+            calls.append((lat, lon))
+            return {"place_label": "Wadi Shab", "category": "Atrakcja turystyczna", "region": "Dhofar",
+                    "country": "Oman", "candidates": [], "place_id": "pid-new", "rating": 4.7,
+                    "user_rating_count": 600, "primary_type": "tourist_attraction"}
+
+        resolver = L.PlaceResolver(cache, google_api_key="k", google_call=google, live=True)
+        document = build_project_locations([MediaItem("a.jpg", "photo", iso(0), OMAN)], resolver=resolver)
+        self.assertEqual(len(calls), 1)
+        stop = document["stops"][0]
+        self.assertEqual(stop["place_label"], "Wadi Shab")
+        self.assertEqual((stop["place_id"], stop["rating"], stop["user_rating_count"], stop["primary_type"]),
+                         ("pid-new", 4.7, 600, "tourist_attraction"))
+        self.assertEqual(cache.get(key)["cache_version"], L.CACHE_VERSION)
+        info = L.resolve_item_location(document, "a.jpg")
+        self.assertEqual(info["place_id"], "pid-new")
+
+
+class TypedVersusPickedNameTests(unittest.TestCase):
+    def _document(self, custom):
+        return {"stops": [{"stop_id": "stop_001", "lat": 23.2, "lon": 58.6, "items": ["a.jpg"], "place_label": "Main Fort",
+                           "place_id": "main-1", "rating": 4.5, "user_rating_count": 300,
+                           "primary_type": "castle", "region": "Dhofar", "country": "Oman",
+                           "candidates": [{"place_label": "Wadi Shab", "place_id": "pid-wadi", "rating": 4.7,
+                                           "user_rating_count": 600, "primary_type": "tourist_attraction",
+                                           "distance_m": 30, "category": "", "source": "google"}],
+                           "custom_label": custom, "disabled": False}], "in_transit": []}
+
+    def test_picked_candidate_keeps_its_identity(self):
+        info = L.resolve_item_location(self._document("Wadi Shab"), "a.jpg")
+        self.assertEqual(info["place_id"], "pid-wadi")
+        self.assertFalse(info["typed_custom"])
+
+    def test_typed_name_has_no_google_identity(self):
+        info = L.resolve_item_location(self._document("Mój punkt"), "a.jpg")
+        self.assertEqual(info["active_label"], "Mój punkt")
+        self.assertEqual(info["place_id"], "")
+        self.assertTrue(info["typed_custom"])
 
 if __name__ == "__main__":
     unittest.main()
