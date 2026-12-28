@@ -1005,6 +1005,8 @@
       .loc-control .loc-mark { color: #2e7d32; min-width: 1em; }
       .loc-control .loc-alt { font-size: 12px; border-radius: 999px; padding: 1px 8px; background: #eef3f7; }
       .loc-control .loc-alt[hidden] { display: none; }
+      .loc-control .loc-source { font-size: 12px; color: #5f6b76; cursor: help; }
+      .loc-control .loc-source[hidden] { display: none; }
       .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
       .loc-control .loc-msg:empty { display: none; }
 </style>
@@ -6295,10 +6297,12 @@
         rewrite.title = "Przepisz opis tej sceny z nazwą miejsca (albo bez niej, gdy Brak)";
         const altitude = locElement("span", "loc-alt");
         altitude.hidden = true;
+        const source = locElement("span", "loc-source");
+        source.hidden = true;
         const mark = locElement("span", "loc-mark");
         const msg = locElement("span", "loc-msg");
         msg.setAttribute("role", "status");
-        wrap.append(pin, prev, name, next, altitude, edit, rewrite, mark, msg);
+        wrap.append(pin, prev, name, next, altitude, source, edit, rewrite, mark, msg);
         const step = (delta) => {
           const data = locationOptions(item);
           if (!data || data.options.length < 2) return;
@@ -6345,6 +6349,19 @@
         const badge = wrap.querySelector(".loc-alt");
         badge.hidden = !(typeof altitude === "number" && altitude >= 250);
         badge.textContent = badge.hidden ? "" : `${Math.round(altitude)} m n.p.m.`;
+        // A verified fact of the active place (never for Brak, never while a change is still unsaved).
+        const sourceBadge = wrap.querySelector(".loc-source");
+        const fact = data.view.info.fact;
+        const showFact = !!fact && !data.view.disabled && !!data.view.active && !pending;
+        sourceBadge.hidden = !showFact;
+        if (showFact) {
+          const domains = Array.isArray(data.view.info.fact_sources) ? data.view.info.fact_sources : [];
+          sourceBadge.textContent = domains.length ? `ℹ Źródła: ${domains.slice(0, 3).join(", ")}` : "ℹ Ciekawostka";
+          sourceBadge.title = fact;
+        } else {
+          sourceBadge.textContent = "";
+          sourceBadge.title = "";
+        }
         wrap.classList.toggle("is-off", data.view.disabled);
         wrap.querySelectorAll(".loc-step").forEach((button) => { button.disabled = count < 2; });
         const mark = wrap.querySelector(".loc-mark");

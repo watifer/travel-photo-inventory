@@ -43,7 +43,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from .core import IFD_GPS, _enable_heif, _rational_to_float, parse_gps
 
 SCHEMA_VERSION = 1
-CACHE_VERSION = 2  # bump when the shape of geocode entries changes; stale entries are refreshed when live
+CACHE_VERSION = 3  # bump when the shape of geocode entries changes; stale entries are refreshed when live
+# v3: Google entries carry place_id, rating, user_rating_count and primary_type (older entries are refreshed).
 LOCATIONS_FILENAME = "locations.json"
 CACHE_FILENAME = "geocode_cache.json"
 GOOGLE_API_KEY_ENV = "GOOGLE_MAPS_API_KEY"
@@ -60,9 +61,16 @@ GOOGLE_MAX_RESULTS = 10
 GOOGLE_LANGUAGE = "en"  # one language for all countries: consistent romanisation, local diacritics kept
 GOOGLE_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby"
 GOOGLE_FIELD_MASK = (
-    "places.displayName,places.primaryType,places.primaryTypeDisplayName,places.types,"
+    "places.id,places.displayName,places.primaryType,places.primaryTypeDisplayName,places.types,"
+    "places.rating,places.userRatingCount,"
     "places.formattedAddress,places.addressComponents,places.location"
 )
+# Soft ranking of the main place and candidates within GOOGLE_RADIUS_M (see _candidate_score).
+POPULARITY_LOG_CAP = 6.0  # log1p(user_rating_count) is capped here (about 400 reviews)
+POPULARITY_WEIGHT = 0.5
+LOW_RATING_THRESHOLD = 3.8
+LOW_RATING_PENALTY = 1.5
+PLACE_META_KEYS = ("place_id", "rating", "user_rating_count", "primary_type")
 MAX_CANDIDATES = 5
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 NOMINATIM_USER_AGENT = "travel-photo-inventory/1.0 (local-desktop-app)"
@@ -376,6 +384,7 @@ def _stop_record(index: int, members: list[MediaItem], centroid: Coordinate) -> 
         "region": "",
         "country": "",
         "source": "",
+        **place_metadata({}),
         "candidates": [],
         "custom_label": "",
         "disabled": False,
@@ -398,6 +407,13 @@ JUNK_PLACE_TYPES = frozenset({
     "insurance_agency", "accounting", "lawyer", "atm", "bank", "car_dealer", "car_repair",
     "auto_parts_store", "moving_company", "storage", "corporate_office", "apartment_building",
     "condominium_complex",
+})
+
+# Commercial and service types: never a photo's place fact and never gets a popularity bonus.
+COMMERCIAL_PRIMARY_TYPES = frozenset({
+    "lodging", "hotel", "resort_hotel", "motel", "bed_and_breakfast", "restaurant", "cafe", "bar", "bakery",
+    "fast_food_restaurant", "store", "shopping_mall", "supermarket", "convenience_store", "gas_station",
+    "parking", "bank", "atm", "pharmacy", "car_rental", "real_estate_agency", "gym", "spa", "night_club",
 })
 
 # Main-label priority: travel-relevant places first, unknown types in the middle, shops and bars last.
@@ -580,6 +596,12 @@ def _google_candidate(place: Mapping[str, Any], lat: float, lon: float) -> dict[
         "junk": bool(not name or is_technical_code(name) or _is_junk_place(types)),
         "region": region,
         "country": country,
+        **place_metadata({
+            "place_id": place.get("id"),
+            "rating": place.get("rating"),
+            "user_rating_count": place.get("userRatingCount"),
+            "primary_type": primary,
+        }),
     }
 
 
@@ -588,8 +610,51 @@ def _is_junk_place(types: set[str]) -> bool:
     return bool(types & JUNK_PLACE_TYPES) and not types & _PRIORITY_HIGH
 
 
-def _candidate_sort_key(candidate: Mapping[str, Any]) -> tuple[int, int, int]:
-    return (-candidate["priority"], 0 if candidate["latin"] else 1, candidate["distance_m"])
+def _candidate_score(candidate: Mapping[str, Any]) -> float:
+    """Soft ranking: distance and category decide first; popularity is a bonus, a low rating a small penalty.
+
+    Each 50 m costs one point. A tourist attraction gets +4 (a shop -4). Popularity adds
+    POPULARITY_WEIGHT * log1p(reviews) for non-commercial places only, so a well-known attraction beats a
+    stray point with a few reviews next to it, but a lone point 200 m away is still chosen.
+    """
+    score = -candidate["distance_m"] / 50.0
+    score += {PRIORITY_HIGH: 4.0, PRIORITY_LOW_RANK: -4.0}.get(candidate["priority"], 0.0)
+    if not candidate["latin"]:
+        score -= 1.0
+    commercial = candidate["priority"] == PRIORITY_LOW_RANK or candidate.get("primary_type") in COMMERCIAL_PRIMARY_TYPES
+    count = candidate.get("user_rating_count")
+    if count and not commercial:
+        score += min(math.log1p(count), POPULARITY_LOG_CAP) * POPULARITY_WEIGHT
+    rating = candidate.get("rating")
+    if rating is not None and rating < LOW_RATING_THRESHOLD:
+        score -= LOW_RATING_PENALTY
+    return score
+
+
+def _candidate_sort_key(candidate: Mapping[str, Any]) -> tuple[float, int]:
+    return (-_candidate_score(candidate), candidate["distance_m"])
+
+
+def _coerce_rating(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return round(float(value), 2) if 0 <= float(value) <= 5 else None
+
+
+def _coerce_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return int(value) if value >= 0 else None
+
+
+def place_metadata(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Google place id, rating, review count and primary type. Missing keys (old files, OSM) become None or ''."""
+    return {
+        "place_id": str(source.get("place_id") or "").strip()[:200],
+        "rating": _coerce_rating(source.get("rating")),
+        "user_rating_count": _coerce_count(source.get("user_rating_count")),
+        "primary_type": str(source.get("primary_type") or "").strip()[:80],
+    }
 
 
 def choose_google_place(places: Sequence[Mapping[str, Any]], lat: float, lon: float) -> dict[str, Any] | None:
@@ -622,6 +687,7 @@ def choose_google_place(places: Sequence[Mapping[str, Any]], lat: float, lon: fl
             "category": candidate["category"],
             "distance_m": candidate["distance_m"],
             "source": "google",
+            **{key: candidate[key] for key in PLACE_META_KEYS},
         })
         if len(alternatives) == MAX_CANDIDATES:
             break
@@ -631,6 +697,7 @@ def choose_google_place(places: Sequence[Mapping[str, Any]], lat: float, lon: fl
         "region": main["region"],
         "country": main["country"],
         "candidates": alternatives,
+        **{key: main[key] for key in PLACE_META_KEYS},
     }
 
 
@@ -776,8 +843,8 @@ def google_nearby(
 ) -> dict[str, Any] | None:
     """Best Google Places (New) POI within 200 m with alternatives, or None when there is no usable name.
 
-    One request per stop. The field mask has no reviews, editorial summaries, price level, opening
-    hours or rating. The key is sent only in the header.
+    One request per stop. The field mask has no reviews, editorial summaries, price level or opening
+    hours; it does carry the place id, rating, review count and primary type. The key is sent only in the header.
     """
     body = {
         "locationRestriction": {
@@ -1012,6 +1079,7 @@ def build_project_locations(
             for field in ("place_label", "category", "region", "country"):
                 stop[field] = str(place.get(field) or "")
             stop["source"] = str(place.get("source") or "")
+            stop.update(place_metadata(place))
             stop["candidates"] = list(place.get("candidates") or [])[:MAX_CANDIDATES]
         warnings.extend(resolver.warnings)
         if resolver.cache is not None and resolver.cache.corrupt:
@@ -1133,6 +1201,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
     """What a single photo or clip shows: its name, candidates and state. Pure, never raises.
 
     The per-file override wins; without one, the stop-level custom_label/disabled from Part 1 apply.
+    place_id, rating, user_rating_count and primary_type describe the active place when it is a Google place.
     """
     empty = {
         "item": filename if isinstance(filename, str) else "",
@@ -1146,6 +1215,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "region": "",
         "country": "",
         "altitude_m": None,
+        **place_metadata({}),
     }
     if not isinstance(locations_data, Mapping) or not isinstance(filename, str) or not filename:
         return empty
@@ -1171,6 +1241,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         candidates = [region]  # no usable point of interest: the clean Latin region is the only candidate
     # A user's custom_label is never filtered; the automatic choice falls back to the first clean candidate.
     active = "" if disabled else (custom_label or place_label or (candidates[0] if candidates else region))
+    meta = _stop_place_meta(record, active) if is_stop and active and not custom_label else place_metadata({})
     return {
         "item": filename,
         "has_gps": True,
@@ -1183,7 +1254,18 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "region": region,
         "country": str(record.get("country") or "").strip(),
         "altitude_m": altitude_m,
+        **meta,
     }
+
+
+def _stop_place_meta(record: Mapping[str, Any], label: str) -> dict[str, Any]:
+    """Google metadata of the place that carries `label` (main place or one of its candidates)."""
+    if label and clean_candidate_name(record.get("place_label")) == label:
+        return place_metadata(record)
+    for candidate in record.get("candidates") or []:
+        if isinstance(candidate, Mapping) and clean_candidate_name(candidate.get("place_label")) == label:
+            return place_metadata(candidate)
+    return place_metadata({})
 
 
 def gps_item_names(locations_data: Any) -> list[str]:

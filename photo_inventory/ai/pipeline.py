@@ -193,6 +193,9 @@ def _gps_places_payload(
         altitude = entry.get("altitude_m")
         if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= 250:
             safe["altitude_m"] = round(float(altitude))
+        fact = entry.get("fact")
+        if isinstance(fact, str) and fact.strip():
+            safe["fact"] = re.sub(r"\s+", " ", fact).strip()[:220]
         if safe:
             by_photo_id[photo_id] = safe
     raw_summary = location_context.get("trip_summary")
@@ -202,6 +205,25 @@ def _gps_places_payload(
     if not trip_summary and not by_photo_id:
         return None
     return {"trip_summary": trip_summary[:1500], "by_photo_id": by_photo_id}
+
+
+FACTS_STORYBOARD_RULE = (
+    "Pole fact w gps_places.by_photo_id to zweryfikowana ciekawostka o miejscu (wyszukiwanie Google ze źródłami). "
+    "Gdy styl jest dokumentalny albo użytkownik poprosił o ciekawostki, a kadr pokazuje miejsce, przyrodę lub architekturę, "
+    "wpleć ten fakt naturalnie w podpis (10–14 słów), bez dopisywania dat, legend i szczegółów spoza pola fact. "
+    "Gdy kadr nie ma pola fact, NIE wymyślaj ciekawostki z pamięci: zostań przy nazwie miejsca, wysokości i obrazie."
+)
+FACTS_VISUAL_REVIEW_RULE = (
+    "Pole fact w gps_places jest zweryfikowanym faktem o miejscu: traktuj je na równi z nazwą miejsca. "
+    "Nie wycinaj go tylko dlatego, że nie widać go na szyldzie; usuń je wyłącznie, gdy zdjęcie to czysty portret-zbliżenie "
+    "albo kadr przeczy faktowi."
+)
+
+
+def _gps_has_facts(gps_places: Any) -> bool:
+    if not isinstance(gps_places, Mapping) or not isinstance(gps_places.get("by_photo_id"), Mapping):
+        return False
+    return any(isinstance(entry, Mapping) and isinstance(entry.get("fact"), str) for entry in gps_places["by_photo_id"].values())
 
 
 GPS_VISUAL_REVIEW_RULE = (
@@ -1563,6 +1585,8 @@ def _story_prompt(
     if gps_places:
         payload["gps_places"] = gps_places
     gps_guidance = (GPS_STORYBOARD_RULES + " " + _gps_style_dosing(story_style) + " ") if gps_places else ""
+    if _gps_has_facts(gps_places):
+        gps_guidance += FACTS_STORYBOARD_RULE + " "
     documentary_budget = (
         " Styl documentary: sceny niosące miejsce, naturę, architekturę lub ciekawostkę mogą mieć podpis 10–14 słów "
         "(ok. 6–7 s); duration_s dobierz do czasu czytania, a nie do 4–5 s. Sceny-oddechy i krótkie ujęcia sytuacyjne "
@@ -2872,6 +2896,8 @@ def _storyboard_visual_review_contents(
     if gps_places:
         context["gps_places"] = gps_places
     gps_guidance = (" " + GPS_STORYBOARD_RULES + " " + GPS_VISUAL_REVIEW_RULE + " " + _gps_style_dosing(story_style)) if gps_places else ""
+    if _gps_has_facts(gps_places):
+        gps_guidance += " " + FACTS_VISUAL_REVIEW_RULE + " " + FACTS_STORYBOARD_RULE
     caption_words = (
         "4–8 słów, a w stylu documentary do 10–14 słów dla scen z miejscem lub ciekawostką (ok. 6–7 s)"
         if story_style == "documentary" else "4–8 słów"

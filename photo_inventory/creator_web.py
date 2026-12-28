@@ -2175,8 +2175,11 @@ class CreatorApp:
     def _gps_enabled(self, folder: Path) -> bool:
         return self._state(folder).get("use_gps_locations") is not False
 
-    def _ai_location_context(self, folder: Path) -> dict[str, Any] | None:
-        """Fresh, filtered place context for the AI prompts; None when GPS is off or unavailable (no GPS data sent)."""
+    def _ai_location_context(self, folder: Path, *, facts: bool = False) -> dict[str, Any] | None:
+        """Fresh, filtered place context for the AI prompts; None when GPS is off or unavailable (no GPS data sent).
+
+        With facts=True, a verified fact from the local cache is added per file (no network call here).
+        """
         if not self._gps_enabled(folder):
             return None
         try:
@@ -2185,9 +2188,44 @@ class CreatorApp:
                 return None
             names = [photo.get("relative_path") for photo in self._manifest(folder)["photos"]
                      if isinstance(photo, dict) and isinstance(photo.get("relative_path"), str)]
-            return _locations.build_ai_location_context(data, names)
+            context = _locations.build_ai_location_context(data, names)
+            if facts and context.get("enabled") is True:
+                from .ai import place_facts
+
+                found = place_facts.facts_for_document(data, place_facts.PlaceFactsCache(self._place_facts_path()))
+                for name, entry in found.items():
+                    item = context["by_item"].get(name)
+                    if isinstance(item, dict) and item.get("place") and item.get("user_disabled") is not True:
+                        item["fact"] = str(entry.get("fact") or "")
+            return context
         except Exception:  # GPS context is optional and must never block an AI job
             return None
+
+    def _place_facts_path(self) -> Path:
+        return self.data_root / "place_facts_cache.json"
+
+    def _prepare_place_facts(self, folder: Path, update: Callable[[int, int, str], None]) -> None:
+        """Search verified curiosities for the project's places (network, cached). Never raises."""
+        from .ai import place_facts
+        from .ai.config import load_ai_config
+
+        try:
+            document = _locations.load_project_locations(folder)
+            if not document:
+                return
+            model = load_ai_config(self.config_path).model
+            place_facts.prepare_place_facts(document, self._place_facts_path(), model=model, progress=update)
+        except Exception:  # a failed search leaves the storyboard without facts, never without a storyboard
+            return
+
+    def _place_facts_by_item(self, document: Any) -> dict[str, dict[str, Any]]:
+        """Read-only: the verified fact of each file's current place, from the local cache only."""
+        from .ai import place_facts
+
+        try:
+            return place_facts.facts_for_document(document, place_facts.PlaceFactsCache(self._place_facts_path()))
+        except Exception:
+            return {}
 
     @staticmethod
     def _disable_saved_locations(folder: Path) -> None:
@@ -2258,8 +2296,20 @@ class CreatorApp:
             "use_gps_locations": self._gps_enabled(folder),
             "google_maps_key": self._google_maps_key_status(),
             "locations": document,
-            "items": [_locations.resolve_item_location(document, name) for name in _locations.gps_item_names(document)],
+            "items": self._location_items(document),
         }
+
+    def _location_items(self, document: Any) -> list[dict[str, Any]]:
+        from .ai.place_facts import fact_view
+
+        facts = self._place_facts_by_item(document)
+        items: list[dict[str, Any]] = []
+        for name in _locations.gps_item_names(document):
+            info = _locations.resolve_item_location(document, name)
+            if name in facts:
+                info = {**info, **fact_view(facts[name])}
+            items.append(info)
+        return items
 
     def update_project_locations(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Save the user's edits only: enabled, custom_label and disabled per stop. Atomic write."""
@@ -2911,6 +2961,12 @@ class CreatorApp:
                 except (OSError, ValueError, json.JSONDecodeError):
                     pass
                 from .ai.pipeline import run_storyboard
+                from .ai.place_facts import facts_wanted
+                story_style_value = payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE))
+                wants_facts = self._gps_enabled(folder) and facts_wanted(story_style_value, payload.get("feedback"))
+                if wants_facts:
+                    self._prepare_place_facts(folder, update)
+                location_context = self._ai_location_context(folder, facts=wants_facts)
                 update(0, 1, "Przygotowuję poprawę storyboardu…" if payload.get("feedback") else "Przygotowuję storyboard…")
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
@@ -2927,7 +2983,7 @@ class CreatorApp:
                     min_scenes=payload.get("min_scenes", state.get("min_scenes", 15)),
                     max_scenes=payload.get("max_scenes", state.get("max_scenes", 35)),
                     execute=True, force=bool(payload.get("feedback") or payload.get("force")), stream=io.StringIO(),
-                    progress_callback=update, location_context=self._ai_location_context(folder),
+                    progress_callback=update, location_context=location_context,
                 )
                 storyboard_doc = self._read_json(folder / "storyboard.json", "scenariusza")
                 if isinstance(storyboard_doc.get("scenes"), list):
