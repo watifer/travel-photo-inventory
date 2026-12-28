@@ -425,5 +425,69 @@ class UiStaleLocationMessagePart4Tests(unittest.TestCase):
             self.assertIn("locationErrors.clear()", body, name)
         self.assertIsNotNone(re.search(r"locationErrors\.delete\(item\);", html))
 
+
+class FilmEstimateUiTests(unittest.TestCase):
+    """The Step 2 total uses the effective scene time, computed by the real functions in creator_ui.html via node."""
+
+    @staticmethod
+    def _function_source(html, name):
+        start = html.index(f"function {name}(")
+        brace = html.index("{", start)
+        depth = 0
+        for index in range(brace, len(html)):
+            char = html[index]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return html[start:index + 1]
+        raise AssertionError(name)
+
+    def _estimate(self, scenes, subtitle_mode, credits=False):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not available")
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        source = "\n".join(self._function_source(html, name) for name in ("sceneEffectiveSeconds", "estimateFilmSeconds"))
+        script = source + "\nprocess.stdout.write(String(estimateFilmSeconds(JSON.parse(process.argv[1]), "
+        script += ("true" if subtitle_mode else "false") + ", " + ("true" if credits else "false") + ")));"
+        result = subprocess.run([node, "-e", script, json.dumps(scenes)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return float(result.stdout)
+
+    def _long_caption_scenes(self, count=10):
+        return [{"scene_type": "photo", "duration_s": 5.0, "caption": "Długi podpis, który trzeba przeczytać na ekranie.",
+                 "min_reading_s": 8.1} for _ in range(count)]
+
+    def test_subtitle_total_uses_reading_time_not_raw_duration(self):
+        # 10 x max(5.0, 8.1) + 5 s overhead = 86 s -> 1:26, never the raw 0:50 of the old header.
+        self.assertAlmostEqual(self._estimate(self._long_caption_scenes(), True), 86.0)
+
+    def test_no_per_scene_subtraction_like_render(self):
+        # render.py keeps the sum of scene durations (crossfades do not shorten it): 10 x 8 s + 5 s = 85 s.
+        scenes = [{"scene_type": "photo", "duration_s": 8.0, "caption": "Krótki", "min_reading_s": 2.5}
+                  for _ in range(10)]
+        self.assertAlmostEqual(self._estimate(scenes, True), 85.0)
+
+    def test_voiceover_mode_keeps_duration_and_ignores_reading_time(self):
+        self.assertAlmostEqual(self._estimate(self._long_caption_scenes(), False), 55.0)
+
+    def test_credits_overhead_and_title_card_default(self):
+        scenes = [{"scene_type": "title_card", "duration_s": 0, "caption": "Rozdział"}]
+        self.assertAlmostEqual(self._estimate(scenes, True, credits=True), 2.5 + 29)
+
+    def test_empty_caption_has_no_reading_time(self):
+        scenes = [{"scene_type": "photo", "duration_s": 4.0, "caption": "  ", "min_reading_s": None}]
+        self.assertAlmostEqual(self._estimate(scenes, True), 9.0)
+
+    def test_header_and_card_use_the_shared_helper(self):
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        self.assertIn("estimateFilmSeconds(scenes, subtitleMode", html)
+        self.assertIn('const sceneSeconds = sceneEffectiveSeconds(scene, $("narrationMode").value !== "voiceover");', html)
+        self.assertNotIn("- count;", html.split("function refreshFilmSummary()")[1].split("function ")[0])
+
 if __name__ == "__main__":
     unittest.main()

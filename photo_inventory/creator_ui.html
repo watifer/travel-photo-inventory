@@ -3714,27 +3714,41 @@
           title: $("storyboardTitle").value.trim(),
         });
 
+      // Effective on-screen time of one scene, as render.py computes it: a captioned photo in subtitles mode is never
+      // shorter than its reading time; voiceover mode, title cards and clips keep duration_s (voiceover clips are
+      // only known at render time, so they are not estimated here).
+      function sceneEffectiveSeconds(scene, subtitleMode) {
+        const base = Number(scene.duration_s) || 0;
+        const isPhoto = (scene.scene_type || "photo") === "photo";
+        if (!isPhoto || !subtitleMode || !String(scene.caption || "").trim()) return base;
+        return Math.max(base, Number(scene.min_reading_s) || 0);
+      }
+      // Predicted length of the finished film: the sum of effective scene times plus the opening, end and
+      // credits overhead. render.py adds the scene durations as they are (crossfades do not shorten the total),
+      // so no per-scene subtraction is made here.
+      function estimateFilmSeconds(scenes, subtitleMode, includeCredits) {
+        let total = 0;
+        for (const scene of scenes) {
+          const isTitleCard = scene.scene_type === "title_card";
+          total += sceneEffectiveSeconds(scene, subtitleMode) || (isTitleCard ? 2.5 : 0);
+        }
+        return total + (includeCredits ? 29 : 5);
+      }
       function refreshFilmSummary() {
         const scenes = project?.storyboard?.scenes || [];
-        let total = 0;
         let titleCards = 0;
         let videoCount = 0;
         renderRenderTests(project?.render_tests || []);
         for (const scene of scenes) {
-          const isTitleCard = scene.scene_type === "title_card";
-          const isVideo = scene.scene_type === "video";
-          if (isTitleCard) titleCards += 1;
-          if (isVideo) videoCount += 1;
-          // min_reading_s is always reported for captioned photos; it only lengthens scenes in subtitle mode.
-          const subtitleMode = $("narrationMode").value !== "voiceover";
-          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, subtitleMode ? Number(scene.min_reading_s) || 0 : 0);
-          total += sceneSeconds || (isTitleCard ? 2.5 : 0);
+          if (scene.scene_type === "title_card") titleCards += 1;
+          if (scene.scene_type === "video") videoCount += 1;
         }
         const count = scenes.length;
         const sceneLabel = polishCount(count, "scena", "sceny", "scen");
         const titleCardLabel = polishCount(titleCards, "plansza", "plansze", "plansz");
         const videoLabel = polishCount(videoCount, "klip wideo", "klipy wideo", "klipów wideo");
-        const estimated = total + (project?.state?.include_credits ? 29 : 5) - count;
+        const subtitleMode = $("narrationMode").value !== "voiceover";
+        const estimated = estimateFilmSeconds(scenes, subtitleMode, !!project?.state?.include_credits);
         $("sceneCount").textContent = `${count} ${sceneLabel}${titleCards ? ` · ${titleCards} ${titleCardLabel}` : ""}${videoCount ? ` · ${videoCount} ${videoLabel}` : ""}`;
         $("filmDuration").textContent = fmt(estimated);
         refreshMinReadingHints();
@@ -4104,7 +4118,7 @@
             videoCount += 1;
             if (scene.video_audio === "on" && media.has_audio) activeVideoAudioCount += 1;
           }
-          const sceneSeconds = Math.max(Number(scene.duration_s) || 0, Number(scene.min_reading_s) || 0);
+          const sceneSeconds = sceneEffectiveSeconds(scene, $("narrationMode").value !== "voiceover");
           total += sceneSeconds || (isTitleCard ? 2.5 : 0);
           const card = document.createElement("article");
           card.className = "scene-card" + (isTitleCard ? " title-card-scene" : "") + (isVideo ? " video-scene-card" : "");

@@ -1063,19 +1063,57 @@ def clean_item_overrides(raw: Any) -> dict[str, dict[str, Any]]:
     return cleaned
 
 
+_NAME_SEPARATOR_RE = re.compile(r"\s*[|•·]\s*")
+# Infrastructure and utility noise from Google listings: never a place the user should pick.
+_INFRA_NOISE_RE = re.compile(r"(?i)\b(?:pss|gsm|kva?|substation|sub-?station|transformer|switchyard|pylon)\b")
+
+
+def _latin_tokens(text: str) -> str:
+    """Drop every whitespace token that contains a non-Latin letter; keep Latin words, digits and punctuation."""
+    kept = []
+    for token in text.split():
+        letters = [char for char in token if char.isalpha()]
+        if any(not unicodedata.name(char, "").startswith("LATIN") for char in letters):
+            continue
+        kept.append(token)
+    return " ".join(kept)
+
+
+def clean_candidate_name(raw: Any) -> str:
+    """A readable Latin place name, or '' when nothing usable is left.
+
+    Bilingual labels ('Iftalqoot Beach | شاطئ افتلقوت') keep their Latin part; labels made only of
+    non-Latin text, technical codes ('33/11'), plus codes or infrastructure noise ('TawiAtair PSS') are rejected.
+    """
+    if not isinstance(raw, str):
+        return ""
+    for part in _NAME_SEPARATOR_RE.split(clean_place_name(raw)):
+        latin = clean_place_name(_latin_tokens(part))
+        if sum(char.isalpha() for char in latin) < 3:
+            continue
+        if "/" in latin or is_technical_code(latin) or _PLUS_CODE_RE.search(latin) or _INFRA_NOISE_RE.search(latin):
+            continue
+        return latin
+    return ""
+
+
 def _stop_candidate_labels(stop: Mapping[str, Any]) -> list[str]:
-    labels = [str(stop.get("place_label") or "")]
+    labels = [clean_candidate_name(stop.get("place_label"))]
     for candidate in stop.get("candidates") or []:
         if isinstance(candidate, Mapping):
-            labels.append(str(candidate.get("place_label") or ""))
+            labels.append(clean_candidate_name(candidate.get("place_label")))
     return _dedupe_labels(labels)
 
 
 def _dedupe_labels(values: Iterable[str]) -> list[str]:
+    """Unique non-empty labels, first spelling kept, case-insensitive."""
     seen: list[str] = []
+    keys: set[str] = set()
     for value in values:
         text = value.strip() if isinstance(value, str) else ""
-        if text and text not in seen:
+        key = text.casefold()
+        if text and key not in keys:
+            keys.add(key)
             seen.append(text)
     return seen
 
@@ -1124,12 +1162,15 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
     else:
         custom_label, disabled = "", False
 
-    place_label = str(record.get("place_label") or "").strip() if is_stop else ""
-    region = str(record.get("region") or "").strip()
+    place_label = clean_candidate_name(record.get("place_label")) if is_stop else ""
+    region = _latin_only(record.get("region"))
     altitude = record.get("altitude_m") if is_stop else None
     altitude_m = altitude if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= ALTITUDE_LABEL_MIN_M else None
     candidates = _stop_candidate_labels(record) if is_stop else []
-    active = "" if disabled else (custom_label or place_label or region)
+    if is_stop and not candidates and region:
+        candidates = [region]  # no usable point of interest: the clean Latin region is the only candidate
+    # A user's custom_label is never filtered; the automatic choice falls back to the first clean candidate.
+    active = "" if disabled else (custom_label or place_label or (candidates[0] if candidates else region))
     return {
         "item": filename,
         "has_gps": True,

@@ -1141,5 +1141,86 @@ class ItemOverrideAndResolveTests(unittest.TestCase):
             self.assertFalse((other_target / "locations.json").exists())
 
 
+
+class CandidateCleanupTests(unittest.TestCase):
+    """Non-Latin noise is removed from the selector candidates; a custom label is never filtered (offline)."""
+
+    def _doc(self, stop_extra=None, overrides=None):
+        stop = {
+            "stop_id": "stop_001", "lat": 23.1, "lon": 58.5,
+            "start_time": "2026-05-01T08:00:00", "end_time": "2026-05-01T09:00:00",
+            "photo_count": 1, "video_count": 0, "items": ["day/a1.jpg"], "altitude_m": None,
+            "place_label": "", "category": "", "region": "", "country": "Oman", "candidates": [],
+            "custom_label": "", "disabled": False,
+        }
+        stop.update(stop_extra or {})
+        document = {
+            "version": L.SCHEMA_VERSION, "enabled": True, "updated_at": "2026-05-01T10:00:00",
+            "provider_summary": "google", "warnings": [], "stops": [stop], "in_transit": [],
+            "items_without_gps": [],
+        }
+        if overrides is not None:
+            document["item_overrides"] = overrides
+        return document
+
+    def test_arabic_only_candidates_leave_the_clean_region_as_active_label(self):
+        doc = self._doc({
+            "place_label": "زهور عرش الملهم", "region": "Tawi Atair, Dhofar Governorate, Oman",
+            "candidates": [
+                {"place_label": "صخرة تسونادي", "distance_m": 20},
+                {"place_label": "محطة طوي اعتير الفرعية للكهرباء جهد 33/11 كيلوفولت TawiAtair PSS", "distance_m": 40},
+            ],
+        })
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertEqual(info["candidates"], ["Tawi Atair, Dhofar Governorate, Oman"])
+        self.assertEqual(info["place_label"], "")
+        self.assertEqual(info["active_label"], "Tawi Atair, Dhofar Governorate, Oman")
+        self.assertEqual(info["region"], "Tawi Atair, Dhofar Governorate, Oman")
+
+    def test_bilingual_label_keeps_only_the_latin_part(self):
+        doc = self._doc({
+            "place_label": "Iftalqoot Beach | شاطئ افتلقوت",
+            "candidates": [{"place_label": "Baobab Trees أشجار التبلدي", "distance_m": 30}],
+            "region": "Dhofar",
+        })
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertEqual(info["place_label"], "Iftalqoot Beach")
+        self.assertEqual(info["active_label"], "Iftalqoot Beach")
+        self.assertEqual(info["candidates"], ["Iftalqoot Beach", "Baobab Trees"])
+
+    def test_technical_noise_is_rejected(self):
+        doc = self._doc({
+            "place_label": "Muzeum Narodowe",
+            "candidates": [
+                {"place_label": "TawiAtair PSS", "distance_m": 10},
+                {"place_label": "TU-V01", "distance_m": 12},
+                {"place_label": "Stacja 33/11 kV", "distance_m": 14},
+            ],
+        })
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertEqual(info["candidates"], ["Muzeum Narodowe"])
+
+    def test_candidates_are_unique_regardless_of_case(self):
+        doc = self._doc({
+            "place_label": "Muzeum Narodowe",
+            "candidates": [{"place_label": "muzeum narodowe", "distance_m": 5}],
+        })
+        self.assertEqual(L.resolve_item_location(doc, "day/a1.jpg")["candidates"], ["Muzeum Narodowe"])
+
+    def test_region_drops_non_latin_members(self):
+        doc = self._doc({"place_label": "", "region": "Dhofar, ظفار", "candidates": []})
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertEqual(info["region"], "Dhofar")
+        self.assertEqual(info["active_label"], "Dhofar")
+
+    def test_custom_label_is_always_kept_as_typed(self):
+        doc = self._doc(
+            {"place_label": "Iftalqoot Beach | شاطئ افتلقوت", "region": "Dhofar"},
+            overrides={"day/a1.jpg": {"custom_label": "زهور عرش الملهم"}},
+        )
+        info = L.resolve_item_location(doc, "day/a1.jpg")
+        self.assertEqual(info["custom_label"], "زهور عرش الملهم")
+        self.assertEqual(info["active_label"], "زهور عرش الملهم")
+
 if __name__ == "__main__":
     unittest.main()
