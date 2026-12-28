@@ -142,7 +142,7 @@ class GpsPayloadAndPromptTests(unittest.TestCase):
 
     def test_story_prompt_without_gps_has_no_gps_block(self):
         prompt = P._story_prompt("podróż", "ciepło", load_film_facts(None), [], min_scenes=1, max_scenes=5)
-        self.assertNotIn("gps_places", prompt)
+        self.assertNotIn('"gps_places"', prompt)
         self.assertNotIn(P.GPS_STORYBOARD_RULES, prompt)
 
     def test_story_prompt_with_gps_has_rules_and_style_dosing(self):
@@ -282,6 +282,148 @@ class RewritePromptAndUiTests(unittest.TestCase):
         self.assertNotIn("Dokumentalny · rzeczowy", html)
         self.assertIn("Trzy style osobiste używają miejsc z GPS oszczędnie", html)
 
+
+
+class PlaceFilterPart4Tests(unittest.TestCase):
+    def _single(self, place, category="", region="Dhofar", country="Oman", altitude=None):
+        doc = _doc([_stop(["d/x.jpg"], place=place, category=category, region=region, country=country,
+                          altitude=altitude)])
+        return L.build_ai_location_context(doc)["by_item"]["d/x.jpg"]
+
+    def test_geographic_name_with_empty_category_passes(self):
+        self.assertEqual(self._single("Fazayah Beach 2")["place"], "Fazayah Beach 2")
+        self.assertEqual(self._single("Wadi Hanan waterfalls")["place"], "Wadi Hanan waterfalls")
+        self.assertEqual(self._single("Salalah Rotana Resort", category="hotel")["place"], "Salalah Rotana Resort")
+
+    def test_unrecognisable_or_technical_names_without_category_are_rejected(self):
+        self.assertEqual(self._single("TawiAtair PSS")["place"], "")
+        self.assertEqual(self._single("Lorem Ipsum Dolor")["place"], "")
+        self.assertEqual(self._single("TU-V01")["place"], "")
+        self.assertEqual(self._single("Dhofar Park 33/11")["place"], "")
+        self.assertEqual(self._single("زهور عرش الملهم", category="park")["place"], "")
+        self.assertEqual(self._single("زهور عرش الملهم")["region"], "Dhofar")
+
+    def test_whole_word_keywords_only(self):
+        self.assertEqual(self._single("Parkinson Street")["place"], "")
+
+
+class VisualReviewGpsAndStyleTests(unittest.TestCase):
+    def _package(self):
+        from photo_inventory.ai.visual_review import VisualCandidate, VisualReviewPackage
+        candidate = VisualCandidate(
+            alias="A01", photo_id="000000000001", media_type="photo",
+            scene={"scene_order": 1, "scene_type": "photo", "photo_id": "000000000001", "caption": "",
+                   "duration_s": 5.0, "facts_used": [], "uncertain": False},
+            media={"photo_id": "000000000001", "media_type": "photo"},
+            moment_id=None, vision_notes="Biały parasol nad krzesłami", image_bytes=None,
+        )
+        return VisualReviewPackage(
+            candidates=(candidate,), alias_to_photo_id={"A01": "000000000001"},
+            photo_id_to_alias={"000000000001": "A01"}, thumbnail_count=0, thumbnails_bytes=0,
+            candidates_without_preview=1,
+        )
+
+    def _parts(self, *, style, gps):
+        from photo_inventory.ai.pipeline import FilmFacts, _storyboard_visual_review_contents
+        package = self._package()
+        scene = package.candidates[0].scene
+        parts = _storyboard_visual_review_contents(
+            package, facts=FilmFacts("", frozenset(), None, None), topic="podróż", tone="rzeczowy", concept=None,
+            stage_one={"title": "Wyjazd", "scenes": [scene]}, answers="", ordering_mode="auto", focus_person=None,
+            narrator_mode="auto", narrator_voice="we", participants=None, pace="naturalne",
+            narration_mode="voiceover", min_scenes=1, max_scenes=2, style_examples=[],
+            gps_places=gps, story_style=style,
+        )
+        return "\n".join(part.text for part in parts if isinstance(getattr(part, "text", None), str))
+
+    GPS = {"trip_summary": "Kraje: Oman.", "by_photo_id": {
+        "000000000001": {"place": "Jabal Samhan", "region": "Dhofar", "altitude_m": 1264}}}
+
+    def test_stage_two_protects_gps_names_and_bans_dry_inventory(self):
+        text = self._parts(style="warm", gps=self.GPS)
+        self.assertIn("NIE usuwaj nazwy miejsca ani wysokości", text)
+        self.assertIn("równorzędnym, zweryfikowanym źródłem", text)
+        self.assertIn("Zakaz suchego inwentarza", text)
+        self.assertIn("miejsce=Jabal Samhan", text)
+        self.assertIn("gps_places", text)
+
+    def test_stage_two_without_gps_has_no_gps_block(self):
+        text = self._parts(style="documentary", gps=None)
+        self.assertNotIn("NIE usuwaj nazwy miejsca", text)
+        self.assertNotIn('"gps_places"', text)
+
+    def test_stage_two_documentary_budget_is_larger_only_for_documentary(self):
+        documentary = self._parts(style="documentary", gps=self.GPS)
+        warm = self._parts(style="warm", gps=self.GPS)
+        self.assertIn("10–14 słów", documentary)
+        self.assertNotIn("10–14 słów", warm)
+        self.assertIn("4–8 słów", warm)
+
+    def test_user_disabled_candidate_gets_no_gps_label(self):
+        from photo_inventory.ai.pipeline import _gps_candidate_place
+        self.assertIsNone(_gps_candidate_place({"by_photo_id": {"000000000001": {"user_disabled": True}}}, "000000000001"))
+        self.assertIsNone(_gps_candidate_place(None, "000000000001"))
+        self.assertEqual(_gps_candidate_place(self.GPS, "000000000001"), "Jabal Samhan")
+
+
+class StylePromptPart4Tests(unittest.TestCase):
+    def test_documentary_directive_is_rewritten_and_not_dry(self):
+        from photo_inventory.ai.pipeline import STORY_STYLE_DIRECTIVES
+        directive = STORY_STYLE_DIRECTIVES["documentary"]
+        self.assertIn("REPORTAŻ", directive)
+        self.assertNotIn("faktograficzn", directive)
+        self.assertNotIn("kamera", directive)
+        self.assertNotIn("Przy brzegu woda jest płytka", directive)
+        self.assertIn("nie kopiuj", directive)
+
+    def test_dry_inventory_ban_is_in_shared_narration_rules_for_all_styles(self):
+        from photo_inventory.ai import pipeline as P
+        self.assertIn("Zakaz suchego inwentarza we wszystkich stylach", P.NARRATION_STYLE_RULES)
+        self.assertIn("Zakaz suchego inwentarza", P.CONCEPTS_SYSTEM_INSTRUCTION)
+        self.assertIn("Zakaz suchego inwentarza", P.STORYBOARD_SYSTEM_INSTRUCTION)
+
+    def test_stage_one_prompt_documentary_budget_and_active_gps_names(self):
+        from photo_inventory.ai import pipeline as P
+        payload = {"trip_summary": "Kraje: Oman.", "by_photo_id": {"000000000001": {"place": "Fazayah"}}}
+        documentary = P._story_prompt("t", "t", P.load_film_facts(None), [], min_scenes=1, max_scenes=5,
+                                      gps_places=payload, story_style="documentary")
+        warm = P._story_prompt("t", "t", P.load_film_facts(None), [], min_scenes=1, max_scenes=5,
+                               gps_places=payload, story_style="warm")
+        self.assertIn("10–14 słów", documentary)
+        self.assertNotIn("10–14 słów", warm)
+        self.assertIn("AKTYWNE NAZWY", documentary)
+        self.assertIn("„Fazayah Beach 2” → „na plaży Fazayah”", documentary)
+        self.assertIn("gps_places", documentary.split("JSON wejściowy")[0])
+
+    def test_caption_of_twelve_words_keeps_seven_seconds(self):
+        from photo_inventory.ai.pipeline import _validate_storyboard
+        scene = {"scene_order": 1, "scene_type": "photo", "photo_id": "000000000001",
+                 "caption": "Pod arkadami ruch na chwilę zwalnia, a światło prowadzi wzrok w głąb sali.",
+                 "duration_s": 7.0, "facts_used": [], "uncertain": False}
+        result = _validate_storyboard(
+            {"title": "Film", "scenes": [scene]}, allowed_photo_ids={"000000000001"},
+            allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=6, allowed_video_media={},
+            include_videos=False, video_default_clip_s=5.0,
+        )
+        self.assertEqual(result["scenes"][0]["duration_s"], 7.0)
+        too_long = dict(scene, duration_s=8.0)
+        result = _validate_storyboard(
+            {"title": "Film", "scenes": [too_long]}, allowed_photo_ids={"000000000001"},
+            allowed_fact_ids=frozenset(), min_scenes=1, max_scenes=6, allowed_video_media={},
+            include_videos=False, video_default_clip_s=5.0,
+        )
+        self.assertEqual(result["scenes"][0]["duration_s"], 4.0)
+
+
+class UiStaleLocationMessagePart4Tests(unittest.TestCase):
+    def test_location_errors_are_cleared_when_storyboard_or_project_changes(self):
+        import re
+        html = (Path(__file__).resolve().parents[1] / "photo_inventory" / "creator_ui.html").read_text(encoding="utf-8")
+        for name in ("renderEditor(storyboard)", "openProject(id)"):
+            start = html.index(name)
+            body = html[start:start + 400]
+            self.assertIn("locationErrors.clear()", body, name)
+        self.assertIsNotNone(re.search(r"locationErrors\.delete\(item\);", html))
 
 if __name__ == "__main__":
     unittest.main()

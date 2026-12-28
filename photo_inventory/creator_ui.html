@@ -2741,6 +2741,7 @@
         updateCustomScenes();
       }
       async function openProject(id) {
+        locationErrors.clear(); // errors belong to the project that produced them
         if (project?.project_id && project.project_id !== id) clearProjectDraft(project.project_id);
         clearTransientMessages();
         resetTransientProjectUi();
@@ -4084,6 +4085,7 @@
         return section;
       }
       function renderEditor(storyboard) {
+        locationErrors.clear(); // a message from the previous storyboard must not stick to a scene with the same file
         if (!storyboard?.scenes) return;
         if (step2Mode === "editor") $("editor").classList.remove("hidden");
         $("storyboardTitle").value = storyboard.title || project.state.title || "";

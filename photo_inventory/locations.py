@@ -1210,15 +1210,33 @@ def _latin_only(value: Any) -> str:
     return ", ".join(kept)
 
 
+# Words that make an uncategorised Latin name a recognisable place (EN and PL, matched as whole words).
+GEO_PLACE_KEYWORDS = (
+    "beach", "bay", "coast", "cliff", "mountain", "mount", "jabal", "jebel", "peak", "valley", "wadi",
+    "canyon", "gorge", "waterfall", "falls", "lake", "lagoon", "island", "desert", "oasis", "dune", "forest",
+    "park", "garden", "reserve", "view", "viewpoint", "lookout", "mosque", "temple", "shrine", "church",
+    "cathedral", "castle", "fort", "palace", "ruins", "museum", "harbor", "harbour", "marina", "resort",
+    "old town", "plaża", "zatoka", "góra", "dolina", "wodospad", "zamek", "twierdza", "pałac", "meczet",
+    "świątynia", "klif",
+)
+_GEO_KEYWORD_RE = re.compile(
+    r"(?<![^\W\d_])(?:"
+    + "|".join(re.escape(word) for word in sorted(GEO_PLACE_KEYWORDS, key=len, reverse=True))
+    + r")(?![^\W\d_])",
+    re.IGNORECASE,
+)
+
+
+def _has_geo_keyword(name: str) -> bool:
+    return bool(_GEO_KEYWORD_RE.search(name))
+
+
 def _confident_auto_place(name: str, category: str) -> bool:
-    """An automatically found name is passed to the AI only when it is Latin, categorised and not technical."""
-    return (
-        bool(name)
-        and is_latin_name(name)
-        and bool(category.strip())
-        and not is_technical_code(name)
-        and not _PLUS_CODE_RE.search(name)
-    )
+    """An automatically found name is passed to the AI when it is Latin, not technical, and either
+    categorised or a recognisable geographic name (e.g. 'Fazayah Beach 2' with an empty category)."""
+    if not name or not is_latin_name(name) or is_technical_code(name) or _PLUS_CODE_RE.search(name) or "/" in name:
+        return False
+    return bool(category.strip()) or _has_geo_keyword(name)
 
 
 def build_ai_location_context(locations_data: Any, item_names: Iterable[str] | None = None) -> dict[str, Any]:
