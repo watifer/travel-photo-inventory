@@ -138,3 +138,27 @@ STORYBOARD_RESPONSE_SCHEMA = {
     # Ordering improves generation stability; it does not establish story logic.
     "propertyOrdering": ["title", "story_plan", "scenes"],
 }
+
+# Targeted scene patch: only the caption/timing/fact fields of the scenes the user named.
+STORYBOARD_PATCH_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "scene_order": {"type": "integer"},
+                    "caption": {"type": "string"},
+                    "duration_s": {"type": "number"},
+                    "uncertain": {"type": "boolean"},
+                    "facts_used": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["scene_order", "caption", "duration_s", "uncertain", "facts_used"],
+                "propertyOrdering": ["scene_order", "caption", "duration_s", "uncertain", "facts_used"],
+            },
+        },
+    },
+    "required": ["scenes"],
+    "propertyOrdering": ["scenes"],
+}

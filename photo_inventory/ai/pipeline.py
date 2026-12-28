@@ -31,6 +31,7 @@ from ..project_scan import (
     safe_project_id,
 )
 from .client import AiError, call_with_retry, create_client, http_status_code, list_generate_content_models
+from . import usage_log
 from .place_facts import choose_fact
 from .config import (
     DEFAULT_MAX_RETRIES,
@@ -46,7 +47,12 @@ from .config import (
     load_film_facts,
     resolve_topic_tone,
 )
-from .schemas import STORYBOARD_RESPONSE_SCHEMA, STORY_CONCEPTS_RESPONSE_SCHEMA, VISION_RESPONSE_SCHEMA
+from .schemas import (
+    STORYBOARD_PATCH_RESPONSE_SCHEMA,
+    STORYBOARD_RESPONSE_SCHEMA,
+    STORY_CONCEPTS_RESPONSE_SCHEMA,
+    VISION_RESPONSE_SCHEMA,
+)
 from ..video_comments import normalize_comments
 from .style_metrics import compute_style_metrics
 from .vision_audit import (
@@ -740,6 +746,7 @@ def _generate_config(
     *,
     temperature: float | None = None,
     timeout_ms: int | None = None,
+    thinking_budget: int | None = None,
 ) -> Any:
     try:
         from google.genai import types
@@ -760,9 +767,47 @@ def _generate_config(
                 timeout=timeout_ms,
                 retry_options=types.HttpRetryOptions(attempts=1),
             )
+        if thinking_budget is not None:
+            config_options["thinking_config"] = types.ThinkingConfig(thinking_budget=thinking_budget)
         return types.GenerateContentConfig(**config_options)
     except Exception as exc:
         raise AiError(f"Nie można przygotować konfiguracji structured output ({type(exc).__name__}).") from exc
+
+
+# Thinking budgets for storyboard calls. Creation without feedback keeps the model default.
+PATCH_THINKING_BUDGET = 128
+TEXT_ONLY_THINKING_BUDGET = 256
+FULL_REVISE_THINKING_BUDGET = 512
+PATCH_MAX_OUTPUT_TOKENS = 2048
+
+
+def _thinking_rejected(error: BaseException) -> bool:
+    return http_status_code(error) == 400 and "thinking" in str(error).lower()
+
+
+def _call_model_logged(
+    gemini: Any,
+    *,
+    model: str,
+    contents: Any,
+    label: str,
+    build_config: Callable[[int | None], Any],
+    thinking_budget: int | None = None,
+) -> Any:
+    """One generate_content call, printed as [AI-USAGE]. A 400 that rejects thinking_config is retried once without it."""
+    started = time.monotonic()
+    try:
+        try:
+            response = gemini.models.generate_content(model=model, contents=contents, config=build_config(thinking_budget))
+        except Exception as exc:
+            if thinking_budget is None or not _thinking_rejected(exc):
+                raise
+            response = gemini.models.generate_content(model=model, contents=contents, config=build_config(None))
+    except Exception:
+        usage_log.record_call(label, model, time.monotonic() - started, None, failed=True)
+        raise
+    usage_log.record_call(label, model, time.monotonic() - started, response)
+    return response
 
 
 _MAX_OUTPUT_TOKENS_RETRY_LIMIT = 32768
@@ -1546,6 +1591,21 @@ def _revision_storyboard_view(storyboard: Any, allowed_fact_ids: frozenset[str])
     return {**storyboard, "scenes": scenes}
 
 
+PACE_GUIDANCE: dict[str, str] = {
+    "spokojne": "podpisane 5.5–6.5 s, bez podpisu około 4.5 s, przejście 1.2 s; pełniejsze zdania",
+    "naturalne": "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s, przejście 1.0 s",
+    "dynamiczne": "podpisane 3.5–4.2 s, bez podpisu 2.5–3.0 s, przejście 0.7 s; zwięzłe podpisy",
+}
+
+
+TEXT_ONLY_PROMPT_RULE = (
+    "Tryb „zachowaj zdjęcia”: lista i kolejność photo_id w existing_storyboard_to_revise mają pozostać dokładnie takie same "
+    "(ta sama liczba scen zdjęciowych, bez nowych zdjęć i bez usuwania). Zmieniaj wyłącznie podpisy (caption), duration_s, "
+    "uncertain, facts_used oraz, jeśli feedback o nie prosi, plansze title_card i komentarze. Dane zdjęć dostajesz tylko dla "
+    "wykorzystanych w storyboardzie."
+)
+
+
 def _story_prompt(
     topic: str,
     tone: str,
@@ -1570,13 +1630,10 @@ def _story_prompt(
     narration_mode: str = "subtitles",
     include_videos: bool = False,
     video_default_clip_s: float = 5.0,
+    text_only: bool = False,
 ) -> str:
     narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
-    pace_guidance = {
-        "spokojne": "podpisane 5.5–6.5 s, bez podpisu około 4.5 s, przejście 1.2 s; pełniejsze zdania",
-        "naturalne": "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s, przejście 1.0 s",
-        "dynamiczne": "podpisane 3.5–4.2 s, bez podpisu 2.5–3.0 s, przejście 0.7 s; zwięzłe podpisy",
-    }.get(pace, "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s")
+    pace_guidance = PACE_GUIDANCE.get(pace, "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s")
     payload = {
         "topic": topic,
         "tone": tone,
@@ -1613,6 +1670,8 @@ def _story_prompt(
         "Przerób istniejący storyboard zgodnie z feedbackiem, zachowując jego sensowną resztę, kolejność i zgodność photo_id. "
         if feedback else "Ułóż spójny storyboard całej historii po polsku. "
     )
+    if text_only:
+        action += TEXT_ONLY_PROMPT_RULE + " "
     voiceover_guidance = (
         "W aktywnym trybie lektora podpisy mają brzmieć naturalnie czytane na głos; unikaj skrótów, ukośników i nawiasów. "
         if narration_mode == "voiceover" else ""
@@ -2262,6 +2321,53 @@ VIDEO_WORD_RE = re.compile(r"wideo|video|klip|film|nagran", re.IGNORECASE)
 # Prefix of the user-visible notice when an explicit comment request yields no comments.
 VIDEO_COMMENT_MISS_PREFIX = "AI nie dodało komentarzy"
 SCENE_NUMBERS_RE = re.compile(r"\bscen\w*\s+(\d{1,3}(?:\s*(?:,|i|oraz|lub)\s*\d{1,3})*)", re.IGNORECASE)
+# Words that change the structure or the whole film: never a targeted patch.
+PATCH_EXCLUDE_RE = re.compile(
+    "|".join(re.escape(word) for word in (
+        "podmień", "podmien", "zamień", "zamien", "inne zdjęcie", "inny kadr", "dodaj scen", "wstaw scen",
+        "usuń scen", "usun scen", "wyrzuć scen", "wyrzuc scen", "przestaw", "kolejnoś", "kolejnos", "chronolog",
+        "plansz", "tytuł filmu", "tytul filmu", "wszystkie scen", "wszystkich", "cały film", "cały scenariusz",
+        "całego", "caly film", "wszędzie", "wszedzie", "w każdej scenie", "w całym", "nowy pomysł", "nową koncepcj",
+        "skróć film", "wydłuż film", "dodaj klip", "dodaj wideo", "usuń klip", "klipy",
+    )),
+    re.IGNORECASE,
+)
+# Structural verbs for the text-only path (ordinary words like "usuń puste podpisy" stay allowed).
+STRUCTURE_EDIT_RE = re.compile(
+    r"(dodaj|usuń|usun|wstaw|wyrzuć|wyrzuc|przestaw|podmień|podmien|zamień|zamien)\s+(scen|zdj|kadr|klip|wideo|plansz)"
+    r"|przestaw|kolejnoś|kolejnos|chronolog|podmień|podmien|zamień|zamien",
+    re.IGNORECASE,
+)
+# Explicit "keep the photos, change only the texts" wording.
+TEXT_ONLY_REQUEST_RE = re.compile(
+    r"zachowaj\s+(obecne\s+|te\s+)?zdj|nie\s+zmieniaj\s+zdj|te\s+same\s+zdj|"
+    r"tylko\s+(podpisy|teksty|opisy)|same\s+(podpisy|opisy|teksty)",
+    re.IGNORECASE,
+)
+
+
+def classify_feedback_edit(feedback: Any, scenes: Any) -> tuple[str, tuple[int, ...]]:
+    """Pick the cheapest safe revision path. Returns (mode, scene_numbers), mode in patch | text_only | full.
+
+    Scene numbers are 1-based positions in the current storyboard. Anything unclear, or any video scene,
+    keeps the full path, which is always correct.
+    """
+    if not isinstance(feedback, str) or not feedback.strip() or not isinstance(scenes, list) or not scenes:
+        return "full", ()
+    text = feedback.strip()
+    if any(isinstance(scene, dict) and scene.get("scene_type") == "video" for scene in scenes):
+        return "full", ()
+    if VIDEO_WORD_RE.search(text):
+        return "full", ()
+    numbers: set[int] = set()
+    for match in SCENE_NUMBERS_RE.finditer(text):
+        numbers.update(int(value) for value in re.findall(r"\d+", match.group(1)))
+    structural = bool(PATCH_EXCLUDE_RE.search(text) or STRUCTURE_EDIT_RE.search(text))
+    if numbers and len(numbers) <= 3 and all(1 <= number <= len(scenes) for number in numbers) and not structural:
+        return "patch", tuple(sorted(numbers))
+    if TEXT_ONLY_REQUEST_RE.search(text) and not PATCH_EXCLUDE_RE.search(text) and not STRUCTURE_EDIT_RE.search(text):
+        return "text_only", ()
+    return "full", ()
 
 
 def _video_comment_scope(feedback: Any) -> tuple[bool, frozenset[int] | None]:
@@ -3303,6 +3409,187 @@ def _restore_visual_chronology(
     return result
 
 
+PATCH_SYSTEM_INSTRUCTION = """Poprawiasz wyłącznie wskazane sceny istniejącego storyboardu po polsku. Zwracasz łatkę: nowy caption, duration_s, uncertain i facts_used tylko dla scen z listy scenes_to_edit. context_scenes są wyłącznie kontekstem ciągłości: nie zwracaj ich i nie zmieniaj. Nie dodawaj ani nie usuwaj scen, nie zmieniaj photo_id ani kolejności. Nie wymyślaj faktów, nazw ani osób; nazwy miejsc i fakty bierz z user_feedback, facts_md lub gps_places. facts_used może zawierać wyłącznie identyfikatory z allowed_fact_ids. Caption zamykaj składniowo; bez wiszących zawieszeń i wielokropków."""
+
+
+def _gps_places_subset(gps_places: Any, photo_ids: set[str]) -> dict[str, Any] | None:
+    """The GPS places of the given photos only (plus the short trip summary)."""
+    if not isinstance(gps_places, Mapping) or not isinstance(gps_places.get("by_photo_id"), Mapping):
+        return None
+    subset = {photo_id: value for photo_id, value in gps_places["by_photo_id"].items() if photo_id in photo_ids}
+    trip_summary = gps_places.get("trip_summary") if isinstance(gps_places.get("trip_summary"), str) else ""
+    if not subset and not trip_summary:
+        return None
+    return {"trip_summary": trip_summary, "by_photo_id": subset}
+
+
+def _patch_scene_view(scene: dict[str, Any], number: int, allowed_fact_ids: frozenset[str]) -> dict[str, Any]:
+    facts_used = scene.get("facts_used") if isinstance(scene.get("facts_used"), list) else []
+    return {
+        "scene_order": number,
+        "scene_type": scene.get("scene_type", "photo"),
+        "photo_id": scene.get("photo_id"),
+        "caption": scene.get("caption", ""),
+        "duration_s": scene.get("duration_s"),
+        "uncertain": bool(scene.get("uncertain", False)),
+        "facts_used": [value for value in facts_used if isinstance(value, str) and value in allowed_fact_ids],
+    }
+
+
+def _apply_patch_response(data: Any, scenes: list[dict[str, Any]], targets: set[int], context: set[int]) -> list[dict[str, Any]]:
+    """Copy the scenes and overwrite only caption, duration_s, uncertain and facts_used of the named scenes.
+
+    Raises ValueError for any answer that is not exactly the requested scenes.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("scenes"), list):
+        raise ValueError("łatka nie zawiera listy scenes")
+    merged = [dict(scene) for scene in scenes]
+    seen: set[int] = set()
+    for item in data["scenes"]:
+        if not isinstance(item, dict):
+            raise ValueError("pozycja łatki nie jest obiektem")
+        number = item.get("scene_order")
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise ValueError("scene_order musi być liczbą całkowitą")
+        if number in context:
+            continue  # echoed context: ignored, never applied
+        if number not in targets or number in seen:
+            raise ValueError(f"nieoczekiwana scena {number} w łatce")
+        seen.add(number)
+        caption, duration, uncertain, facts_used = item.get("caption"), item.get("duration_s"), item.get("uncertain"), item.get("facts_used")
+        if not isinstance(caption, str):
+            raise ValueError("caption musi być tekstem")
+        if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not math.isfinite(float(duration)):
+            raise ValueError("duration_s musi być liczbą")
+        if not isinstance(uncertain, bool):
+            raise ValueError("uncertain musi być wartością logiczną")
+        if not isinstance(facts_used, list) or not all(isinstance(value, str) for value in facts_used):
+            raise ValueError("facts_used musi być listą tekstów")
+        scene = merged[number - 1]
+        scene["caption"] = caption.strip()
+        scene["duration_s"] = round(float(duration), 2)
+        scene["uncertain"] = uncertain
+        scene["facts_used"] = list(facts_used)
+    if seen != targets:
+        raise ValueError("łatka nie zawiera wszystkich wskazanych scen")
+    return merged
+
+
+def _run_storyboard_patch(
+    *,
+    gemini: Any,
+    config: Any,
+    sleep: Callable[[float], None],
+    output: TextIO,
+    existing_storyboard: dict[str, Any],
+    targets: tuple[int, ...],
+    facts: FilmFacts,
+    vision_notes: list[dict[str, Any]],
+    gps_places: Any,
+    feedback: str,
+    topic: str,
+    tone: str,
+    story_style: str,
+    pace: str,
+    narrator_voice: str,
+    narration_mode: str,
+    allowed_ids: set[str],
+    moments_document: dict[str, Any],
+    include_videos: bool,
+    video_default_clip_s: float,
+    ordering_mode: str,
+    concept_beats: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Targeted scene patch: a small request for the named scenes only. None means: use the full path."""
+    scenes = [scene for scene in existing_storyboard["scenes"] if isinstance(scene, dict)]
+    if any(scene.get("scene_order", index + 1) != index + 1 for index, scene in enumerate(scenes)):
+        print("Poprawka wskazanych scen pominięta (kolejność scen w pliku); używam pełnej rewizji.", file=output)
+        return None
+    target_set = set(targets)
+    window = {number for target in targets for number in (target - 1, target, target + 1) if 1 <= number <= len(scenes)}
+    context_set = window - target_set
+    photo_ids = {scenes[number - 1].get("photo_id") for number in window if isinstance(scenes[number - 1].get("photo_id"), str)}
+    edit_views = [_patch_scene_view(scenes[number - 1], number, facts.ids) for number in sorted(target_set)]
+    context_views = [_patch_scene_view(scenes[number - 1], number, facts.ids) for number in sorted(context_set)]
+    notes = [
+        {"photo_id": item["photo_id"], "vision_notes": item.get("vision_notes", "")}
+        for item in vision_notes if isinstance(item, dict) and item.get("photo_id") in photo_ids
+    ]
+    payload: dict[str, Any] = {
+        "user_feedback": feedback,
+        "topic": topic,
+        "tone": tone,
+        "story_style": story_style,
+        "pace": pace,
+        "narrator_voice": narrator_voice,
+        "narration_mode": narration_mode,
+        "scenes_to_edit": edit_views,
+        "context_scenes": context_views,
+        "vision_notes": notes,
+        "allowed_fact_ids": sorted(facts.ids),
+    }
+    gps_subset = _gps_places_subset(gps_places, photo_ids)
+    if gps_subset:
+        payload["gps_places"] = gps_subset
+    if facts.ids:
+        payload["facts_md"] = facts.text
+    pace_text = PACE_GUIDANCE.get(pace, PACE_GUIDANCE["naturalne"])
+    prompt = (
+        "Popraw wyłącznie sceny z scenes_to_edit według user_feedback. Zwróć łatkę tylko dla tych scen "
+        "(scene_order, caption, duration_s, uncertain, facts_used); caption krótki i kompletny, zgodny z tonem. "
+        "Jeśli feedback nie dotyczy danej sceny, zwróć jej caption bez zmian. "
+        + _narrator_guidance(narrator_voice) + " "
+        + ("W aktywnym trybie lektora podpisy mają brzmieć naturalnie czytane na głos. " if narration_mode == "voiceover" else "")
+        + f"Tempo {pace}: {pace_text}. "
+        + "JSON wejściowy:\n" + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    system_instruction = PATCH_SYSTEM_INSTRUCTION + "\n\n" + EDIT_STYLE_OVERRIDE_RULE + "\n\n" + _story_style_instruction(story_style)
+    label = "storyboard_patch scena " + ", ".join(str(number) for number in sorted(target_set))
+    print(f"Szybka poprawka: sceny {', '.join(str(n) for n in sorted(target_set))} (Etap 1 pominięty, bez Vision).", file=output)
+    try:
+        response = call_with_retry(
+            lambda: _call_model_logged(
+                gemini,
+                model=config.model,
+                contents=prompt,
+                label=label,
+                build_config=lambda budget: _generate_config(
+                    STORYBOARD_PATCH_RESPONSE_SCHEMA, system_instruction, PATCH_MAX_OUTPUT_TOKENS, thinking_budget=budget,
+                ),
+                thinking_budget=PATCH_THINKING_BUDGET,
+            ),
+            max_retries=config.max_retries,
+            initial_delay_s=config.retry_initial_delay_s,
+            max_delay_s=config.retry_max_delay_s,
+            sleep=sleep,
+            model=config.model,
+        )
+        merged = _apply_patch_response(_response_json(response), scenes, target_set, context_set)
+        response_doc: dict[str, Any] = {"title": existing_storyboard.get("title") or "", "scenes": merged}
+        if isinstance(existing_storyboard.get("story_plan"), list):
+            response_doc["story_plan"] = existing_storyboard["story_plan"]
+        return _validate_storyboard(
+            response_doc,
+            allowed_photo_ids=allowed_ids,
+            allowed_fact_ids=facts.ids,
+            min_scenes=len(merged),
+            max_scenes=len(merged),
+            allowed_video_media={},
+            existing_video_refs={},
+            include_videos=include_videos,
+            video_default_clip_s=video_default_clip_s,
+            allowed_moment_ids=_moment_ids(moments_document),
+            existing_storyboard_to_revise=existing_storyboard,
+            concept_beats=concept_beats,
+            ordering_mode=ordering_mode,
+            comment_feedback=feedback,
+        )
+    except Exception as exc:
+        reason = type(exc).__name__ + (f": {str(exc)[:160]}" if str(exc) else "")
+        print(f"Szybka poprawka nie powiodła się ({reason}); używam pełnej rewizji.", file=output)
+        return None
+
+
 def run_storyboard(
     project_id: str,
     *,
@@ -3571,17 +3858,104 @@ def run_storyboard(
         storyboard_system_instruction += "\n\n" + EDIT_STYLE_OVERRIDE_RULE
     storyboard_system_instruction += "\n\n" + _story_style_instruction(story_style)
     review_system_instruction = VISUAL_REVIEW_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style)
+    edit_mode, edit_scene_numbers = classify_feedback_edit(
+        feedback_text, existing_storyboard.get("scenes") if feedback_text and existing_storyboard else None,
+    )
+    if edit_mode == "patch" and existing_storyboard is not None:
+        patched = _run_storyboard_patch(
+            gemini=gemini,
+            config=config,
+            sleep=sleep,
+            output=output,
+            existing_storyboard=existing_storyboard,
+            targets=edit_scene_numbers,
+            facts=facts,
+            vision_notes=vision_notes,
+            gps_places=gps_places,
+            feedback=feedback_text,
+            topic=resolved_topic,
+            tone=resolved_tone,
+            story_style=story_style,
+            pace=selected_pace,
+            narrator_voice=narrator_voice,
+            narration_mode=narration_mode,
+            allowed_ids={photo["photo_id"] for photo in photos if photo.get("media_type", "photo") != "video"},
+            moments_document=moments_document,
+            include_videos=include_videos,
+            video_default_clip_s=video_default_clip_s,
+            ordering_mode=ordering_mode,
+            concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+        )
+        if patched is not None:
+            storyboard = dict(patched)
+            validation_messages = storyboard.pop("_validation_warnings", [])
+            for warning in validation_messages:
+                print(f"Ostrzeżenie: {warning}", file=output)
+            for key in ("story_threads", "visual_review", "concept_title"):
+                if key not in storyboard and key in existing_storyboard:
+                    storyboard[key] = existing_storyboard[key]
+            media_by_id = {
+                item.get("photo_id"): item for item in all_photos
+                if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+            }
+            storyboard.update({
+                "pace": selected_pace,
+                "concept_id": effective_concept,
+                "ordering_mode": ordering_mode,
+                "focus_person": focus_person,
+                "narrator_mode": narrator_mode,
+                "narrator_voice": narrator_voice,
+                "participants": participants or "",
+            })
+            storyboard["plan_checks"] = _build_plan_checks(
+                storyboard, ordering_mode=ordering_mode, media_by_id=media_by_id,
+                concept_beats=concept_data.get("beats") if isinstance(concept_data, dict) and isinstance(concept_data.get("beats"), list) else None,
+                normalizations=storyboard.get("plan_checks", {}).get("normalizations", []),
+            )
+            storyboard["style_metrics"] = compute_style_metrics(storyboard)
+            _atomic_write_json(target, storyboard)
+            preview_path = _write_storyboard_preview(folder, storyboard, photos)
+            print(
+                f"Poprawiono wskazane sceny ({', '.join(str(n) for n in edit_scene_numbers)}); "
+                f"zapisano storyboard: {target} ({len(storyboard['scenes'])} scen).",
+                file=output,
+            )
+            print(f"Lokalny podgląd HTML: {preview_path}", file=output)
+            return {
+                "dry_run": False,
+                "model": config.model,
+                "photo_count": len(vision_notes),
+                "scene_count": len(storyboard["scenes"]),
+                "pace": selected_pace,
+                "api_calls": 1,
+                "edit_mode": "patch",
+                "patched_scene_numbers": list(edit_scene_numbers),
+                "storyboard_preview": str(preview_path),
+                "style_metrics": storyboard["style_metrics"],
+            }
+        edit_mode = "full"
+    text_only_mode = edit_mode == "text_only"
     current_output_tokens = config.storyboard_max_output_tokens
-    request_config = _generate_config(STORYBOARD_RESPONSE_SCHEMA, storyboard_system_instruction, current_output_tokens)
+    existing_photo_ids: set[str] = set()
+    if text_only_mode and existing_storyboard is not None:
+        existing_photo_ids = {
+            scene.get("photo_id") for scene in existing_storyboard["scenes"]
+            if isinstance(scene, dict) and isinstance(scene.get("photo_id"), str)
+        }
     moments = _moments_prompt_data(
         moments_document,
-        {photo["photo_id"] for photo in photos},
+        existing_photo_ids if text_only_mode else {photo["photo_id"] for photo in photos},
     )
+    prompt_vision_notes = (
+        [item for item in vision_notes if isinstance(item, dict) and item.get("photo_id") in existing_photo_ids]
+        if text_only_mode else vision_notes
+    )
+    prompt_gps = _gps_places_subset(gps_places, existing_photo_ids) if text_only_mode else gps_places
     prompt = _story_prompt(
         resolved_topic,
         resolved_tone,
         facts,
-        vision_notes,
+        prompt_vision_notes,
         min_scenes=stage_one_min_scenes,
         max_scenes=stage_one_max_scenes,
         pace=selected_pace,
@@ -3590,7 +3964,7 @@ def run_storyboard(
         feedback=feedback_text or None,
         existing_storyboard=existing_storyboard,
         moments=moments,
-        gps_places=gps_places,
+        gps_places=prompt_gps,
         story_style=story_style,
         ordering_mode=ordering_mode,
         focus_person=focus_person,
@@ -3600,6 +3974,7 @@ def run_storyboard(
         narration_mode=narration_mode,
         include_videos=include_videos,
         video_default_clip_s=video_default_clip_s,
+        text_only=text_only_mode,
     )
     if progress_callback is not None:
         if visual_review_planned:
@@ -3609,10 +3984,33 @@ def run_storyboard(
     storyboard_api_calls = 0
     visual_review_api_calls = 0
 
+    stage_label = "storyboard_stage1" if not feedback_text else f"storyboard_revise {edit_mode}"
+    stage_thinking = None if not feedback_text else (
+        TEXT_ONLY_THINKING_BUDGET if text_only_mode else FULL_REVISE_THINKING_BUDGET
+    )
+
+    stage_configs: dict[tuple[int, int | None], Any] = {}
+
+    def stage_config(budget: int | None) -> Any:
+        # One config object per (output limit, thinking budget): a same-limit retry reuses it.
+        key = (current_output_tokens, budget)
+        if key not in stage_configs:
+            stage_configs[key] = _generate_config(
+                STORYBOARD_RESPONSE_SCHEMA, storyboard_system_instruction, current_output_tokens, thinking_budget=budget,
+            )
+        return stage_configs[key]
+
     def generate_stage_one() -> Any:
         nonlocal storyboard_api_calls
         storyboard_api_calls += 1
-        return gemini.models.generate_content(model=config.model, contents=prompt, config=request_config)
+        return _call_model_logged(
+            gemini,
+            model=config.model,
+            contents=prompt,
+            label=stage_label,
+            build_config=stage_config,
+            thinking_budget=stage_thinking,
+        )
 
     stage_one_response: dict[str, Any] | None = None
     for attempt in (1, 2):
@@ -3643,11 +4041,6 @@ def run_storyboard(
                 ) from exc
             if exc.truncated:
                 current_output_tokens = _next_output_token_limit(current_output_tokens)
-                request_config = _generate_config(
-                    STORYBOARD_RESPONSE_SCHEMA,
-                    storyboard_system_instruction,
-                    current_output_tokens,
-                )
             print(
                 f"Krok 1 (storyboard): ponawiam po {exc.reason_code}; "
                 f"limit tokenów wyjściowych: {current_output_tokens}.",
@@ -3656,6 +4049,8 @@ def run_storyboard(
     if stage_one_response is None:
         raise AiError("Nie udało się odczytać odpowiedzi JSON Kroku 1.")
     allowed_ids = {photo["photo_id"] for photo in photos if photo.get("media_type", "photo") != "video"}
+    if text_only_mode:
+        allowed_ids = allowed_ids & existing_photo_ids
     allowed_videos = {
         photo["photo_id"]: photo for photo in photos
         if include_videos and photo.get("media_type") == "video"
@@ -3867,10 +4262,12 @@ def run_storyboard(
                         try:
                             visual_review_api_calls += 1
                             failure_phase = "request"
-                            review_response = gemini.models.generate_content(
+                            review_response = _call_model_logged(
+                                gemini,
                                 model=config.model,
                                 contents=contents,
-                                config=review_config,
+                                label="storyboard_vision",
+                                build_config=lambda _budget: review_config,
                             )
                             review_data = _response_json(review_response)
                             failure_phase = "merge_validation"
@@ -4120,6 +4517,7 @@ def run_storyboard(
         "scene_count": len(storyboard["scenes"]),
         "pace": selected_pace,
         "api_calls": storyboard_api_calls + visual_review_api_calls,
+        "edit_mode": edit_mode,
         "storyboard_preview": str(preview_path),
         "style_metrics": style_metrics,
         **({"visual_review": visual_review_diagnostics} if visual_review_diagnostics is not None else {}),
