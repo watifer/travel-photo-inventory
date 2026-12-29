@@ -18,8 +18,8 @@ examples:
         silent: false
         caption: "Między skałami zostaje zaledwie wąski korytarz."
       - visual_context: "Wąski strumień wciska się między dwa ciemne, mokre głazy w głębi wąwozu."
-        silent: true
-        caption: ""
+        silent: false
+        caption: "Woda szumi gdzieś na dnie szczeliny."
       - visual_context: "Koniec zacienionego kanionu; przed wędrowcami widać szeroką, zieloną polanę w ostrym słońcu."
         silent: false
         caption: "Nagły kontrast po mrocznym, ciasnym przejściu."
@@ -33,8 +33,8 @@ examples:
         silent: false
         caption: "Ważenie odbywa się tu zupełnie bez elektroniki."
       - visual_context: "Zbliżenie na krople deszczu na skórkach dojrzałych mandarynek i cytryn."
-        silent: true
-        caption: ""
+        silent: false
+        caption: "Na owocach zostaje jeszcze odrobina wilgoci."
       - visual_context: "Kolejka mieszkańców z płóciennymi torbami ustawiona wzdłuż drewnianej lady straganu."
         silent: false
         caption: "Mimo deszczu chętnych do zakupów nie brakuje."

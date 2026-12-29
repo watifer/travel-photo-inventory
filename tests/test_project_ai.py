@@ -3110,8 +3110,8 @@ class AiPipelineTests(unittest.TestCase):
             self.assertIn("nie przypisuj fotografującemu ani osobie", review_text)
             self.assertIn("Zakończ caption konkretnym, potwierdzonym obiektem", review_text)
             self.assertIn("Theme ma nazywać wspólny, widoczny detal", review_text)
-            self.assertIn("około 25–35%", review_text)
-            self.assertIn("25–35% zachowanych zdjęć", review_text)
+            self.assertIn("około 10–15%", review_text)
+            self.assertIn("10–15% zachowanych zdjęć", review_text)
             self.assertIn("niezależnie od liczby scen video", review_text)
             self.assertIn("silent_aliases jest jedyną podstawową decyzją", review_text)
             self.assertIn("z silent_aliases zwróć w scenes pusty caption", review_text)
@@ -3144,13 +3144,14 @@ class AiPipelineTests(unittest.TestCase):
             ):
                 self.assertNotIn(inherited_rules, complete_payload)
             for contradictory_rule in (
-                "10–15%", "5–12 słowach", "dłuższych niż 14 słów",
+                "5–12 słowach", "dłuższych niż 14 słów",
                 "Poranek w Omanie, jeszcze w miękkim świetle",
                 "przy maksymalnie 12 zdjęciach dopuść 0–1",
                 "najlepiej nie wyciszaj zdjęć",
             ):
                 self.assertNotIn(contradictory_rule.casefold(), complete_payload.casefold())
-            self.assertIn("25–35%", complete_payload)
+            self.assertIn("10–15%", complete_payload)
+            self.assertNotIn("25–35%", complete_payload)
             image_parts = [part for part in contents if getattr(part, "inline_data", None) is not None]
             self.assertEqual(len(image_parts), 5)
             self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
@@ -3178,6 +3179,7 @@ class AiPipelineTests(unittest.TestCase):
             self.assertNotIn("minItems", thread_schema)
             self.assertNotIn("minItems", thread_item_schema["properties"]["aliases"])
             self.assertNotIn("minItems", schema["properties"]["silent_aliases"])
+            self.assertEqual(schema["properties"]["silent_aliases"]["maxItems"], 1)  # 5 photos, scenes cap 3 -> upper 3
             self.assertEqual(kwargs["config"].temperature, 0.2)
             self.assertEqual(kwargs["config"].max_output_tokens, 8192)
             self.assertEqual(kwargs["config"].http_options.timeout, 120_000)
