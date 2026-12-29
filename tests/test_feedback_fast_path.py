@@ -59,6 +59,7 @@ class ProjectFixture(unittest.TestCase):
     """Six photos, one storyboard with six photo scenes, vision notes for every photo, no GPS, no facts."""
 
     def setUp(self):
+        P._THINKING_REJECTED.clear()  # the 400 memo is process-wide; each test starts clean
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name).resolve()
         self.folder = self.root / "project"
@@ -284,11 +285,11 @@ class ThinkingBudgetPipelineTests(ProjectFixture):
         self.assertEqual(result["edit_mode"], "full")
         self.assertEqual(client.models.calls[0]["config"].thinking_config.thinking_budget, P.FULL_REVISE_THINKING_BUDGET)
 
-    def test_first_creation_keeps_model_default_thinking(self):
+    def test_first_creation_uses_stage_one_budget(self):
         self.folder.joinpath("storyboard.json").unlink()
         client = FakeClient(lambda _kwargs, _call: reply(full_story(self.ids)))
         self.run_pipeline(client, feedback=None)
-        self.assertIsNone(client.models.calls[0]["config"].thinking_config)
+        self.assertEqual(client.models.calls[0]["config"].thinking_config.thinking_budget, P.STAGE_ONE_THINKING_BUDGET)
 
     def test_thinking_400_is_retried_once_without_thinking_config(self):
         class BadRequest(Exception):
