@@ -2902,11 +2902,62 @@ def _silent_aliases_max_items(photo_count: int, max_items: int) -> int:
     return max(1, math.floor(upper_photo_count * 0.15))
 
 
+def _visual_review_selection_limits(
+    *,
+    candidate_count: int,
+    review_min_items: int,
+    review_max_items: int,
+    oversample_extra: int,
+    oversampled: bool,
+) -> tuple[int, int]:
+    """Return (effective_max_items, min_drop) for Step 2 selection.
+
+    Stage 1 over-samples the pool by `oversample_extra`. Step 2 spends that surplus on dropping repeated shots, but
+    never goes above review_max_items or below review_min_items. No Python-side cut by moment_id happens here.
+    """
+    if not oversampled or oversample_extra <= 0 or candidate_count <= review_min_items:
+        effective_max = review_max_items
+    else:
+        effective_max = max(review_min_items, min(review_max_items, candidate_count - oversample_extra))
+    if effective_max < review_min_items:
+        effective_max = min(review_max_items, candidate_count)
+    min_drop = max(0, candidate_count - effective_max)
+    return effective_max, min_drop
+
+
+def _visual_review_selection_instruction(limits: dict[str, Any]) -> str:
+    """Opening sentences of the Step 2 prompt: the selection budget comes before any caption or GPS rule."""
+    pool = limits["candidates"]
+    if limits["oversampled"]:
+        lead = (
+            f"BUDŻET SELEKCJI (nadrzędny wobec target_scene_range): pula {pool} kandydatów jest celowo nadpróbkowana przez Etap 1. "
+            f"Zostaw od {limits['min_keep']} do {limits['max_keep']} najmocniejszych, najbardziej zróżnicowanych ujęć "
+            f"i odrzuć co najmniej {limits['min_drop']} (min_drop). "
+        )
+    else:
+        lead = (
+            f"BUDŻET SELEKCJI (nadrzędny wobec target_scene_range): pula {pool} kandydatów. "
+            f"Zostaw od {limits['min_keep']} do {limits['max_keep']} najmocniejszych, najbardziej zróżnicowanych ujęć "
+            f"i odrzuć co najmniej {limits['min_drop']} (min_drop). "
+        )
+    return (
+        lead
+        + "Najpierw wypełnij dropped_aliases najsłabszymi i najbardziej powtarzalnymi kadrami; nie ucinaj początku ani końca "
+        "podróży i nie wycinaj prostego sufiksu listy aliasów. Nadmiary szukaj przede wszystkim w rozbudowanych epizodach "
+        "(moment=... (k/m)) i w zbliżonych ujęciach z tej samej chwili. Z tej samej chwili lub bardzo podobnego kadru zostaw "
+        "zwykle 1 ujęcie; drugie zachowaj tylko, gdy wyraźnie wnosi inny plan, detal lub działanie. Sama zgodność nazwy miejsca "
+        "nie jest powodem do odrzucenia, ale unikaj ciągów 3+ podobnych kadrów z tej samej sceny. Wątek w story_threads to "
+        "2 (wyjątkowo 3) wyraźnie różne ujęcia, np. plan ogólny i detal, a nie serie wariantów tego samego obiektu. "
+        "Aliasów z dropped_aliases nie umieszczaj w scenes, story_threads ani silent_aliases. "
+    )
+
+
 def _visual_review_response_schema(
     package: VisualReviewPackage,
     *,
     min_items: int,
     max_items: int,
+    min_drop: int = 0,
 ) -> dict[str, Any]:
     """Compact Step 2 contract with empty-capable planning arrays and known aliases."""
     aliases = [candidate.alias for candidate in package.candidates]
@@ -2916,9 +2967,16 @@ def _visual_review_response_schema(
     photo_alias_schema: dict[str, Any] = {"type": "string"}
     if photo_aliases:
         photo_alias_schema["enum"] = photo_aliases
+    min_drop = max(0, min(min_drop, max(0, len(aliases) - min_items)))
     return {
         "type": "object",
         "properties": {
+            "dropped_aliases": {
+                "type": "array",
+                "minItems": min_drop,
+                "maxItems": max(0, len(aliases) - min_items),
+                "items": {"type": "string", "enum": aliases},
+            },
             "story_threads": {
                 "type": "array",
                 "maxItems": 3,
@@ -2958,9 +3016,9 @@ def _visual_review_response_schema(
                 },
             },
         },
-        "required": ["story_threads", "silent_aliases", "scenes"],
+        "required": ["dropped_aliases", "story_threads", "silent_aliases", "scenes"],
         "additionalProperties": False,
-        "propertyOrdering": ["story_threads", "silent_aliases", "scenes"],
+        "propertyOrdering": ["dropped_aliases", "story_threads", "silent_aliases", "scenes"],
     }
 
 
@@ -3048,6 +3106,7 @@ def _storyboard_visual_review_contents(
     style_examples: list[dict[str, Any]],
     gps_places: dict[str, Any] | None = None,
     story_style: str = DEFAULT_STORY_STYLE,
+    selection_limits: dict[str, Any] | None = None,
 ) -> list[Any]:
     try:
         from google.genai import types
@@ -3077,6 +3136,13 @@ def _storyboard_visual_review_contents(
         context["style_examples"] = style_examples
     if gps_places:
         context["gps_places"] = gps_places
+    if selection_limits is not None:
+        context["selection_budget"] = {
+            "candidates": selection_limits["candidates"],
+            "min_keep": selection_limits["min_keep"],
+            "max_keep": selection_limits["max_keep"],
+            "min_drop": selection_limits["min_drop"],
+        }
     gps_guidance = (" " + GPS_STORYBOARD_RULES + " " + GPS_VISUAL_REVIEW_RULE + " " + _gps_style_dosing(story_style)) if gps_places else ""
     if _gps_has_facts(gps_places):
         gps_guidance += " " + FACTS_VISUAL_REVIEW_RULE + " " + FACTS_STORYBOARD_RULE
@@ -3138,10 +3204,17 @@ def _storyboard_visual_review_contents(
         "jako wzorce rytmu i różnorodności. Pole silent we frames przykładów pokazuje pauzę; visual_context w przykładach to wewnętrzny "
         "opis obrazu niewidoczny dla widza. W odpowiedzi zbierz ciszę wyłącznie w silent_aliases."
     )
+    if selection_limits is not None:
+        instructions = _visual_review_selection_instruction(selection_limits) + instructions
     parts: list[Any] = [types.Part.from_text(text=(
         instructions + gps_guidance + "\nKontekst storyboardu (bez roboczych podpisów):\n"
         + json.dumps(context, ensure_ascii=False, separators=(",", ":"))
     ))]
+    moment_totals: dict[str, int] = defaultdict(int)
+    for candidate in package.candidates:
+        if candidate.moment_id:
+            moment_totals[candidate.moment_id] += 1
+    moment_seen: dict[str, int] = defaultdict(int)
     for candidate in package.candidates:
         metadata = candidate.media
         taken_at = metadata.get("taken_at")
@@ -3155,6 +3228,9 @@ def _storyboard_visual_review_contents(
         label = f"[{candidate.alias}] data={taken_at} miejsce={place} beat={beat_text}"
         if candidate.moment_id:
             label += f" moment={candidate.moment_id[:80]}"
+            if moment_totals[candidate.moment_id] >= 2:
+                moment_seen[candidate.moment_id] += 1
+                label += f" ({moment_seen[candidate.moment_id]}/{moment_totals[candidate.moment_id]})"
         if candidate.media_type == "video":
             audio = candidate.scene.get("video_audio")
             audio = audio if audio in {"muted", "on"} else "unknown"
@@ -4261,10 +4337,27 @@ def run_storyboard(
                 failure_phase = "prepare"
                 attempts_used = 0
                 try:
+                    effective_min_items = min(review_min_items, len(package.candidates))
+                    effective_max_items, min_drop = _visual_review_selection_limits(
+                        candidate_count=len(package.candidates),
+                        review_min_items=review_min_items,
+                        review_max_items=review_max_items,
+                        oversample_extra=config.storyboard_oversample_extra,
+                        oversampled=oversample_min_scenes is not None and oversample_max_scenes is not None,
+                    )
+                    selection_limits = {
+                        "candidates": len(package.candidates),
+                        "min_keep": effective_min_items,
+                        "max_keep": effective_max_items,
+                        "min_drop": min_drop,
+                        "oversampled": oversample_min_scenes is not None and oversample_max_scenes is not None,
+                    }
+                    visual_review_diagnostics["selection_limits"] = selection_limits
                     review_schema = _visual_review_response_schema(
                         package,
-                        min_items=min(target_min_scenes, len(package.candidates)),
-                        max_items=review_max_items,
+                        min_items=effective_min_items,
+                        max_items=effective_max_items,
+                        min_drop=min_drop,
                     )
                     review_output_tokens = VISUAL_REVIEW_MAX_OUTPUT_TOKENS
                     review_configs: dict[tuple[int, int | None], Any] = {}
@@ -4307,6 +4400,7 @@ def run_storyboard(
                         style_examples=style_examples,
                         gps_places=gps_places,
                         story_style=story_style,
+                        selection_limits=selection_limits,
                     )
                     visual_review_diagnostics["facts_truncated"] = facts_truncated
                     visual_review_diagnostics["answers_truncated"] = answers_truncated
@@ -4344,8 +4438,8 @@ def run_storyboard(
                                 review_data,
                                 package,
                                 stage_one.get("scenes", []),
-                                min_items=review_min_items,
-                                max_items=review_max_items,
+                                min_items=effective_min_items,
+                                max_items=effective_max_items,
                             )
                             stage_two_response: dict[str, Any] = {
                                 "title": stage_one["title"],

@@ -3156,9 +3156,9 @@ class AiPipelineTests(unittest.TestCase):
             self.assertEqual(len(image_parts), 5)
             self.assertTrue(all(part.inline_data.mime_type == "image/jpeg" for part in image_parts))
             schema = config_object.response_json_schema
-            self.assertEqual(list(schema["properties"]), ["story_threads", "silent_aliases", "scenes"])
-            self.assertEqual(schema["propertyOrdering"], ["story_threads", "silent_aliases", "scenes"])
-            self.assertEqual(schema["required"], ["story_threads", "silent_aliases", "scenes"])
+            self.assertEqual(list(schema["properties"]), ["dropped_aliases", "story_threads", "silent_aliases", "scenes"])
+            self.assertEqual(schema["propertyOrdering"], ["dropped_aliases", "story_threads", "silent_aliases", "scenes"])
+            self.assertEqual(schema["required"], ["dropped_aliases", "story_threads", "silent_aliases", "scenes"])
             self.assertFalse(schema["additionalProperties"])
             thread_schema = schema["properties"]["story_threads"]
             thread_item_schema = thread_schema["items"]
