@@ -213,7 +213,7 @@ class RevisionEndToEndTests(unittest.TestCase):
         self.project.mkdir()
         self.config = self.root / "config.yaml"
         self.config.write_text(
-            "model: models/mock-model\nbatch_size: 10\nmax_retries: 1\nretry_initial_delay_s: 0.1\n"
+            "model: models/mock-model\nbatch_size: 10\nmax_retries: 1\ndescribe_max_workers: 1\nretry_initial_delay_s: 0.1\n"
             "retry_max_delay_s: 0.2\nmin_scenes: 2\nmax_scenes: 8\nstoryboard_visual_review: false\n",
             encoding="utf-8",
         )

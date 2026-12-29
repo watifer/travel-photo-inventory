@@ -90,7 +90,7 @@ class GenericBadRequestFallbackTests(UsageSinkMixin, unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.ids = TPA.AiPipelineTests.write_project(self, 12)  # batch_size 10 -> two describe batches
         self.config.write_text(
-            f"model: models/mock-model\nvision_model: {self.MODEL}\nbatch_size: 10\nmax_retries: 0\n"
+            f"model: models/mock-model\nvision_model: {self.MODEL}\nbatch_size: 10\nmax_retries: 0\ndescribe_max_workers: 1\n"
             "min_scenes: 3\nmax_scenes: 8\nstoryboard_visual_review: false\n",
             encoding="utf-8",
         )
