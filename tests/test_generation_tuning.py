@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from photo_inventory.ai import pipeline as P
 from photo_inventory.ai import usage_log
+from photo_inventory.ai.client import AiError
 from photo_inventory.ai.pipeline import run_describe, run_concepts
 from tests import test_feedback_fast_path as TFF
 from tests import test_project_ai as TPA
@@ -74,6 +75,55 @@ class DescribeTuningTests(UsageSinkMixin, unittest.TestCase):
         self.assertEqual(len(client.models.calls), 2)
         self.assertIsNone(client.models.calls[1]["config"].thinking_config)
         self.assertTrue(any("describe_batch (" in line for line in self.lines), self.lines)
+
+
+class GenericBadRequestFallbackTests(UsageSinkMixin, unittest.TestCase):
+    """Live finding: gemini-3.5-flash-lite answers thinking_config with a generic 400 INVALID_ARGUMENT (no 'thinking')."""
+
+    MODEL = "models/gemini-3.5-flash-lite"
+    MEMO_MODEL = "gemini-3.5-flash-lite"  # the client strips the "models/" prefix before keying the memo
+    GENERIC_400 = "400 INVALID_ARGUMENT. {'error': {'code': 400, 'message': 'Request contains an invalid argument.', 'status': 'INVALID_ARGUMENT'}}"
+
+    def setUp(self):
+        P._THINKING_REJECTED.clear()
+        TPA.AiPipelineTests.setUp(self)
+        self.addCleanup(self.temporary.cleanup)
+        self.ids = TPA.AiPipelineTests.write_project(self, 12)  # batch_size 10 -> two describe batches
+        self.config.write_text(
+            f"model: models/mock-model\nvision_model: {self.MODEL}\nbatch_size: 10\nmax_retries: 0\n"
+            "min_scenes: 3\nmax_scenes: 8\nstoryboard_visual_review: false\n",
+            encoding="utf-8",
+        )
+        self.lines = self.install_usage_sink()
+
+    def describe(self, client):
+        with patch("photo_inventory.ai.pipeline.load_api_key", return_value="mock-key"):
+            return run_describe(
+                "test-project", config_path=self.config, project_dir=self.project,
+                execute=True, client=client, sleep=lambda _delay: None, stream=io.StringIO(),
+            )
+
+    def test_generic_400_retries_without_thinking_and_memoises_for_next_batch(self):
+        def generate(kwargs, _call):
+            if kwargs["config"].thinking_config is not None:
+                raise BadRequest(self.GENERIC_400)
+            return TPA.AiPipelineTests.describe_response(kwargs)
+
+        client = FakeClient(generate)
+        result = self.describe(client)
+        self.assertEqual(result["completed_count"], 12)
+        budgeted = [call for call in client.models.calls if call["config"].thinking_config is not None]
+        self.assertEqual(len(budgeted), 1, "only the first batch sends a budget; the second skips it from the memo")
+        self.assertTrue(all(call["config"].thinking_config is None for call in client.models.calls[1:]))
+        self.assertIn((self.MEMO_MODEL, P.DESCRIBE_THINKING_BUDGET), P._THINKING_REJECTED)
+
+    def test_second_400_without_thinking_propagates_and_is_not_memoised(self):
+        client = FakeClient(lambda _kwargs, _call: (_ for _ in ()).throw(BadRequest(self.GENERIC_400)))
+        with self.assertRaises(AiError):  # run_describe wraps a final HTTP 400 in AiError, as in production
+            self.describe(client)
+        self.assertEqual(len(client.models.calls), 2)  # one budgeted attempt, one retry without thinking
+        self.assertIsNone(client.models.calls[1]["config"].thinking_config)
+        self.assertNotIn((self.MEMO_MODEL, P.DESCRIBE_THINKING_BUDGET), P._THINKING_REJECTED)
 
 
 class ConceptsTuningTests(UsageSinkMixin, unittest.TestCase):

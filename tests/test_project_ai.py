@@ -1530,7 +1530,9 @@ class AiPipelineTests(unittest.TestCase):
                 )
         saved = json.loads((self.project / "moments.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["vision_photo_ids"], expected_ids)
-        self.assertEqual(len(fake.models.calls), 1)
+        # One budgeted attempt, then one retry without thinking_config (any 400 on a budgeted call is retried once).
+        self.assertEqual(len(fake.models.calls), 2)
+        self.assertIsNone(fake.models.calls[1]["config"].thinking_config)
 
     def test_execute_persists_pool_even_when_no_media_is_pending(self):
         photo_ids = self.write_project(8, with_vision_notes=True)

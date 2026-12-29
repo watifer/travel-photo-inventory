@@ -786,11 +786,13 @@ VISUAL_REVIEW_THINKING_BUDGET = 512
 PATCH_MAX_OUTPUT_TOKENS = 2048
 
 
-def _thinking_rejected(error: BaseException) -> bool:
-    return http_status_code(error) == 400 and "thinking" in str(error).lower()
+def _thinking_fallback_eligible(error: BaseException) -> bool:
+    # Some models answer a thinking_config they do not support with a generic 400 INVALID_ARGUMENT that never
+    # names thinking, so any 400 on a call that sent a budget is retried once without it.
+    return http_status_code(error) == 400
 
 
-# (model, budget) pairs the API refused with a 400 about thinking. Later calls use no thinking_config at once.
+# (model, budget) pairs that succeeded only after a 400 retry without thinking_config. Later calls skip the budget.
 _THINKING_REJECTED: set[tuple[str, int]] = set()
 
 
@@ -803,7 +805,7 @@ def _call_model_logged(
     build_config: Callable[[int | None], Any],
     thinking_budget: int | None = None,
 ) -> Any:
-    """One generate_content call, printed as [AI-USAGE]. A 400 that rejects thinking_config is retried once without it."""
+    """One generate_content call, printed as [AI-USAGE]. A 400 on a call with a thinking budget is retried once without it."""
     started = time.monotonic()
     requested = thinking_budget
     if requested is not None and (model, requested) in _THINKING_REJECTED:
@@ -812,10 +814,11 @@ def _call_model_logged(
         try:
             response = gemini.models.generate_content(model=model, contents=contents, config=build_config(requested))
         except Exception as exc:
-            if requested is None or not _thinking_rejected(exc):
+            if requested is None or not _thinking_fallback_eligible(exc):
                 raise
-            _THINKING_REJECTED.add((model, requested))
+            # Memoised only after the retry without thinking_config succeeds; a second 400 propagates unchanged.
             response = gemini.models.generate_content(model=model, contents=contents, config=build_config(None))
+            _THINKING_REJECTED.add((model, requested))
     except Exception:
         usage_log.record_call(label, model, time.monotonic() - started, None, failed=True)
         raise
