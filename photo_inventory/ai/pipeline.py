@@ -778,11 +778,22 @@ def _generate_config(
 PATCH_THINKING_BUDGET = 128
 TEXT_ONLY_THINKING_BUDGET = 256
 FULL_REVISE_THINKING_BUDGET = 512
+# New-generation budgets. Describe needs one neutral sentence per photo: no reasoning chain (same 0 as place_names).
+DESCRIBE_THINKING_BUDGET = 0
+CONCEPTS_THINKING_BUDGET = 512
+STAGE_ONE_THINKING_BUDGET = 512
+VISUAL_REVIEW_THINKING_BUDGET = 512
 PATCH_MAX_OUTPUT_TOKENS = 2048
 
 
-def _thinking_rejected(error: BaseException) -> bool:
-    return http_status_code(error) == 400 and "thinking" in str(error).lower()
+def _thinking_fallback_eligible(error: BaseException) -> bool:
+    # Some models answer a thinking_config they do not support with a generic 400 INVALID_ARGUMENT that never
+    # names thinking, so any 400 on a call that sent a budget is retried once without it.
+    return http_status_code(error) == 400
+
+
+# (model, budget) pairs that succeeded only after a 400 retry without thinking_config. Later calls skip the budget.
+_THINKING_REJECTED: set[tuple[str, int]] = set()
 
 
 def _call_model_logged(
@@ -794,15 +805,20 @@ def _call_model_logged(
     build_config: Callable[[int | None], Any],
     thinking_budget: int | None = None,
 ) -> Any:
-    """One generate_content call, printed as [AI-USAGE]. A 400 that rejects thinking_config is retried once without it."""
+    """One generate_content call, printed as [AI-USAGE]. A 400 on a call with a thinking budget is retried once without it."""
     started = time.monotonic()
+    requested = thinking_budget
+    if requested is not None and (model, requested) in _THINKING_REJECTED:
+        requested = None
     try:
         try:
-            response = gemini.models.generate_content(model=model, contents=contents, config=build_config(thinking_budget))
+            response = gemini.models.generate_content(model=model, contents=contents, config=build_config(requested))
         except Exception as exc:
-            if thinking_budget is None or not _thinking_rejected(exc):
+            if requested is None or not _thinking_fallback_eligible(exc):
                 raise
+            # Memoised only after the retry without thinking_config succeeds; a second 400 propagates unchanged.
             response = gemini.models.generate_content(model=model, contents=contents, config=build_config(None))
+            _THINKING_REJECTED.add((model, requested))
     except Exception:
         usage_log.record_call(label, model, time.monotonic() - started, None, failed=True)
         raise
@@ -1312,10 +1328,18 @@ def run_describe(
 
     if progress_callback is not None:
         progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
-    request_config = _generate_config(VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens)
+    describe_configs: dict[int | None, Any] = {}
+
+    def describe_config(budget: int | None) -> Any:
+        if budget not in describe_configs:
+            describe_configs[budget] = _generate_config(
+                VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens, thinking_budget=budget,
+            )
+        return describe_configs[budget]
+
     api_calls = 0
 
-    def request_batch(batch: list[dict[str, Any]]) -> Any:
+    def request_batch(batch: list[dict[str, Any]], label: str) -> Any:
         is_video_batch = bool(batch) and batch[0].get("media_type") == "video"
         if any((photo.get("media_type") == "video") != is_video_batch for photo in batch):
             raise AiError("Partia Vision nie może mieszać zdjęć i klipów.")
@@ -1347,7 +1371,14 @@ def run_describe(
                 raise AiError(f"Pominięto klip {photo['photo_id']}: źródło i miniatura projektu są niedostępne.")
             contents.append(types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"))
         return call_with_retry(
-            lambda: gemini.models.generate_content(model=vision_model, contents=contents, config=request_config),
+            lambda: _call_model_logged(
+                gemini,
+                model=vision_model,
+                contents=contents,
+                label=label,
+                build_config=describe_config,
+                thinking_budget=DESCRIBE_THINKING_BUDGET,
+            ),
             max_retries=config.max_retries,
             initial_delay_s=config.retry_initial_delay_s,
             max_delay_s=config.retry_max_delay_s,
@@ -1363,7 +1394,8 @@ def run_describe(
         )
 
     for batch_number, batch in enumerate(batches, start=1):
-        response = request_batch(batch)
+        kind = "klipów" if batch and batch[0].get("media_type") == "video" else "zdjęć"
+        response = request_batch(batch, f"describe_batch ({len(batch)} {kind})")
         api_calls += 1
         try:
             response_data = _response_json(response)
@@ -1386,7 +1418,7 @@ def run_describe(
             last_diagnostics: list[str] = []
             for attempt in range(1, 3):
                 try:
-                    response = request_batch([photo])
+                    response = request_batch([photo], "describe_single")
                     api_calls += 1
                     response_data = _response_json(response)
                     single_notes, still_missing, single_diagnostics = _parse_vision_response(
@@ -2085,11 +2117,20 @@ def run_concepts(
     anchor_schema = concept_response_schema["properties"]["concepts"]["items"]["properties"]["beats"]["items"]["properties"]["anchor_photo_ids"]
     anchor_schema["minItems"] = min(2, len(photos))
     anchor_schema["maxItems"] = min(3, len(photos))
-    request_config = _generate_config(
-        concept_response_schema,
-        CONCEPTS_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style)
-        + ("\n\n" + GPS_CONCEPTS_RULE if gps_places else ""),
-        config.storyboard_max_output_tokens,
+    concepts_system = CONCEPTS_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style) + (
+        "\n\n" + GPS_CONCEPTS_RULE if gps_places else ""
+    )
+    concept_configs: dict[int | None, Any] = {}
+
+    def concept_config(budget: int | None) -> Any:
+        if budget not in concept_configs:
+            concept_configs[budget] = _generate_config(
+                concept_response_schema, concepts_system, config.storyboard_max_output_tokens, thinking_budget=budget,
+            )
+        return concept_configs[budget]
+
+    concepts_contents = "Wygeneruj koncepcje filmu na podstawie danych JSON:\n" + json.dumps(
+        request_payload, ensure_ascii=False, separators=(",", ":"),
     )
     max_attempts = max(1, config.max_retries + 1)
     attempts_used = 0
@@ -2098,10 +2139,13 @@ def run_concepts(
     for attempt in range(1, max_attempts + 1):
         attempts_used = attempt
         response = call_with_retry(
-            lambda: gemini.models.generate_content(
+            lambda: _call_model_logged(
+                gemini,
                 model=config.model,
-                contents="Wygeneruj koncepcje filmu na podstawie danych JSON:\n" + json.dumps(request_payload, ensure_ascii=False),
-                config=request_config,
+                contents=concepts_contents,
+                label="concepts" if attempt == 1 else f"concepts (próba {attempt})",
+                build_config=concept_config,
+                thinking_budget=CONCEPTS_THINKING_BUDGET,
             ),
             max_retries=config.max_retries,
             initial_delay_s=config.retry_initial_delay_s,
@@ -3985,7 +4029,7 @@ def run_storyboard(
     visual_review_api_calls = 0
 
     stage_label = "storyboard_stage1" if not feedback_text else f"storyboard_revise {edit_mode}"
-    stage_thinking = None if not feedback_text else (
+    stage_thinking = STAGE_ONE_THINKING_BUDGET if not feedback_text else (
         TEXT_ONLY_THINKING_BUDGET if text_only_mode else FULL_REVISE_THINKING_BUDGET
     )
 
@@ -4207,13 +4251,21 @@ def run_storyboard(
                         max_items=review_max_items,
                     )
                     review_output_tokens = VISUAL_REVIEW_MAX_OUTPUT_TOKENS
-                    review_config = _generate_config(
-                        review_schema,
-                        review_system_instruction,
-                        review_output_tokens,
-                        temperature=VISUAL_REVIEW_TEMPERATURE,
-                        timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
-                    )
+                    review_configs: dict[tuple[int, int | None], Any] = {}
+
+                    def review_config_for(budget: int | None) -> Any:
+                        key = (review_output_tokens, budget)
+                        if key not in review_configs:
+                            review_configs[key] = _generate_config(
+                                review_schema,
+                                review_system_instruction,
+                                review_output_tokens,
+                                temperature=VISUAL_REVIEW_TEMPERATURE,
+                                timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
+                                thinking_budget=budget,
+                            )
+                        return review_configs[key]
+
                     style_examples = load_storyboard_style_examples(config.storyboard_style_examples_path)
                     facts_length = len(facts.text)
                     answers_length = len(answer_text)
@@ -4267,7 +4319,8 @@ def run_storyboard(
                                 model=config.model,
                                 contents=contents,
                                 label="storyboard_vision",
-                                build_config=lambda _budget: review_config,
+                                build_config=review_config_for,
+                                thinking_budget=VISUAL_REVIEW_THINKING_BUDGET,
                             )
                             review_data = _response_json(review_response)
                             failure_phase = "merge_validation"
@@ -4350,13 +4403,6 @@ def run_storyboard(
                                     can_retry = False
                                 else:
                                     review_output_tokens = _next_output_token_limit(review_output_tokens)
-                                    review_config = _generate_config(
-                                        review_schema,
-                                        review_system_instruction,
-                                        review_output_tokens,
-                                        temperature=VISUAL_REVIEW_TEMPERATURE,
-                                        timeout_ms=VISUAL_REVIEW_TIMEOUT_MS,
-                                    )
                             if can_retry:
                                 print(
                                     f"Krok 2 (Vision) nie powiódł się ({reason_code}); ponawiam raz, "
