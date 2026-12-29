@@ -13,6 +13,11 @@ ai:
 # Etap A: dozwolone wartości 10–15 zdjęć na partię.
 batch_size: 12
 
+# Opis Vision: liczba równoległych wątków dla paczek 2..N (paczka 1 zawsze idzie pierwsza, jako rozgrzewka).
+# Zakres 1–6, wartość spoza zakresu jest ograniczana. Brak globalnego limitu RPM: wyższe wartości mogą częściej
+# trafiać w 429; wtedy ustaw 1. Wartość 1 wyłącza równoległość.
+describe_max_workers: 2
+
 # Ponowienia wyłącznie dla odpowiedzi HTTP 429 i 5xx, z wykładniczym opóźnieniem.
 max_retries: 5
 retry_initial_delay_s: 1.0

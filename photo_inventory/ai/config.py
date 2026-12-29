@@ -13,6 +13,9 @@ from ..project_scan import _contains_private_location_data
 
 
 DEFAULT_BATCH_SIZE = 12
+# Describe runs batch 1 in the main thread, then 2 worker threads by default (no RPM limiter exists for describe).
+DEFAULT_DESCRIBE_MAX_WORKERS = 2
+DESCRIBE_MAX_WORKERS_LIMITS = (1, 6)
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_RETRY_INITIAL_DELAY_S = 1.0
 DEFAULT_RETRY_MAX_DELAY_S = 16.0
@@ -42,6 +45,7 @@ def normalize_model_name(name: str) -> str:
 class AiConfig:
     model: str
     batch_size: int = DEFAULT_BATCH_SIZE
+    describe_max_workers: int = DEFAULT_DESCRIBE_MAX_WORKERS
     max_retries: int = DEFAULT_MAX_RETRIES
     retry_initial_delay_s: float = DEFAULT_RETRY_INITIAL_DELAY_S
     retry_max_delay_s: float = DEFAULT_RETRY_MAX_DELAY_S
@@ -112,6 +116,12 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
             raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą całkowitą z zakresu {low}–{high}.")
         return value
 
+    def clamped_integer(name: str, default: int, low: int, high: int) -> int:
+        value = raw.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AiError(f"Pole `{name}` w {config_path.name} musi być liczbą całkowitą.")
+        return min(high, max(low, value))
+
     def number(name: str, default: float, low: float, high: float) -> float:
         value = raw.get(name, default)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= float(value) <= high:
@@ -163,6 +173,9 @@ def load_ai_config(path: str | os.PathLike[str] | None = None) -> AiConfig:
         model=model.strip(),
         vision_model=vision_model,
         batch_size=integer("batch_size", DEFAULT_BATCH_SIZE, 10, 15),
+        describe_max_workers=clamped_integer(
+            "describe_max_workers", DEFAULT_DESCRIBE_MAX_WORKERS, *DESCRIBE_MAX_WORKERS_LIMITS,
+        ),
         max_retries=integer("max_retries", DEFAULT_MAX_RETRIES, 0, 10),
         retry_initial_delay_s=number("retry_initial_delay_s", DEFAULT_RETRY_INITIAL_DELAY_S, 0.1, 60.0),
         retry_max_delay_s=number("retry_max_delay_s", DEFAULT_RETRY_MAX_DELAY_S, 0.1, 300.0),

@@ -8,7 +8,9 @@ import json
 import math
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -794,6 +796,7 @@ def _thinking_fallback_eligible(error: BaseException) -> bool:
 
 # (model, budget) pairs that succeeded only after a 400 retry without thinking_config. Later calls skip the budget.
 _THINKING_REJECTED: set[tuple[str, int]] = set()
+_THINKING_REJECTED_LOCK = threading.Lock()
 
 
 def _call_model_logged(
@@ -808,8 +811,10 @@ def _call_model_logged(
     """One generate_content call, printed as [AI-USAGE]. A 400 on a call with a thinking budget is retried once without it."""
     started = time.monotonic()
     requested = thinking_budget
-    if requested is not None and (model, requested) in _THINKING_REJECTED:
-        requested = None
+    if requested is not None:
+        with _THINKING_REJECTED_LOCK:
+            if (model, requested) in _THINKING_REJECTED:
+                requested = None
     try:
         try:
             response = gemini.models.generate_content(model=model, contents=contents, config=build_config(requested))
@@ -818,7 +823,8 @@ def _call_model_logged(
                 raise
             # Memoised only after the retry without thinking_config succeeds; a second 400 propagates unchanged.
             response = gemini.models.generate_content(model=model, contents=contents, config=build_config(None))
-            _THINKING_REJECTED.add((model, requested))
+            with _THINKING_REJECTED_LOCK:
+                _THINKING_REJECTED.add((model, requested))
     except Exception:
         usage_log.record_call(label, model, time.monotonic() - started, None, failed=True)
         raise
@@ -1329,13 +1335,15 @@ def run_describe(
     if progress_callback is not None:
         progress_callback(len(completed), len(selected), f"Wznowiona analiza: zapisano już {len(completed)} z {len(selected)} opisów; analizuję pozostałe zdjęcia.")
     describe_configs: dict[int | None, Any] = {}
+    describe_configs_lock = threading.Lock()
 
     def describe_config(budget: int | None) -> Any:
-        if budget not in describe_configs:
-            describe_configs[budget] = _generate_config(
-                VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens, thinking_budget=budget,
-            )
-        return describe_configs[budget]
+        with describe_configs_lock:
+            if budget not in describe_configs:
+                describe_configs[budget] = _generate_config(
+                    VISION_RESPONSE_SCHEMA, VISION_SYSTEM_INSTRUCTION, config.vision_max_output_tokens, thinking_budget=budget,
+                )
+            return describe_configs[budget]
 
     api_calls = 0
 
@@ -1393,18 +1401,24 @@ def run_describe(
             _vision_document(photos_for_save, notes_for_save, use_folder_tags=config.use_folder_tags),
         )
 
-    for batch_number, batch in enumerate(batches, start=1):
+    def batch_label(batch: list[dict[str, Any]]) -> str:
         kind = "klipów" if batch and batch[0].get("media_type") == "video" else "zdjęć"
-        response = request_batch(batch, f"describe_batch ({len(batch)} {kind})")
-        api_calls += 1
+        return f"describe_batch ({len(batch)} {kind})"
+
+    def fetch_batch(batch: list[dict[str, Any]]) -> tuple[dict[str, str], list[str], list[str]]:
+        """Worker-safe part: one request, then parsing. Request errors propagate; parse errors mark the batch missing."""
+        response = request_batch(batch, batch_label(batch))
         try:
             response_data = _response_json(response)
-            returned, missing_ids, diagnostics = _parse_vision_response(response_data, batch)
+            return _parse_vision_response(response_data, batch)
         except AiError as exc:
-            returned = {}
-            missing_ids = [photo["photo_id"] for photo in batch]
-            diagnostics = [str(exc)]
+            return {}, [photo["photo_id"] for photo in batch], [str(exc)]
 
+    def finish_batch(batch_number: int, batch: list[dict[str, Any]], returned: dict[str, str],
+                     missing_ids: list[str], diagnostics: list[str]) -> None:
+        """Main thread only: state, file writes, single-photo retries and progress."""
+        nonlocal api_calls
+        api_calls += 1
         if returned:
             completed.update(returned)
             save_completed()
@@ -1417,9 +1431,10 @@ def run_describe(
             recovered = False
             last_diagnostics: list[str] = []
             for attempt in range(1, 3):
+                # Request errors (auth, 404, exhausted 429/5xx, 400 after fallback) propagate and stop the run.
+                response = request_batch([photo], "describe_single")
+                api_calls += 1
                 try:
-                    response = request_batch([photo], "describe_single")
-                    api_calls += 1
                     response_data = _response_json(response)
                     single_notes, still_missing, single_diagnostics = _parse_vision_response(
                         response_data, [photo], individual_retry=True,
@@ -1454,6 +1469,28 @@ def run_describe(
         print(progress_message, file=output)
         if progress_callback is not None:
             progress_callback(len(completed), len(selected), progress_message)
+
+    # Batch 1 always runs in the main thread as a warm-up; batches 2..N run in workers when enabled.
+    parallel = config.describe_max_workers > 1 and len(batches) > 1
+    executor: ThreadPoolExecutor | None = None
+    try:
+        if parallel:
+            finish_batch(1, batches[0], *fetch_batch(batches[0]))
+            executor = ThreadPoolExecutor(max_workers=config.describe_max_workers, thread_name_prefix="describe")
+            futures = {
+                executor.submit(fetch_batch, batch): (number, batch)
+                for number, batch in enumerate(batches[1:], start=2)
+            }
+            for future in as_completed(futures):
+                number, batch = futures[future]
+                finish_batch(number, batch, *future.result())
+        else:
+            for number, batch in enumerate(batches, start=1):
+                finish_batch(number, batch, *fetch_batch(batch))
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        save_completed()
     summary = _run_vision_audit(folder, output)
     type_marker_warning_ids = [
         photo["photo_id"] for photo in selected if photo["photo_id"] in type_marker_warning_seen

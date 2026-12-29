@@ -898,6 +898,7 @@ class AiPipelineTests(unittest.TestCase):
             "model: models/mock-model\n"
             "batch_size: 10\n"
             "max_retries: 1\n"
+            "describe_max_workers: 1\n"
             "retry_initial_delay_s: 0.1\n"
             "retry_max_delay_s: 0.2\n"
             "min_scenes: 3\n"
