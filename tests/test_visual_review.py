@@ -110,7 +110,8 @@ class StoryboardVisualConfigurationTests(unittest.TestCase):
         ]
         silent_count = sum(len(positions) for positions in silent_positions)
         silent_ratio = silent_count / frame_count
-        self.assertTrue(0.25 <= silent_ratio <= 0.45, f"silent frame ratio was {silent_ratio:.3f}")
+        self.assertEqual(silent_count, 1, "one silent frame (about 10%) teaches the rare breathing pause")
+        self.assertLessEqual(silent_ratio, 0.15, f"silent frame ratio was {silent_ratio:.3f}")
         self.assertGreater(len(set(silent_positions)), 1, "silence must not occupy the same position in every example")
         note_count = sum("user_note" in example for example in examples)
         self.assertGreaterEqual(note_count, 1)
