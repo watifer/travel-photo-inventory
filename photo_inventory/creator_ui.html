@@ -6481,6 +6481,9 @@
           toast(e.message);
         }
       };
+      function mapsKeyStatusText(info) {
+        return info && info.set ? "Zapisany (" + info.masked + ")" : "Nieustawiony";
+      }
       function cloudKeyStatusText(info, label) {
         return info && info.masked
           ? "Klucz " + label + " ustawiony: " + info.masked
