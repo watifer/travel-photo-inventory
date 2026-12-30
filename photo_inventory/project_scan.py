@@ -810,6 +810,38 @@ def _normalized_relative_path(value: Any) -> str | None:
     return os.path.normcase(os.path.normpath(value.replace("\\", "/"))).casefold()
 
 
+def _copies_phrase(count: int) -> str:
+    """Polish count phrase for identical copies: 1 kopia, 2–4 kopie, 5+ kopii (12–14 are plural genitive)."""
+    if count == 1:
+        return "1 identyczna kopia"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return f"{count} identyczne kopie"
+    return f"{count} identycznych kopii"
+
+
+_DUPLICATE_WARNING_SHOWN = 5
+
+
+def _duplicate_report(duplicate_paths: list[tuple[str, str, str]]) -> tuple[list[dict[str, str]], str | None]:
+    """Skipped identical copies: the full pair list for manifest.json and one short Polish warning (or None).
+
+    Each pair is (photo_id, kept_path, skipped_path). The warning lists the first five pairs and counts the rest.
+    """
+    skipped = [
+        {"photo_id": photo_id, "kept_path": kept, "skipped_path": skipped_path}
+        for photo_id, kept, skipped_path in duplicate_paths
+    ]
+    if not skipped:
+        return skipped, None
+    shown = "; ".join(
+        f"{item['skipped_path']} (duplikat {item['kept_path']})" for item in skipped[:_DUPLICATE_WARNING_SHOWN]
+    )
+    rest = len(skipped) - _DUPLICATE_WARNING_SHOWN
+    more = f"; … i {rest} kolejnych" if rest > 0 else ""
+    warning = f"Pominięto {_copies_phrase(len(skipped))} (zachowano pierwszy plik): {shown}{more}."
+    return skipped, warning
+
+
 def scan_project(
     source_dir: str | os.PathLike[str],
     project_id: str,
@@ -965,12 +997,7 @@ def scan_project(
         if progress_callback is not None:
             progress_callback(path_index, len(paths), f"Skanowanie i podglądy: {path_index}/{len(paths)} elementów.")
 
-    if duplicate_paths:
-        details = "; ".join(f"{photo_id}: {first} == {second}" for photo_id, first, second in duplicate_paths[:5])
-        raise ValueError(
-            f"Wykryto {len(duplicate_paths)} identycznych kopii. Ten potok zakłada brak duplikatów, "
-            f"bo photo_id opiera się na treści pliku: {details}. Manifest nie został zmieniony."
-        )
+    skipped_duplicates, duplicate_warning = _duplicate_report(duplicate_paths)
 
     _apply_video_time_postpass(records, video_time_candidates)
     time_warning = _video_time_warning_summary(records)
@@ -1016,8 +1043,12 @@ def scan_project(
             "failed_preview_count": failed_previews,
             "gallery_place_labels_loaded": len(place_labels),
             "moment_count": len(moments["episodes"]),
+            "skipped_duplicate_count": len(skipped_duplicates),
         },
-        "warnings": [warning for warning in (gallery_warning, heif_note if unsupported_heif else None, *video_warnings) if warning],
+        "skipped_duplicates": skipped_duplicates,
+        "warnings": [warning for warning in (
+            gallery_warning, heif_note if unsupported_heif else None, *video_warnings, duplicate_warning,
+        ) if warning],
     }
     _atomic_write_json(target_dir / "moments.json", moments)
     _atomic_write_json(target_dir / "manifest.json", manifest)

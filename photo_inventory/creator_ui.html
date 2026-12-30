@@ -1412,6 +1412,7 @@
           <div>
             <h2 id="projectHeading">Projekt</h2>
             <div class="muted" id="projectMeta"></div>
+            <div class="notice hidden" id="scanWarnings" role="status"></div>
           </div>
           <button class="btn secondary" id="homeBtn">
             ← Ostatnie projekty
@@ -3030,6 +3031,7 @@
             `${project.photo_count - (project.video_count || 0)} zdjęć · ${project.video_count || 0} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
           $("scanSummary").textContent =
             `Znaleziono ${project.photo_count - (project.video_count || 0)} zdjęć i ${project.video_count || 0} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
+          renderScanWarnings();
           syncActions();
           if (project.photo_count > 150) {
             $("selectionInfo").textContent =
@@ -3643,6 +3645,8 @@
         }
         $("pinnedSelectionNote").textContent = "";
         $("scanSummary").textContent = "";
+        $("scanWarnings").replaceChildren();
+        $("scanWarnings").classList.add("hidden");
         $("selectionInfo").textContent = "";
         $("projectHeading").textContent = "";
         $("projectMeta").textContent = "";
@@ -3731,6 +3735,23 @@
         $("aiVideoOptionField").classList.toggle("hidden", videos === 0);
         if (!aiVideoOptionTouched) $("aiIncludeVideos").checked = project.state?.ai_include_videos === true;
       }
+      // Non-blocking notes from the last scan (e.g. identical copies that were skipped). Three lines at most.
+      function renderScanWarnings() {
+        const box = $("scanWarnings");
+        const warnings = project && Array.isArray(project.scan_warnings) ? project.scan_warnings : [];
+        box.replaceChildren();
+        for (const text of warnings.slice(0, 3)) {
+          const line = document.createElement("div");
+          line.textContent = "⚠ " + text;
+          box.append(line);
+        }
+        if (warnings.length > 3) {
+          const more = document.createElement("div");
+          more.textContent = `⚠ i jeszcze ${warnings.length - 3} uwag.`;
+          box.append(more);
+        }
+        box.classList.toggle("hidden", warnings.length === 0);
+      }
       async function refreshProject() {
         if (project) {
           project = await api(
@@ -3741,6 +3762,7 @@
           const mediaList = await api(`/api/project/${encodeURIComponent(project.project_id)}/photos`, null, "GET");
           allPhotos = mediaList.photos || [];
           syncProjectMediaUi();
+          renderScanWarnings();
           renderAiUndo();
         }
       }
