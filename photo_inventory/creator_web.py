@@ -472,7 +472,7 @@ def _clean_state(
             raise ValueError("Mapa odpowiedzi na pytania jest za długa.")
         previous["answers_by_question"] = normalized_mapping
     for key in ("include_intro", "include_credits", "include_outro", "ai_include_videos", "ai_manual_edit_since_ai",
-                "use_gps_locations"):
+                "use_gps_locations", "auto_place_facts"):
         if key in state:
             if not isinstance(state[key], bool):
                 raise ValueError(f"Pole {key} musi być włączone albo wyłączone.")
@@ -516,6 +516,7 @@ def _clean_state(
     previous.setdefault("include_credits", True)
     previous.setdefault("include_outro", True)
     previous.setdefault("ai_include_videos", False)
+    previous.setdefault("auto_place_facts", True)
     previous.setdefault("transitions", "mixed")
     previous.setdefault("motion", "standard")
     previous.setdefault("portrait_background", "blur")
@@ -680,6 +681,14 @@ def _open_folder_in_file_manager(path: Path) -> None:
         subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _auto_place_facts_choice(payload: dict[str, Any], state: dict[str, Any]) -> bool:
+    """The request's value when it is a boolean, else the project's saved choice. A missing key means True."""
+    value = payload.get("auto_place_facts")
+    if isinstance(value, bool):
+        return value
+    return state.get("auto_place_facts") is not False
 
 
 class CreatorApp:
@@ -2316,10 +2325,12 @@ class CreatorApp:
             translator = None
         return cache, translator
 
-    def _ai_location_context(self, folder: Path, *, facts: bool = False) -> dict[str, Any] | None:
+    def _ai_location_context(self, folder: Path, *, facts: bool = False,
+                             auto_place_facts: bool = True) -> dict[str, Any] | None:
         """Fresh, filtered place context for the AI prompts; None when GPS is off or unavailable (no GPS data sent).
 
         With facts=True, a verified fact from the local cache is added per file (no network call here).
+        With auto_place_facts=False and facts=False, a file gets only the fact the user picked for it.
         """
         if not self._gps_enabled(folder):
             return None
@@ -2346,8 +2357,10 @@ class CreatorApp:
                         continue
                     entry = info["entry"]
                     if entry is not None and entry.get("status") == "ok":
+                        only_chosen = not facts and not auto_place_facts
                         item["facts"] = [{"id": f["id"], "scope": f["scope"], "text": f["text"]}
-                                         for f in place_facts.entry_facts(entry)]
+                                         for f in place_facts.entry_facts(entry)
+                                         if not only_chosen or f.get("id") == selected]
                     item["selected_fact_id"] = selected
                     item["commercial"] = place_facts.is_commercial_place(info["place"])
             return context
@@ -3251,11 +3264,16 @@ class CreatorApp:
                 from .ai.pipeline import run_storyboard
                 from .ai.place_facts import facts_wanted
                 story_style_value = payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE))
-                wants_facts = self._gps_enabled(folder) and facts_wanted(story_style_value, payload.get("feedback"))
+                auto_place_facts = _auto_place_facts_choice(payload, state)
+                skip_auto_facts = story_style_value == "documentary" and not auto_place_facts
+                wants_facts = (self._gps_enabled(folder) and facts_wanted(story_style_value, payload.get("feedback"))
+                               and not skip_auto_facts)
                 self._ensure_translated_place_names(folder)
                 if wants_facts:
                     self._prepare_place_facts(folder, update)
-                location_context = self._ai_location_context(folder, facts=wants_facts)
+                location_context = self._ai_location_context(
+                    folder, facts=wants_facts, auto_place_facts=auto_place_facts,
+                )
                 update(0, 1, "Przygotowuję poprawę storyboardu…" if payload.get("feedback") else "Przygotowuję storyboard…")
                 result = run_storyboard(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
