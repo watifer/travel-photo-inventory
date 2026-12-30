@@ -2356,13 +2356,17 @@ class CreatorApp:
                     if not facts and selected is None:
                         continue
                     entry = info["entry"]
-                    if entry is not None and entry.get("status") == "ok":
+                    commercial = place_facts.is_commercial_place(info["place"])
+                    # A commercial place sends no cached fact unless the user explicitly picked one ("none" is a pick
+                    # of no fact). The card still shows the cached facts: _location_item_view does not read this.
+                    explicit_choice = selected not in (None, "", "none")
+                    if entry is not None and entry.get("status") == "ok" and (explicit_choice or not commercial):
                         only_chosen = not facts and not auto_place_facts
                         item["facts"] = [{"id": f["id"], "scope": f["scope"], "text": f["text"]}
                                          for f in place_facts.entry_facts(entry)
                                          if not only_chosen or f.get("id") == selected]
                     item["selected_fact_id"] = selected
-                    item["commercial"] = place_facts.is_commercial_place(info["place"])
+                    item["commercial"] = commercial
             return context
         except Exception:  # GPS context is optional and must never block an AI job
             return None
