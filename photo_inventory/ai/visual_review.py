@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Collection, Sequence
 
 from PIL import Image, ImageOps
 
@@ -80,6 +80,21 @@ def _encode_thumbnail_jpeg(image_bytes: bytes, max_edge_px: int) -> bytes:
                 oriented.close()
 
 
+def evenly_spaced_indexes(count: int, keep: int) -> list[int]:
+    """Deterministic, order-preserving pick of `keep` evenly spread positions out of `count`.
+
+    Shared by the Step 1 package, the Step 2 hard-protection and the `_trim` fallback so that
+    all three choose the same kind of subset. Returns every position when keep >= count.
+    """
+    if keep <= 0 or count <= 0:
+        return []
+    if keep >= count:
+        return list(range(count))
+    if keep == 1:
+        return [0]
+    return sorted({round(index * (count - 1) / (keep - 1)) for index in range(keep)})
+
+
 def build_visual_review_package(
     stage_one_scenes: Sequence[dict[str, Any]],
     media_by_id: dict[str, dict[str, Any]],
@@ -90,6 +105,7 @@ def build_visual_review_package(
     photo_bytes_loader: Callable[[dict[str, Any]], bytes | None],
     video_bytes_loader: Callable[[dict[str, Any]], bytes | None],
     moment_by_photo_id: dict[str, str] | None = None,
+    pinned_photo_ids: Collection[str] | None = None,
 ) -> VisualReviewPackage:
     """Build stable C01..CN aliases and keep all generated JPEGs in memory.
 
@@ -97,6 +113,10 @@ def build_visual_review_package(
     project's existing Vision preview/frame helpers. Any unreadable/missing item
     remains a text-only candidate rather than aborting storyboard generation.
     Title cards are intentionally excluded from candidate aliases and limits.
+
+    ``pinned_photo_ids`` (user pins for a new storyboard) are kept first. When they alone exceed
+    ``max_candidates`` an evenly spread subset is kept; otherwise the free slots take the first
+    unpinned scenes. Without pins the package is the first ``max_candidates`` scenes, as before.
     """
     if isinstance(max_candidates, bool) or not isinstance(max_candidates, int) or max_candidates < 1:
         raise ValueError("max_candidates musi być dodatnią liczbą całkowitą.")
@@ -109,9 +129,8 @@ def build_visual_review_package(
     seen_photo_ids: set[str] = set()
     total_bytes = 0
 
+    eligible: list[dict[str, Any]] = []
     for raw_scene in stage_one_scenes:
-        if len(candidates) >= max_candidates:
-            break
         if not isinstance(raw_scene, dict) or raw_scene.get("scene_type", "photo") not in {"photo", "video"}:
             continue
         photo_id = raw_scene.get("photo_id")
@@ -124,6 +143,26 @@ def build_visual_review_package(
         if media_type == "video" and raw_scene.get("scene_type") != "video":
             continue
         seen_photo_ids.add(photo_id)
+        eligible.append(raw_scene)
+
+    pinned = set(pinned_photo_ids or ())
+    pinned_positions = [index for index, scene in enumerate(eligible) if scene["photo_id"] in pinned]
+    if pinned and len(eligible) > max_candidates:
+        if len(pinned_positions) > max_candidates:
+            keep_positions = {pinned_positions[index] for index in evenly_spaced_indexes(len(pinned_positions), max_candidates)}
+        else:
+            pinned_set = set(pinned_positions)
+            free_slots = max_candidates - len(pinned_positions)
+            unpinned = [index for index in range(len(eligible)) if index not in pinned_set]
+            keep_positions = pinned_set | set(unpinned[:free_slots])
+        selected_scenes = [eligible[index] for index in sorted(keep_positions)]
+    else:
+        selected_scenes = eligible[:max_candidates]
+
+    for raw_scene in selected_scenes:
+        photo_id = raw_scene["photo_id"]
+        media = media_by_id[photo_id]
+        media_type = "video" if media.get("media_type") == "video" else "photo"
 
         image: bytes | None = None
         try:
