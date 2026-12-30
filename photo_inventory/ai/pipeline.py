@@ -128,27 +128,34 @@ def _story_style_instruction(story_style: Any) -> str:
     style = _validate_story_style(story_style)
     return STORY_STYLE_TRUST_RULE.format(directive=STORY_STYLE_DIRECTIVES[style])
 
-GPS_CONCEPTS_RULE = (
+GPS_PLACES_SHAPE_RULE = (
+    "Kształt gps_places: places grupuje identyczne profile miejsc z przypisanymi identyfikatorami (photo_ids, a w "
+    "Etapie 2 aliases C01…CN); profil i jego fact dotyczą wyłącznie wymienionych tam zdjęć. trip_summary to ogólny "
+    "kontekst trasy i sam nie przypisuje faktu do konkretnego kadru. user_disabled_photo_ids albo user_disabled_aliases "
+    "wymieniają zdjęcia, których nazwa miejsca jest wyłączona."
+)
+
+GPS_CONCEPTS_RULE = GPS_PLACES_SHAPE_RULE + " " + (
     "MIEJSCA Z GPS (gps_places): trip_summary podaje potwierdzone kraje, regiony i miejsca z lokalizacji zdjęć. "
     "Jeśli podaje kraj lub region, NIE pytaj użytkownika o kraj ani region podróży; pytania doprecyzowujące dotyczą "
     "wyłącznie rzeczy niewidocznych w GPS (kim są osoby, okazja wyjazdu, osobiste szczegóły). Prawdziwe nazwy regionów "
-    "i miejsc możesz naturalnie użyć w tytułach koncepcji i rozdziałów. Miejsca z by_photo_id oznaczone user_disabled "
+    "i miejsc możesz naturalnie użyć w tytułach koncepcji i rozdziałów. Zdjęcia z user_disabled_photo_ids albo user_disabled_aliases "
     "nie mają nazwy w tekstach; nie wymyślaj ich."
 )
 
-GPS_STORYBOARD_RULES = (
-    "MIEJSCA Z GPS (gps_places): trip_summary i by_photo_id to nazwy z lokalizacji zdjęć. Notatki użytkownika "
+GPS_STORYBOARD_RULES = GPS_PLACES_SHAPE_RULE + " " + (
+    "MIEJSCA Z GPS (gps_places): trip_summary i places to nazwy z lokalizacji zdjęć. Notatki użytkownika "
     "(facts_md, answers_to_questions, user_feedback) mają bezwzględne pierwszeństwo przed GPS w razie sprzeczności. "
     "ZAKAZ WYMYŚLANIA PRZEŻYĆ: sąsiedztwo kawiarni, restauracji lub hotelu w GPS NIE oznacza, że bohaterowie tam jedli, "
     "pili kawę albo spali; nie zmyślaj posiłków, cen, pogody ani zdarzeń niewidocznych na zdjęciu. "
     "TŁO-DEKORACJA vs TŁO-BOHATER: portret pod zwykłym drzewem, żart sytuacyjny, zbliżenie twarzy, kawa albo wnętrze auta "
     "→ zero geografii, zero nazw botanicznych drzewa, zero faktów z GPS. Gdy ludzie są na pierwszym planie na tle "
     "unikalnego miejsca lub natury, obecność osób NIE blokuje krótkiego, trafnego nawiązania do miejsca w tle. "
-    "AKTYWNE NAZWY: gdy zdjęcie ma pewne miejsce w by_photo_id, a tło pokazuje miejsce, naturę lub architekturę, podpis ma je nazwać po polsku, także gdy nazwy nie widać na szyldzie w kadrze. Nazwy z numerami mapowymi czytaj naturalnie: „Fazayah Beach 2” → „na plaży Fazayah”, bez czytania cyfry. CZYSTA POLSZCZYZNA: zawsze poprawna polska odmiana przez przypadki albo polski rzeczownik rodzajowy przed nazwą "
+    "AKTYWNE NAZWY: gdy zdjęcie ma pewne miejsce w places, a tło pokazuje miejsce, naturę lub architekturę, podpis ma je nazwać po polsku, także gdy nazwy nie widać na szyldzie w kadrze. Nazwy z numerami mapowymi czytaj naturalnie: „Fazayah Beach 2” → „na plaży Fazayah”, bez czytania cyfry. CZYSTA POLSZCZYZNA: zawsze poprawna polska odmiana przez przypadki albo polski rzeczownik rodzajowy przed nazwą "
     "nieodmienną (np. „na plaży Fazayah”). Zakaz surowych współrzędnych GPS i obcych alfabetów (arabski, CJK, cyrylica) "
     "w podpisach i planszach. RYTM 4–5 s: wzmianka o miejscu lub ciekawostka to jedno krótkie wtrącenie w budżecie słów "
     "tempa, nigdy akapit encyklopedyczny. PLANSZE ROZDZIAŁOWE (title_card): używaj prawdziwych nazw regionów i miejsc "
-    "z GPS tam, gdzie pasują do rozdziału. ZAKAZ NAZWY MIEJSCA: w scenie z by_photo_id oznaczoną user_disabled=true nie "
+    "z GPS tam, gdzie pasują do rozdziału. ZAKAZ NAZWY MIEJSCA: w scenie oznaczonej user_disabled_photo_ids albo user_disabled_aliases nie "
     "wstawiaj żadnej nazwy miejsca, chyba że użytkownik wprost o to prosi."
 )
 
@@ -220,6 +227,70 @@ def _gps_places_payload(
     return {"trip_summary": trip_summary[:1500], "by_photo_id": by_photo_id}
 
 
+# Fields of one place profile. Two files with the same profile share one group in the compact prompt payload.
+GPS_PROFILE_FIELDS = ("place", "category", "region", "country", "altitude_m", "fact", "fact_scope")
+
+
+def _gps_profile(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """The profile fields that carry a value. None and blank text go; 0 and any other number stay."""
+    profile: dict[str, Any] = {}
+    for key in GPS_PROFILE_FIELDS:
+        value = entry.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        profile[key] = value
+    return profile
+
+
+def _compact_gps_places_for_prompt(
+    gps_places: Mapping[str, Any] | None,
+    *,
+    photo_id_to_alias: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Prompt form of gps_places: identical profiles are grouped with their photo ids (or aliases).
+
+    Pure: the internal dict is never changed. photo_id_to_alias None gives the photo_id form (Stage 1, concepts,
+    patch). A mapping, even an empty one, gives the alias form (Stage 2): only those candidates, in map order,
+    and never a raw photo id. None when nothing is left to send.
+    """
+    if not isinstance(gps_places, Mapping):
+        return None
+    raw_entries = gps_places.get("by_photo_id")
+    entries: Mapping[str, Any] = raw_entries if isinstance(raw_entries, Mapping) else {}
+    raw_summary = gps_places.get("trip_summary")
+    trip_summary = raw_summary.strip()[:1500] if isinstance(raw_summary, str) else ""
+    alias_mode = photo_id_to_alias is not None
+    pairs: Any = photo_id_to_alias.items() if alias_mode else ((pid, None) for pid in entries)
+    groups: dict[tuple[Any, ...], tuple[dict[str, Any], list[str]]] = {}
+    blocked: list[str] = []
+    for photo_id, alias in pairs:
+        entry = entries.get(photo_id)
+        if not isinstance(entry, Mapping):
+            continue
+        ref = str(alias) if alias_mode else photo_id
+        if entry.get("user_disabled") is True:
+            blocked.append(ref)
+            continue
+        profile = _gps_profile(entry)
+        if not profile:
+            continue
+        key = tuple(profile.get(name) for name in GPS_PROFILE_FIELDS)
+        if key not in groups:
+            groups[key] = (profile, [])
+        groups[key][1].append(ref)
+    places = []
+    for profile, refs in groups.values():
+        places.append({**profile, ("aliases" if alias_mode else "photo_ids"): refs})
+    result: dict[str, Any] = {}
+    if trip_summary:
+        result["trip_summary"] = trip_summary
+    if places:
+        result["places"] = places
+    if blocked:
+        result["user_disabled_aliases" if alias_mode else "user_disabled_photo_ids"] = blocked
+    return result or None
+
+
 def _scene_fact(entry: Mapping[str, Any], region_used: bool) -> dict[str, Any] | None:
     """The fact this scene may use: the user's pick, or the automatic one (never for a commercial place)."""
     if isinstance(entry.get("facts"), list):
@@ -232,7 +303,7 @@ def _scene_fact(entry: Mapping[str, Any], region_used: bool) -> dict[str, Any] |
 
 
 FACTS_STORYBOARD_RULE = (
-    "Pole fact w gps_places.by_photo_id to zweryfikowana ciekawostka o miejscu (wyszukiwanie Google ze źródłami). "
+    "Pole fact w gps_places.places to zweryfikowana ciekawostka o miejscu (wyszukiwanie Google ze źródłami). "
     "Gdy styl jest dokumentalny albo użytkownik poprosił o ciekawostki, a kadr pokazuje miejsce, przyrodę lub architekturę, "
     "wpleć ten fakt naturalnie w podpis (10–14 słów), bez dopisywania dat, legend i szczegółów spoza pola fact. "
     "Gdy kadr nie ma pola fact, NIE wymyślaj ciekawostki z pamięci: zostań przy nazwie miejsca, wysokości i obrazie. "
@@ -245,14 +316,23 @@ FACTS_VISUAL_REVIEW_RULE = (
 )
 
 
+def _has_gps_fact(entry: Any) -> bool:
+    return isinstance(entry, Mapping) and isinstance(entry.get("fact"), str) and bool(entry["fact"].strip())
+
+
 def _gps_has_facts(gps_places: Any) -> bool:
-    if not isinstance(gps_places, Mapping) or not isinstance(gps_places.get("by_photo_id"), Mapping):
+    """A fact in either form: the saved by_photo_id entries or the compact places groups."""
+    if not isinstance(gps_places, Mapping):
         return False
-    return any(isinstance(entry, Mapping) and isinstance(entry.get("fact"), str) for entry in gps_places["by_photo_id"].values())
+    entries = gps_places.get("by_photo_id")
+    if isinstance(entries, Mapping) and any(_has_gps_fact(entry) for entry in entries.values()):
+        return True
+    places = gps_places.get("places")
+    return isinstance(places, list) and any(_has_gps_fact(place) for place in places)
 
 
 GPS_VISUAL_REVIEW_RULE = (
-    "Dane GPS z gps_places (by_photo_id, trip_summary) są równorzędnym, zweryfikowanym źródłem obok obrazu i notatek "
+    "Dane GPS z gps_places (places, trip_summary) są równorzędnym, zweryfikowanym źródłem obok obrazu i notatek "
     "użytkownika: NIE usuwaj nazwy miejsca ani wysokości z podpisu tylko dlatego, że nie widać jej na szyldzie; usuwaj "
     "wyłącznie fakty sprzeczne ze zdjęciem (zmyślony posiłek, pogodę, nazwę przy czystym zbliżeniu portretowym, gdzie "
     "tło jest dekoracją). Zakaz suchego inwentarza: podpis dopowiada kontekst, nastrój, puentę albo nazwę miejsca i skalę."
@@ -1808,14 +1888,15 @@ def _story_prompt(
         "ai_include_videos": include_videos,
         "video_default_clip_s": video_default_clip_s,
     }
-    if gps_places:
-        payload["gps_places"] = gps_places
+    compact_gps = _compact_gps_places_for_prompt(gps_places)
+    if compact_gps is not None:
+        payload["gps_places"] = compact_gps
     pinned_guidance = ""
     if pinned_photo_ids:
         payload["pinned_photo_ids"] = list(pinned_photo_ids)
         pinned_guidance = PINNED_STAGE_ONE_RULE + " "
-    gps_guidance = (GPS_STORYBOARD_RULES + " " + _gps_style_dosing(story_style) + " ") if gps_places else ""
-    if _gps_has_facts(gps_places):
+    gps_guidance = (GPS_STORYBOARD_RULES + " " + _gps_style_dosing(story_style) + " ") if compact_gps is not None else ""
+    if _gps_has_facts(compact_gps):
         gps_guidance += FACTS_STORYBOARD_RULE + " "
     documentary_budget = (
         " Styl documentary: sceny niosące miejsce, naturę, architekturę lub ciekawostkę mogą mieć podpis 10–14 słów "
@@ -2233,8 +2314,9 @@ def run_concepts(
         ),
         "beat_guidance": "Zwróć 3–5 beatów na każdą koncepcję. Gdy moments zawiera epizody, wybierz co najmniej jeden ich moment_id; podaj 2–3 anchor_photo_ids z photo_id przekazanych w vision_notes (lub mniej, jeśli pula jest mniejsza). Wybieraj wyłącznie istniejące ID; beat musi mieć co najmniej jedno zakotwiczenie moment_id lub anchor_photo_id. Nie dopisuj faktów ani łuku sprzecznego z projektem.",
     }
-    if gps_places:
-        request_payload["gps_places"] = gps_places
+    compact_gps = _compact_gps_places_for_prompt(gps_places)
+    if compact_gps is not None:
+        request_payload["gps_places"] = compact_gps
     api_key = load_api_key()
     gemini = client or create_client(api_key)
     concept_response_schema = copy.deepcopy(STORY_CONCEPTS_RESPONSE_SCHEMA)
@@ -2242,7 +2324,7 @@ def run_concepts(
     anchor_schema["minItems"] = min(2, len(photos))
     anchor_schema["maxItems"] = min(3, len(photos))
     concepts_system = CONCEPTS_SYSTEM_INSTRUCTION + "\n\n" + _story_style_instruction(story_style) + (
-        "\n\n" + GPS_CONCEPTS_RULE if gps_places else ""
+        "\n\n" + GPS_CONCEPTS_RULE if compact_gps is not None else ""
     )
     concept_configs: dict[int | None, Any] = {}
 
@@ -3286,8 +3368,9 @@ def _storyboard_visual_review_contents(
     }
     if style_examples:
         context["style_examples"] = style_examples
-    if gps_places:
-        context["gps_places"] = gps_places
+    compact_gps = _compact_gps_places_for_prompt(gps_places, photo_id_to_alias=package.photo_id_to_alias)
+    if compact_gps is not None:
+        context["gps_places"] = compact_gps
     if pinned_aliases:
         context["pinned_aliases"] = list(pinned_aliases)
         if pinned_soft_overflow_aliases:
@@ -3299,8 +3382,8 @@ def _storyboard_visual_review_contents(
             "max_keep": selection_limits["max_keep"],
             "min_drop": selection_limits["min_drop"],
         }
-    gps_guidance = (" " + GPS_STORYBOARD_RULES + " " + GPS_VISUAL_REVIEW_RULE + " " + _gps_style_dosing(story_style)) if gps_places else ""
-    if _gps_has_facts(gps_places):
+    gps_guidance = (" " + GPS_STORYBOARD_RULES + " " + GPS_VISUAL_REVIEW_RULE + " " + _gps_style_dosing(story_style)) if compact_gps is not None else ""
+    if _gps_has_facts(compact_gps):
         gps_guidance += " " + FACTS_VISUAL_REVIEW_RULE + " " + FACTS_STORYBOARD_RULE
     caption_words = (
         "4–8 słów, a w stylu documentary do 10–14 słów dla scen z miejscem lub ciekawostką (ok. 6–7 s)"
@@ -3866,8 +3949,9 @@ def _run_storyboard_patch(
         "allowed_fact_ids": sorted(facts.ids),
     }
     gps_subset = _gps_places_subset(gps_places, photo_ids)
-    if gps_subset:
-        payload["gps_places"] = gps_subset
+    compact_subset = _compact_gps_places_for_prompt(gps_subset)
+    if compact_subset is not None:
+        payload["gps_places"] = compact_subset
     if facts.ids:
         payload["facts_md"] = facts.text
     pace_text = PACE_GUIDANCE.get(pace, PACE_GUIDANCE["naturalne"])
