@@ -1024,6 +1024,18 @@
       .loc-control .loc-source[hidden] { display: none; }
       .loc-control .loc-msg { flex-basis: 100%; color: #b3261e; font-size: 12px; }
       .loc-control .loc-msg:empty { display: none; }
+      .pin-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; max-height: 60vh; overflow: auto; padding: 4px; }
+      .pin-card { border: 1px solid var(--line); border-radius: 8px; padding: 6px; background: #fff; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+      .pin-card.is-pinned { border: 2px solid #b7791f; background: #fffaf0; }
+      .pin-thumb { padding: 0; border: 0; background: none; cursor: zoom-in; }
+      .pin-thumb img { display: block; width: 100%; height: 96px; object-fit: cover; border-radius: 6px; }
+      .pin-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .pin-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+      .pin-chip { font-size: 11px; padding: 1px 6px; border-radius: 10px; background: #eef2f6; color: #1f2a36; }
+      .pin-chip.pinned { background: #f6e3b4; color: #5c3b00; }
+      .pin-chip.pending { background: #fde8c8; color: #7a4100; }
+      .pin-filter[aria-pressed="true"] { font-weight: 700; }
+      #pinBrowser .help { margin: 4px 0; }
 </style>
   </head>
   <body>
@@ -1441,10 +1453,34 @@
                 Przeanalizuj zdjęcia i zaproponuj pomysły</button
               ><button class="btn secondary hidden" id="resumeAnalysisBtn">
                 Wznów analizę
+              </button><button class="btn secondary" id="pinBrowserToggle" type="button" aria-expanded="false" title="Przypięcie uwzględnia kadr w puli Vision przy analizie i chroni przed odrzuceniem w MMR. W istniejącym projekcie użyj «Dodaj przypięte do puli AI». Samo przypięcie nie uruchamia Gemini i nie gwarantuje sceny w gotowym filmie.">
+                Przypnij zdjęcia do puli AI (0/—)
               </button>
             </div>
           </div>
           <div class="notice hidden" id="selectionInfo"></div>
+          <div class="notice hidden" id="pinnedSelectionNote"></div>
+          <div id="pinBrowser" class="card hidden" style="box-shadow: none">
+            <div class="section-title">
+              <div>
+                <h3>Przypięte kadry</h3>
+                <p class="help">Przypięcie uwzględnia kadr w puli Vision przy analizie (maks. <span id="pinMaxInline">—</span>) i chroni przed odrzuceniem w MMR. W istniejącym projekcie użyj «Dodaj przypięte do puli AI». Samo przypięcie nie uruchamia Gemini i nie gwarantuje sceny w gotowym filmie.</p>
+              </div>
+            </div>
+            <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+              <b id="pinCounter">Przypięte: 0 / —</b>
+              <div class="row" role="group" aria-label="Filtr zdjęć" style="gap: 6px">
+                <button type="button" class="btn secondary pin-filter" data-pin-filter="all" aria-pressed="true">Wszystkie</button>
+                <button type="button" class="btn secondary pin-filter" data-pin-filter="pinned" aria-pressed="false">Tylko przypięte (<span id="pinFilterPinnedCount">0</span>)</button>
+                <button type="button" class="btn secondary pin-filter" data-pin-filter="outside" aria-pressed="false">Spoza puli AI</button>
+              </div>
+              <input id="pinSearch" type="search" placeholder="Szukaj po nazwie pliku lub dacie" aria-label="Szukaj po nazwie pliku lub dacie" />
+              <button type="button" class="btn hidden" id="pinAddPendingBtn">Dodaj przypięte do puli AI (<span id="pinPendingCount">0</span>)</button>
+            </div>
+            <p class="help hidden" id="pinVideoHint">Wśród przypiętych jest klip wideo, ale „Pozwól AI wstawiać klipy wideo” jest wyłączone — klip nie trafi do analizy AI, dopóki opcja nie zostanie włączona.</p>
+            <p class="help hidden" id="pinLimitNote">Osiągnięto limit przypiętych kadrów. Odepnij któryś, aby dodać kolejny.</p>
+            <div id="pinGrid" class="pin-grid"></div>
+          </div>
           <div class="card" id="conceptPicker" style="box-shadow: none">
             <div class="section-title">
               <h3>Pomysły na opowieść</h3>
@@ -2312,8 +2348,169 @@
         );
         $("ttsModelChoices").value = matching?.value || "";
       };
+      let pinFilter = "all";
+      let pinSaveInFlight = false;
+      let pinGridKey = "";
+      function pinnedIds() { return Array.isArray(project?.pinned_photo_ids) ? project.pinned_photo_ids : []; }
+      function visionPoolIds() { return Array.isArray(project?.vision_photo_ids) ? project.vision_photo_ids : []; }
+      function pendingPinIds() { return Array.isArray(project?.pending_pinned_ids) ? project.pending_pinned_ids : []; }
+      function pinnedLimit() {
+        const value = Number(project?.pinned_max);
+        return Number.isInteger(value) && value > 0 ? value : null;
+      }
+      function pinDuration(seconds) {
+        const total = Math.max(0, Math.round(Number(seconds) || 0));
+        return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+      }
+      function pinControlsLocked() { return !!project?.busy || pinSaveInFlight; }
+      function applyPinSnapshot(snapshot) {
+        project.pinned_photo_ids = snapshot.pinned_photo_ids;
+        project.pinned_max = snapshot.pinned_max;
+        project.vision_photo_ids = snapshot.vision_photo_ids;
+        project.pending_pinned_ids = snapshot.pending_pinned_ids;
+      }
+      function renderPinControls() {
+        if (!project) return;
+        const pinned = pinnedIds();
+        const pending = pendingPinIds();
+        const limit = pinnedLimit();
+        const limitText = limit === null ? "—" : String(limit);
+        const atLimit = limit !== null && pinned.length >= limit;
+        const locked = pinControlsLocked();
+        $("pinBrowserToggle").textContent = `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})`;
+        $("pinCounter").textContent = `Przypięte: ${pinned.length} / ${limitText}`;
+        $("pinMaxInline").textContent = limitText;
+        $("pinFilterPinnedCount").textContent = String(pinned.length);
+        $("pinPendingCount").textContent = String(pending.length);
+        const addButton = $("pinAddPendingBtn");
+        addButton.classList.toggle("hidden", !(visionPoolIds().length > 0 && pending.length > 0));
+        addButton.disabled = locked;
+        $("pinLimitNote").classList.toggle("hidden", !atLimit);
+        const byId = new Map(allPhotos.map((media) => [media.photo_id, media]));
+        const clipPinned = pinned.some((id) => byId.get(id)?.media_type === "video");
+        $("pinVideoHint").classList.toggle("hidden", !(clipPinned && project.state?.ai_include_videos !== true));
+        const note = $("pinnedSelectionNote");
+        note.textContent = `+ ${pinned.length} przypiętych przez Ciebie`;
+        note.classList.toggle("hidden", pinned.length === 0);
+        if (!$("pinBrowser").classList.contains("hidden")) renderPinGrid(byId, atLimit, locked);
+      }
+      function renderPinGrid(byId, atLimit, locked) {
+        const pinned = new Set(pinnedIds());
+        const pool = new Set(visionPoolIds());
+        const pending = new Set(pendingPinIds());
+        const query = $("pinSearch").value.trim().toLocaleLowerCase("pl");
+        const key = JSON.stringify([pinFilter, query, [...pinned], [...pool], [...pending], atLimit, locked, project.state?.ai_include_videos === true, allPhotos.length]);
+        if (key === pinGridKey) return;
+        pinGridKey = key;
+        const items = allPhotos.filter((media) => {
+          if (pinFilter === "pinned" && !pinned.has(media.photo_id)) return false;
+          if (pinFilter === "outside" && pool.has(media.photo_id)) return false;
+          if (query && !`${media.relative_path || ""} ${media.taken_at || ""}`.toLocaleLowerCase("pl").includes(query)) return false;
+          return true;
+        });
+        const fragment = document.createDocumentFragment();
+        for (const media of items) fragment.append(buildPinCard(media, { pinned, pool, pending, atLimit, locked, byId }));
+        if (!items.length) {
+          const empty = document.createElement("p");
+          empty.className = "help";
+          empty.textContent = "Brak zdjęć pasujących do filtra.";
+          fragment.append(empty);
+        }
+        $("pinGrid").replaceChildren(fragment);
+      }
+      function buildPinCard(media, { pinned, pool, pending, atLimit, locked }) {
+        const id = media.photo_id;
+        const isPinned = pinned.has(id);
+        const isVideo = media.media_type === "video";
+        const name = media.relative_path || id;
+        const card = document.createElement("article");
+        card.className = isPinned ? "pin-card is-pinned" : "pin-card";
+        const thumb = document.createElement("button");
+        thumb.type = "button";
+        thumb.className = "pin-thumb";
+        thumb.dataset.pinAction = "open";
+        thumb.dataset.photoId = id;
+        thumb.setAttribute("aria-label", `Podgląd: ${name}`);
+        const image = document.createElement("img");
+        image.loading = "lazy";
+        image.alt = "";
+        image.src = media.thumb_url || "";
+        thumb.append(image);
+        const title = document.createElement("div");
+        title.className = "pin-name";
+        title.title = name;
+        title.textContent = name;
+        const chips = document.createElement("div");
+        chips.className = "pin-chips";
+        if (isPinned) {
+          const chip = document.createElement("span");
+          chip.className = "pin-chip pinned";
+          chip.textContent = "Przypięte";
+          chips.append(chip);
+        }
+        const poolChip = document.createElement("span");
+        if (pending.has(id)) {
+          poolChip.className = "pin-chip pending";
+          poolChip.textContent = "Czeka na analizę";
+        } else if (pool.has(id)) {
+          poolChip.className = "pin-chip";
+          poolChip.textContent = "W puli AI";
+        } else {
+          poolChip.className = "pin-chip";
+          poolChip.textContent = "Poza pulą AI";
+        }
+        chips.append(poolChip);
+        if (isVideo) {
+          const clip = document.createElement("span");
+          clip.className = "pin-chip";
+          clip.textContent = `WIDEO · ${pinDuration(media.duration_s)}`;
+          chips.append(clip);
+        }
+        const action = document.createElement("button");
+        action.type = "button";
+        action.className = isPinned ? "btn secondary" : "btn";
+        action.dataset.pinAction = "toggle";
+        action.dataset.photoId = id;
+        action.dataset.pinned = String(isPinned);
+        action.textContent = isPinned ? "Odepnij" : "Przypnij";
+        action.disabled = locked || (!isPinned && atLimit);
+        if (!isPinned && atLimit) action.title = "Osiągnięto limit przypiętych kadrów.";
+        card.append(thumb, title, chips, action);
+        return card;
+      }
+      async function togglePin(photoId, pinned) {
+        if (!project || pinControlsLocked()) return;
+        pinSaveInFlight = true;
+        pinGridKey = "";
+        renderPinControls();
+        try {
+          const snapshot = await api(
+            "/api/project/" + encodeURIComponent(project.project_id) + "/pins",
+            { photo_id: photoId, pinned },
+          );
+          applyPinSnapshot(snapshot);
+        } catch (e) {
+          humanError(e);
+        } finally {
+          pinSaveInFlight = false;
+          pinGridKey = "";
+          renderPinControls();
+        }
+      }
+      function openPinPreview(photoId) {
+        const media = allPhotos.find((item) => item.photo_id === photoId);
+        if (!media) return;
+        const isPinned = pinnedIds().includes(photoId);
+        const limit = pinnedLimit();
+        const atLimit = limit !== null && pinnedIds().length >= limit;
+        const primary = isPinned
+          ? { label: "Odepnij", run: () => togglePin(photoId, false) }
+          : { label: "Przypnij do puli AI", disabled: pinControlsLocked() || atLimit, run: () => togglePin(photoId, true) };
+        openLightbox(photoId, media.relative_path, { primary });
+      }
       function syncActions() {
         if (!project) return;
+        renderPinControls();
         const hasConcepts = !!(
           project.concepts &&
           Array.isArray(project.concepts.concepts) &&
@@ -3308,7 +3505,65 @@
       );
       $("backToSettings").onclick = () => setStep(1);
       $("backToEditor").onclick = () => setStep(2);
-      $("aiIncludeVideos").onchange = () => { aiVideoOptionTouched = true; };
+      $("aiIncludeVideos").onchange = async () => {
+        aiVideoOptionTouched = true;
+        const checkbox = $("aiIncludeVideos");
+        const wanted = checkbox.checked;
+        if (!project) return;
+        // Saved at once, so the pin summary and the pinned describe use the same flag the backend reads.
+        try {
+          const saved = await api("/api/project/" + encodeURIComponent(project.project_id) + "/state", { ai_include_videos: wanted });
+          project.state = saved.state;
+          checkbox.checked = project.state?.ai_include_videos === true;
+        } catch (e) {
+          checkbox.checked = !wanted;
+          humanError(e);
+        }
+        pinGridKey = "";
+        renderPinControls();
+      };
+      $("pinBrowserToggle").onclick = () => {
+        const panel = $("pinBrowser");
+        const opening = panel.classList.contains("hidden");
+        panel.classList.toggle("hidden", !opening);
+        $("pinBrowserToggle").setAttribute("aria-expanded", String(opening));
+        pinGridKey = "";
+        renderPinControls();
+      };
+      document.querySelectorAll("[data-pin-filter]").forEach((button) => {
+        button.onclick = () => {
+          pinFilter = button.dataset.pinFilter;
+          document.querySelectorAll("[data-pin-filter]").forEach((other) => other.setAttribute("aria-pressed", String(other === button)));
+          pinGridKey = "";
+          renderPinControls();
+        };
+      });
+      $("pinSearch").oninput = () => { pinGridKey = ""; renderPinControls(); };
+      $("pinAddPendingBtn").onclick = async () => {
+        if (!project || pinControlsLocked()) return;
+        const button = $("pinAddPendingBtn");
+        const label = "Opisuję przypięte kadry…";
+        try {
+          const r = await api("/api/project/" + encodeURIComponent(project.project_id) + "/describe", { pinned_only: true });
+          if (!r.job_id) {
+            toast(r.message || "Wszystkie przypięte kadry są już w puli analizy AI.");
+            return;
+          }
+          project.busy = true;
+          project.busy_message = label;
+          syncActions();
+          showTaskButton(button, r.job_id, label);
+        } catch (e) {
+          humanError(e);
+        }
+      };
+      $("pinGrid").addEventListener("click", (event) => {
+        const target = event.target.closest("[data-pin-action]");
+        if (!target || !$("pinGrid").contains(target)) return;
+        const photoId = target.dataset.photoId;
+        if (target.dataset.pinAction === "open") openPinPreview(photoId);
+        else if (target.dataset.pinAction === "toggle") togglePin(photoId, target.dataset.pinned !== "true");
+      });
       $("saveProjectSettings").onclick = async () => {
         if (await persistProjectSettings()) setStep(2);
       };

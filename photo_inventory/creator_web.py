@@ -1154,6 +1154,7 @@ class CreatorApp:
             "crop_vertical_bias": crop_bias,
             "episode_count": len(moments.get("episodes", [])),
             "selected_count": selected_count,
+            **self._pin_snapshot(folder, manifest, state),
             "vision_completed_count": vision_completed,
             "vision_pending_count": max(0, selected_count - vision_completed),
             "stage": stage,
@@ -1235,6 +1236,115 @@ class CreatorApp:
     def project(self, project_id: str) -> dict[str, Any]:
         folder = self._project_dir(project_id)
         return self._summary(project_id, folder)
+
+    def _pin_snapshot(self, folder: Path, manifest: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+        """Pin state for the UI. Every id is limited to media that exists in the manifest (photos and clips)."""
+        from .ai.pipeline import MAX_PINNED_VISION_PHOTOS
+
+        media_by_id = {
+            photo["photo_id"]: photo for photo in manifest.get("photos", [])
+            if isinstance(photo, dict) and isinstance(photo.get("photo_id"), str)
+        }
+        try:
+            moments = self._read_json(folder / "moments.json", "epizodów") if (folder / "moments.json").is_file() else {}
+        except (OSError, ValueError):
+            moments = {}
+        if not isinstance(moments, dict):
+            moments = {}
+
+        def known_unique(values: Any) -> list[str]:
+            if not isinstance(values, list):
+                return []
+            return list(dict.fromkeys(value for value in values if isinstance(value, str) and value in media_by_id))
+
+        pinned = known_unique(moments.get("pinned_photo_ids"))
+        vision = known_unique(moments.get("vision_photo_ids"))
+        # Same effective flag that run_describe receives: clips only count when ai_include_videos is on.
+        include_videos = state.get("ai_include_videos") is True
+        described: set[str] = set()
+        notes_path = folder / "vision_notes.json"
+        if notes_path.is_file() and not notes_path.is_symlink():
+            try:
+                notes_doc = self._read_json(notes_path, "opisów zdjęć")
+            except (OSError, ValueError, json.JSONDecodeError):
+                notes_doc = {}
+            items = notes_doc.get("photos", []) if isinstance(notes_doc, dict) else []
+            described = {
+                item["photo_id"] for item in items
+                if isinstance(item, dict) and isinstance(item.get("photo_id"), str)
+                and isinstance(item.get("vision_notes"), str) and item["vision_notes"].strip()
+            }
+        pending = []
+        for photo_id in pinned:
+            if media_by_id[photo_id].get("media_type", "photo") == "video" and not include_videos:
+                continue
+            if photo_id not in vision or photo_id not in described:
+                pending.append(photo_id)
+        return {
+            "pinned_photo_ids": pinned,
+            "pinned_max": MAX_PINNED_VISION_PHOTOS,
+            "vision_photo_ids": vision,
+            "pending_pinned_ids": pending,
+        }
+
+    def set_project_pin(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Idempotent pin/unpin under the project lock, so it cannot race with a starting AI job."""
+        from .ai.client import AiError
+        from .ai.pipeline import get_pinned_photo_ids, set_pinned_photo_ids
+
+        photo_id = payload.get("photo_id")
+        pinned = payload.get("pinned")
+        if not isinstance(photo_id, str) or not photo_id.strip():
+            raise ValueError("Wybierz zdjęcie lub klip, który chcesz przypiąć.")
+        if not isinstance(pinned, bool):
+            raise ValueError("Pole pinned musi mieć wartość true albo false.")
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+            manifest = self._manifest(folder)
+            photos = [item for item in manifest.get("photos", []) if isinstance(item, dict)]
+            if not any(item.get("photo_id") == photo_id for item in photos):
+                raise ValueError("Nie znaleziono tego zdjęcia lub klipu w projekcie.")
+            try:
+                current = get_pinned_photo_ids(folder, photos)
+                if pinned:
+                    target = current if photo_id in current else [*current, photo_id]
+                else:
+                    target = [item for item in current if item != photo_id]
+                if target != current:
+                    set_pinned_photo_ids(folder, photos, target)
+            except AiError as exc:
+                raise ValueError(str(exc)) from exc
+            return self._pin_snapshot(folder, manifest, self._state(folder))
+
+    def start_pinned_describe(self, project_id: str) -> dict[str, Any]:
+        """Describe only pinned media that are still missing from the Vision pool (photo_ids= path, pins untouched)."""
+        slug = safe_project_id(project_id)
+        with self._project_lock(slug):
+            self._assert_project_idle(slug)
+            folder = self._project_dir(slug)
+            manifest = self._manifest(folder)
+            state = self._state(folder)
+            missing = self._pin_snapshot(folder, manifest, state)["pending_pinned_ids"]
+            if not missing:
+                return {"job_id": None, "message": "Wszystkie przypięte kadry są już w puli analizy AI."}
+            include_videos = state.get("ai_include_videos") is True
+
+            def do_pinned_describe(update):
+                from .ai.pipeline import run_describe
+                output = io.StringIO()
+                result = run_describe(
+                    slug, project_dir=folder, config_path=self.config_path,
+                    execute=True, stream=output, progress_callback=update,
+                    include_videos=include_videos, photo_ids=list(missing),
+                )
+                return {"completed_count": result.get("completed_count", 0), "log": output.getvalue()[-1000:]}
+
+            job_id = self._start_job(
+                "Opisuję przypięte kadry…", do_pinned_describe, project_id=slug, job_type="describe",
+            )
+            return {"job_id": job_id}
 
     def save_project_state(self, project_id: str, changes: dict[str, Any]) -> dict[str, Any]:
         with self._project_lock(project_id):
@@ -4150,6 +4260,14 @@ def create_server(app: CreatorApp, host: str = "127.0.0.1", port: int = 0) -> Th
                 elif re.fullmatch(r"/api/projects/[^/]+/render-remux-voiceover", path):
                     project_id = path.split("/")[3]
                     result = {"job_id": app.start_voiceover_remux(project_id, data)}
+                elif re.fullmatch(r"/api/project/[^/]+/pins", path):
+                    project_id = path.split("/")[3]
+                    result = app.set_project_pin(project_id, data)
+                elif re.fullmatch(r"/api/project/[^/]+/describe", path) and data.get("pinned_only") is not None and data.get("pinned_only") is not False:
+                    project_id = path.split("/")[3]
+                    if data.get("pinned_only") is not True:
+                        raise ValueError("Pole pinned_only musi mieć wartość true albo false.")
+                    result = app.start_pinned_describe(project_id)
                 elif re.fullmatch(r"/api/project/[^/]+/(prepare|describe|concepts|storyboard|render)", path):
                     parts = path.strip("/").split("/")
                     result = {"job_id": app.start_ai_job(parts[2], parts[3], data)}
