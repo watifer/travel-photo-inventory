@@ -1449,6 +1449,12 @@
               <label class="video-option-label"><input id="aiIncludeVideos" class="video-option-checkbox" type="checkbox" /> <span>Pozwól AI wstawiać klipy wideo do scenariusza</span></label>
               <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
             </div>
+            <div class="field hidden" id="autoPlaceFactsField">
+              <label class="video-option-label"><input id="autoPlaceFacts" type="checkbox" checked /> <span><b>Automatycznie wyszukuj ciekawostki o miejscach</b></span></label>
+              <div class="help">
+                W stylu dokumentalnym AI dociągnie zweryfikowane fakty z sieci dla głównych przystanków. Odznacz, aby pominąć automatyczne wyszukiwanie i dodawać ciekawostki ręcznie ikoną 🔍 na wybranych scenach.
+              </div>
+            </div>
             <div class="row">
               <button class="btn large" id="prepareBtn">
                 Przeanalizuj zdjęcia i zaproponuj pomysły</button
@@ -2913,6 +2919,7 @@
           music_volume: normalizeMusicVolume($("musicVolume").value),
           ...((allPhotos.some((media) => media.media_type === "video") || aiVideoOptionTouched) ? { ai_include_videos: $("aiIncludeVideos").checked } : {}),
           narration_mode: $("narrationMode").value,
+          auto_place_facts: $("autoPlaceFacts").checked,
           use_gps_locations: $("useGpsLocations").checked,
           voice_id: $("voiceId").value,
           voice_speed: $("voiceSpeed").value,
@@ -2942,6 +2949,9 @@
         $("renderIncludeOutro").checked = s.include_outro !== false;
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
         $("useGpsLocations").checked = s.use_gps_locations !== false;
+        $("autoPlaceFacts").checked = s.auto_place_facts !== false;
+        locationItems = new Map();
+        refreshAutoPlaceFactsOption();
         loadLocationsPanel().catch(() => {});
         $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
         aiVideoOptionTouched = false;
@@ -3224,6 +3234,8 @@
         clearProjectDraft(project?.project_id); project = null;
         allPhotos = [];
         $("aiVideoOptionField").classList.add("hidden");
+        locationItems = new Map();
+        refreshAutoPlaceFactsOption();
         clearTransientMessages();
         resetTransientProjectUi();
         $("createBtn").classList.remove("hidden");
@@ -3246,6 +3258,7 @@
         $("creditOther").value = "";
         $("includeCredits").checked = true;
         $("aiIncludeVideos").checked = false;
+        $("autoPlaceFacts").checked = true;
         aiVideoOptionTouched = false;
         $("includeCredits").dispatchEvent(new Event("change"));
         $("pace").value = "naturalne";
@@ -3527,6 +3540,26 @@
       );
       $("backToSettings").onclick = () => setStep(1);
       $("backToEditor").onclick = () => setStep(2);
+      function refreshAutoPlaceFactsOption() {
+        const documentary = $("storyStyle").value === "documentary";
+        const gpsActive = $("useGpsLocations").checked && locationItems.size > 0;
+        $("autoPlaceFactsField").classList.toggle("hidden", !(documentary && gpsActive));
+      }
+      $("storyStyle").addEventListener("change", refreshAutoPlaceFactsOption);
+      $("useGpsLocations").addEventListener("change", refreshAutoPlaceFactsOption);
+      $("autoPlaceFacts").onchange = async () => {
+        if (!project) return;
+        const checkbox = $("autoPlaceFacts");
+        const wanted = checkbox.checked;
+        try {
+          const saved = await api("/api/project/" + encodeURIComponent(project.project_id) + "/state", { auto_place_facts: wanted });
+          project.state = saved.state;
+          checkbox.checked = project.state?.auto_place_facts !== false;
+        } catch (e) {
+          checkbox.checked = !wanted;
+          humanError(e);
+        }
+      };
       $("aiIncludeVideos").onchange = async () => {
         aiVideoOptionTouched = true;
         const checkbox = $("aiIncludeVideos");
@@ -6552,6 +6585,7 @@
         locationItems = new Map((Array.isArray(data.items) ? data.items : []).map((entry) => [entry.item, entry]));
         $("locationsPanel").classList.remove("hidden");
         renderLocationsPanel(data.locations);
+        refreshAutoPlaceFactsOption();
         if (project.storyboard && locationsSignature(project.storyboard.scenes) !== locationsRenderedSig) {
           renderEditor(project.storyboard);
         } else {
