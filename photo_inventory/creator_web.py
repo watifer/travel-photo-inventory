@@ -691,6 +691,13 @@ def _auto_place_facts_choice(payload: dict[str, Any], state: dict[str, Any]) -> 
     return state.get("auto_place_facts") is not False
 
 
+def _skipped_duplicate_count(manifest: dict[str, Any]) -> int:
+    """How many identical copies the last scan skipped; 0 for manifests written before this was recorded."""
+    summary = manifest.get("summary") if isinstance(manifest.get("summary"), dict) else {}
+    value = summary.get("skipped_duplicate_count", 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
 class CreatorApp:
     def __init__(
         self,
@@ -1163,6 +1170,9 @@ class CreatorApp:
             "crop_vertical_bias": crop_bias,
             "episode_count": len(moments.get("episodes", [])),
             "selected_count": selected_count,
+            # Non-blocking scan notes (e.g. identical copies skipped on the last scan), shown next to the summary.
+            "scan_warnings": [text for text in manifest.get("warnings", []) if isinstance(text, str) and text],
+            "skipped_duplicate_count": _skipped_duplicate_count(manifest),
             **self._pin_snapshot(folder, manifest, state),
             "vision_completed_count": vision_completed,
             "vision_pending_count": max(0, selected_count - vision_completed),
