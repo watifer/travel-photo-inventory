@@ -161,6 +161,19 @@ def _taken_timestamp(value: str | None) -> float | None:
     return parsed.timestamp()
 
 
+def _existing_pinned_photo_ids(target_dir: Path) -> list[str]:
+    """Pins stored in an existing moments.json; anything unreadable or symlinked yields []."""
+    path = target_dir / "moments.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return []
+    pinned = data.get("pinned_photo_ids") if isinstance(data, dict) else None
+    return [photo_id for photo_id in pinned if isinstance(photo_id, str)] if isinstance(pinned, list) else []
+
+
 def build_moments(
     photos: list[dict[str, Any]],
     *,
@@ -240,6 +253,7 @@ def build_moments(
         "episodes": episodes,
         "photo_to_moment": photo_to_moment,
         "vision_photo_ids": [],
+        "pinned_photo_ids": [],
     }
 
 
@@ -805,6 +819,7 @@ def scan_project(
     moment_gap_minutes: int = DEFAULT_MOMENT_GAP_MINUTES,
     burst_gap_seconds: int = DEFAULT_BURST_GAP_SECONDS,
     vision_photo_ids: list[str] | None = None,
+    pinned_photo_ids: list[str] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
     existing_manifest: dict[str, Any] | None = None,
     preserve_missing_ids: set[str] | None = None,
@@ -981,6 +996,13 @@ def scan_project(
         photo_id for photo_id in (vision_photo_ids or [])
         if isinstance(photo_id, str) and photo_id in valid_photo_ids
     ]
+    # Pins cover photos and clips. When the caller passes None (e.g. the CLI rescan), keep the
+    # pins already stored in this project's moments.json so a rescan never clears them.
+    pin_source = pinned_photo_ids if pinned_photo_ids is not None else _existing_pinned_photo_ids(target_dir)
+    moments["pinned_photo_ids"] = list(dict.fromkeys(
+        photo_id for photo_id in pin_source
+        if isinstance(photo_id, str) and photo_id in present_ids
+    ))
     manifest = {
         "schema_version": MANIFEST_SCHEMA,
         "project_id": slug,
