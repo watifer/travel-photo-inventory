@@ -14,7 +14,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Callable, Mapping, TextIO
+from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from PIL import Image
 
@@ -64,7 +64,7 @@ from .vision_audit import (
     normalize_vision_text,
     vision_tokens,
 )
-from .visual_review import VisualReviewPackage, build_visual_review_package
+from .visual_review import VisualReviewPackage, build_visual_review_package, evenly_spaced_indexes
 
 VISION_NOTES_SCHEMA = "vision-notes-v1"
 STORYBOARD_SCHEMA = "storyboard-v1"
@@ -1744,6 +1744,19 @@ TEXT_ONLY_PROMPT_RULE = (
 )
 
 
+PINNED_STAGE_ONE_RULE = (
+    "PRZYPIĘTE KADRY: pinned_photo_ids to kadry, które użytkownik wskazał jako kluczowe — uwzględnij je w scenes "
+    "(w granicach max_scenes i w naturalnym miejscu chronologii/fabuły). Jeśli pinned_photo_ids przekracza limit scen, "
+    "wybierz z nich najważniejsze i najbardziej zróżnicowane kadry. "
+)
+
+
+PINNED_VISUAL_REVIEW_RULE = (
+    "PRZYPIĘTE KADRY: pinned_aliases to chronione kadry użytkownika — nie wpisuj ich do dropped_aliases ani nie pomijaj "
+    "w scenes; nie podlegają cięciu serii. Przy przekroczeniu budżetu odrzucaj najpierw nieprzypięte kadry. "
+)
+
+
 def _story_prompt(
     topic: str,
     tone: str,
@@ -1769,6 +1782,7 @@ def _story_prompt(
     include_videos: bool = False,
     video_default_clip_s: float = 5.0,
     text_only: bool = False,
+    pinned_photo_ids: list[str] | None = None,
 ) -> str:
     narrator_voice = narrator_voice or _resolve_narrator_mode(narrator_mode, participants)
     pace_guidance = PACE_GUIDANCE.get(pace, "podpisane 4.5–5.5 s, bez podpisu 3.5–4.0 s")
@@ -1796,6 +1810,10 @@ def _story_prompt(
     }
     if gps_places:
         payload["gps_places"] = gps_places
+    pinned_guidance = ""
+    if pinned_photo_ids:
+        payload["pinned_photo_ids"] = list(pinned_photo_ids)
+        pinned_guidance = PINNED_STAGE_ONE_RULE + " "
     gps_guidance = (GPS_STORYBOARD_RULES + " " + _gps_style_dosing(story_style) + " ") if gps_places else ""
     if _gps_has_facts(gps_places):
         gps_guidance += FACTS_STORYBOARD_RULE + " "
@@ -1847,7 +1865,7 @@ def _story_prompt(
         "" if facts.ids else "Brak identyfikatorów [F#] w notatkach: zwracaj facts_used: [] we wszystkich scenach. "
     )
     return (
-        action + voiceover_guidance + video_guidance + comment_scope_guidance + facts_guidance + gps_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
+        action + voiceover_guidance + video_guidance + comment_scope_guidance + facts_guidance + gps_guidance + pinned_guidance + f"Celuj w jawnie ustawiony zakres {min_scenes}–{max_scenes} scen; jakość, konkretność i spójność z koncepcją są ważniejsze niż sama liczba — nigdy nie dodawaj scen-wypełniaczy. Każde photo_id użyj najwyżej raz dla scen typu photo; klipy wideo mogą występować wielokrotnie. "
         "Możesz opcjonalnie dodać 0–4 czarne plansze rozdziałowe jako scene_type=title_card i photo_id=null, tylko przy wyraźnej zmianie etapu podróży (np. nowy dzień lub przejście z hotelu w góry/pustynię). Plansza pokazuje krótki, wyśrodkowany napis 2–6 słów albo pustą pauzę muzyczną, trwa domyślnie 2.5 s i nigdy nie jest czytana przez lektora. Nie używaj planszy jako Sceny 1 ani do dublowania tytułu INTRO. Ręczne plansze użytkownika z existing_storyboard_to_revise zachowuj wraz z ich tekstem i czasem, chyba że feedback wyraźnie prosi o zmianę lub usunięcie. "
         "Dopasuj opis widocznych elementów do vision_notes, ale nazwę miejsca czerp z place_label i jawnych danych użytkownika, nie z rozpoznawania krajobrazu. Nie przenoś detali między zdjęciami. "
         "Nie układaj obok siebie dwóch zdjęć z tym samym burst_id, chyba że ich opisy wyraźnie wskazują zupełnie inny plan (np. szeroki taras -> zbliżenie filiżanek); prawie identyczne duble z tej samej chwili są zabronione. "
@@ -3064,8 +3082,13 @@ def _visual_review_response_schema(
     min_items: int,
     max_items: int,
     min_drop: int = 0,
+    protected_aliases: Sequence[str] | set[str] | None = None,
 ) -> dict[str, Any]:
-    """Compact Step 2 contract with empty-capable planning arrays and known aliases."""
+    """Compact Step 2 contract with empty-capable planning arrays and known aliases.
+
+    Protected (pinned) aliases are never droppable and must stay in `scenes`. Without protection the
+    schema is exactly the one used before pins existed.
+    """
     aliases = [candidate.alias for candidate in package.candidates]
     photo_aliases = [candidate.alias for candidate in package.candidates if candidate.media_type == "photo"]
     if not aliases or min_items < 1 or max_items < min_items:
@@ -3074,15 +3097,36 @@ def _visual_review_response_schema(
     if photo_aliases:
         photo_alias_schema["enum"] = photo_aliases
     min_drop = max(0, min(min_drop, max(0, len(aliases) - min_items)))
+    dropped_schema: dict[str, Any] = {
+        "type": "array",
+        "minItems": min_drop,
+        "maxItems": max(0, len(aliases) - min_items),
+        "items": {"type": "string", "enum": aliases},
+    }
+    scenes_min_items = min_items
+    protected = [alias for alias in dict.fromkeys(protected_aliases or []) if alias in set(aliases)]
+    if protected:
+        protected_set = set(protected)
+        droppable = [alias for alias in aliases if alias not in protected_set]
+        max_drop = min(max(0, len(aliases) - min_items), len(droppable))
+        min_drop = min(min_drop, max_drop)
+        if droppable:
+            dropped_schema = {
+                "type": "array",
+                "minItems": min_drop,
+                "maxItems": max_drop,
+                "items": {"type": "string", "enum": droppable},
+            }
+        else:
+            # Every candidate is protected: nothing may be dropped. Never an empty enum.
+            dropped_schema = {"type": "array", "minItems": 0, "maxItems": 0, "items": {"type": "string"}}
+        scenes_min_items = max(min_items, len(protected))
+        if scenes_min_items > max_items:
+            raise AiError("Liczba chronionych kadrów przekracza dozwolony zakres scen.")
     return {
         "type": "object",
         "properties": {
-            "dropped_aliases": {
-                "type": "array",
-                "minItems": min_drop,
-                "maxItems": max(0, len(aliases) - min_items),
-                "items": {"type": "string", "enum": aliases},
-            },
+            "dropped_aliases": dropped_schema,
             "story_threads": {
                 "type": "array",
                 "maxItems": 3,
@@ -3108,7 +3152,7 @@ def _visual_review_response_schema(
             },
             "scenes": {
                 "type": "array",
-                "minItems": min_items,
+                "minItems": scenes_min_items,
                 "maxItems": max_items,
                 "items": {
                     "type": "object",
@@ -3213,6 +3257,8 @@ def _storyboard_visual_review_contents(
     gps_places: dict[str, Any] | None = None,
     story_style: str = DEFAULT_STORY_STYLE,
     selection_limits: dict[str, Any] | None = None,
+    pinned_aliases: list[str] | None = None,
+    pinned_soft_overflow_aliases: list[str] | None = None,
 ) -> list[Any]:
     try:
         from google.genai import types
@@ -3242,6 +3288,10 @@ def _storyboard_visual_review_contents(
         context["style_examples"] = style_examples
     if gps_places:
         context["gps_places"] = gps_places
+    if pinned_aliases:
+        context["pinned_aliases"] = list(pinned_aliases)
+        if pinned_soft_overflow_aliases:
+            context["pinned_soft_overflow_aliases"] = list(pinned_soft_overflow_aliases)
     if selection_limits is not None:
         context["selection_budget"] = {
             "candidates": selection_limits["candidates"],
@@ -3310,6 +3360,12 @@ def _storyboard_visual_review_contents(
         "jako wzorce rytmu i różnorodności. Pole silent we frames przykładów pokazuje pauzę; visual_context w przykładach to wewnętrzny "
         "opis obrazu niewidoczny dla widza. W odpowiedzi zbierz ciszę wyłącznie w silent_aliases."
     )
+    if pinned_aliases:
+        instructions += PINNED_VISUAL_REVIEW_RULE
+        if pinned_soft_overflow_aliases:
+            instructions += (
+                "pinned_soft_overflow_aliases mogą zostać odrzucone wyłącznie wtedy, gdy budżet tego wymaga. "
+            )
     if selection_limits is not None:
         instructions = _visual_review_selection_instruction(selection_limits) + instructions
     parts: list[Any] = [types.Part.from_text(text=(
@@ -3414,8 +3470,13 @@ def _merge_visual_review_items(
     *,
     min_items: int,
     max_items: int,
+    protected_aliases: Sequence[str] | set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge response scenes with immutable metadata; resolve silent to caption."""
+    """Merge response scenes with immutable metadata; resolve silent to caption.
+
+    Protected (pinned) aliases must not appear in dropped_aliases and must all be kept in scenes.
+    Violations raise AiError, which Step 2 treats as merge_validation and retries once.
+    """
     items = response.get("scenes")
     if not isinstance(items, list):
         raise AiError("Krok 2 nie zwrócił listy scenes.")
@@ -3471,6 +3532,13 @@ def _merge_visual_review_items(
 
     if not any(scene.get("scene_type", "photo") in {"photo", "video"} for scene in selected):
         raise AiError("Krok 2 nie zachował żadnej sceny foto/wideo.")
+    protected = set(protected_aliases or [])
+    if protected:
+        raw_dropped = response.get("dropped_aliases")
+        if isinstance(raw_dropped, list) and any(alias in protected for alias in raw_dropped):
+            raise AiError("Krok 2 odrzucił przypięty kadr, który musi zostać w storyboardzie.")
+        if protected - used_aliases:
+            raise AiError("Krok 2 pominął przypięty kadr, który musi zostać w storyboardzie.")
 
     # Title cards are not editable by the alias-only contract. Reinsert each
     # original card beside the nearest retained chapter scene from Step 1.
@@ -3566,8 +3634,17 @@ def _reconcile_story_plan(storyboard: dict[str, Any]) -> None:
         storyboard.pop("story_plan", None)
 
 
-def _trim_storyboard_to_limit(storyboard: dict[str, Any], max_scenes: int) -> dict[str, Any]:
-    """Evenly trim an oversampled draft while preserving its opening and finale."""
+def _trim_storyboard_to_limit(
+    storyboard: dict[str, Any],
+    max_scenes: int,
+    protected_photo_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Evenly trim an oversampled draft while preserving its opening and finale.
+
+    With protected (pinned) photo_ids present in the draft, those scenes win over the even spread:
+    if they fit within max_scenes they are all kept, free slots go to the opening and finale first,
+    then to an even spread of the rest; if they alone exceed max_scenes, an even subset of them is kept.
+    """
     result = copy.deepcopy(storyboard)
     scenes = result.get("scenes")
     if not isinstance(scenes, list) or len(scenes) <= max_scenes:
@@ -3575,7 +3652,25 @@ def _trim_storyboard_to_limit(storyboard: dict[str, Any], max_scenes: int) -> di
     if max_scenes < 1:
         raise AiError("max_scenes musi wynosić co najmniej 1.")
     count = len(scenes)
-    if max_scenes == 1:
+    protected_positions = [
+        index for index, scene in enumerate(scenes)
+        if protected_photo_ids and isinstance(scene, dict) and scene.get("photo_id") in protected_photo_ids
+    ]
+    if protected_positions:
+        if len(protected_positions) > max_scenes:
+            selected = {protected_positions[index] for index in evenly_spaced_indexes(len(protected_positions), max_scenes)}
+        else:
+            selected = set(protected_positions)
+            free = max_scenes - len(selected)
+            for edge in (0, count - 1):
+                if free > 0 and edge not in selected:
+                    selected.add(edge)
+                    free -= 1
+            if free > 0:
+                others = [index for index in range(count) if index not in selected]
+                selected |= {others[index] for index in evenly_spaced_indexes(len(others), free)}
+        selected_indexes = sorted(selected)
+    elif max_scenes == 1:
         selected_indexes = [0]
     else:
         selected_indexes = sorted({
@@ -4193,6 +4288,18 @@ def run_storyboard(
         if text_only_mode else vision_notes
     )
     prompt_gps = _gps_places_subset(gps_places, existing_photo_ids) if text_only_mode else gps_places
+    # Durable user pins drive a NEW storyboard only. A feedback edit never restores a pin the user removed,
+    # so feedback_text switches the whole pin protection off. Pins must be part of this run's pool.
+    run_pool_ids = {
+        photo["photo_id"] for photo in photos
+        if isinstance(photo.get("photo_id"), str) and (photo.get("media_type") != "video" or include_videos)
+    }
+    if text_only_mode:
+        run_pool_ids &= existing_photo_ids
+    active_pinned_ids: list[str] = [] if feedback_text else list(dict.fromkeys(
+        photo_id for photo_id in (moments_document.get("pinned_photo_ids") or [])
+        if isinstance(photo_id, str) and photo_id in run_pool_ids
+    ))
     prompt = _story_prompt(
         resolved_topic,
         resolved_tone,
@@ -4217,6 +4324,7 @@ def run_storyboard(
         include_videos=include_videos,
         video_default_clip_s=video_default_clip_s,
         text_only=text_only_mode,
+        pinned_photo_ids=active_pinned_ids or None,
     )
     if progress_callback is not None:
         if visual_review_planned:
@@ -4329,6 +4437,13 @@ def run_storyboard(
         if isinstance(scene, dict) and scene.get("scene_type", "photo") in {"photo", "video"}
         and isinstance(scene.get("photo_id"), str)
     ))
+    stage_one_media_set = set(stage_one_media_ids)
+    pinned_stage_one_missing = [photo_id for photo_id in active_pinned_ids if photo_id not in stage_one_media_set]
+    pinned_dropped_in_package_count = 0
+    pinned_protected_count = 0
+    pinned_overflow_flag = False
+    protected_aliases: list[str] = []
+    overflow_soft_aliases: list[str] = []
     visual_review_diagnostics: dict[str, Any] | None = None
     if config.storyboard_visual_review:
         visual_review_diagnostics = {
@@ -4381,12 +4496,16 @@ def run_storyboard(
                 photo_bytes_loader=lambda media: _read_preview_bytes(folder, media),
                 video_bytes_loader=lambda media: _video_contact_sheet_bytes(folder, _manifest, media),
                 moment_by_photo_id=moment_by_photo_id,
+                pinned_photo_ids=active_pinned_ids or None,
             )
             visual_review_diagnostics["candidates_count"] = len(package.candidates)
             visual_review_diagnostics["thumbnail_count"] = package.thumbnail_count
             visual_review_diagnostics["candidates_without_preview"] = package.candidates_without_preview
             visual_review_diagnostics["thumbnails_kb"] = round(package.thumbnails_kb, 2)
             package_ids = {candidate.photo_id for candidate in package.candidates}
+            pinned_dropped_in_package_count = sum(
+                1 for photo_id in active_pinned_ids if photo_id in stage_one_media_set and photo_id not in package_ids
+            )
             dropped_ids = [photo_id for photo_id in stage_one_media_ids if photo_id not in package_ids]
             visual_review_diagnostics["dropped_photo_ids"] = dropped_ids
             title_cards = [
@@ -4406,7 +4525,9 @@ def run_storyboard(
                     f"nie może spełnić min_scenes={target_min_scenes}"
                 )
             if visual_review_skip_reason is not None:
-                storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+                storyboard = _trim_storyboard_to_limit(
+                    stage_one, target_max_scenes, protected_photo_ids=set(active_pinned_ids) or None,
+                )
                 visual_review_diagnostics["fallback"] = True
                 visual_review_diagnostics["fallback_reason"] = visual_review_skip_reason
                 visual_review_diagnostics["kept_count"] = sum(
@@ -4451,6 +4572,35 @@ def run_storyboard(
                         oversample_extra=config.storyboard_oversample_extra,
                         oversampled=oversample_min_scenes is not None and oversample_max_scenes is not None,
                     )
+                    pinned_candidate_aliases = [
+                        candidate.alias for candidate in package.candidates if candidate.photo_id in set(active_pinned_ids)
+                    ]
+                    if pinned_candidate_aliases:
+                        if len(pinned_candidate_aliases) <= review_max_items:
+                            protected_aliases = list(pinned_candidate_aliases)
+                            overflow_soft_aliases = []
+                            pinned_overflow_flag = pinned_dropped_in_package_count > 0
+                        else:
+                            protected_aliases = [
+                                pinned_candidate_aliases[index]
+                                for index in evenly_spaced_indexes(len(pinned_candidate_aliases), review_max_items)
+                            ]
+                            protected_alias_set = set(protected_aliases)
+                            overflow_soft_aliases = [
+                                alias for alias in pinned_candidate_aliases if alias not in protected_alias_set
+                            ]
+                            pinned_overflow_flag = True
+                            print(
+                                f"Ostrzeżenie: przypiętych kadrów w paczce ({len(pinned_candidate_aliases)}) przekracza "
+                                f"pojemność twardej ochrony ({review_max_items}); {len(overflow_soft_aliases)} traktuję "
+                                "jako miękki priorytet.",
+                                file=output,
+                            )
+                        effective_max_items = min(review_max_items, max(effective_max_items, len(protected_aliases)))
+                        droppable_count = len(package.candidates) - len(protected_aliases)
+                        max_drop = min(max(0, len(package.candidates) - effective_min_items), droppable_count)
+                        min_drop = max(0, min(min_drop, max_drop))
+                    pinned_protected_count = len(protected_aliases)
                     selection_limits = {
                         "candidates": len(package.candidates),
                         "min_keep": effective_min_items,
@@ -4464,6 +4614,7 @@ def run_storyboard(
                         min_items=effective_min_items,
                         max_items=effective_max_items,
                         min_drop=min_drop,
+                        protected_aliases=protected_aliases or None,
                     )
                     review_output_tokens = VISUAL_REVIEW_MAX_OUTPUT_TOKENS
                     review_configs: dict[tuple[int, int | None], Any] = {}
@@ -4507,6 +4658,8 @@ def run_storyboard(
                         gps_places=gps_places,
                         story_style=story_style,
                         selection_limits=selection_limits,
+                        pinned_aliases=protected_aliases or None,
+                        pinned_soft_overflow_aliases=overflow_soft_aliases or None,
                     )
                     visual_review_diagnostics["facts_truncated"] = facts_truncated
                     visual_review_diagnostics["answers_truncated"] = answers_truncated
@@ -4546,6 +4699,7 @@ def run_storyboard(
                                 stage_one.get("scenes", []),
                                 min_items=effective_min_items,
                                 max_items=effective_max_items,
+                                protected_aliases=protected_aliases or None,
                             )
                             stage_two_response: dict[str, Any] = {
                                 "title": stage_one["title"],
@@ -4655,7 +4809,9 @@ def run_storyboard(
                     if progress_callback is not None:
                         progress_callback(2, 2, "Etap 2/2: przegląd miniatur zakończony.")
                 else:
-                    storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+                    storyboard = _trim_storyboard_to_limit(
+                    stage_one, target_max_scenes, protected_photo_ids=set(active_pinned_ids) or None,
+                )
                     visual_review_diagnostics["fallback"] = True
                     last_reason = retry_reasons[-1] if retry_reasons else "unexpected_error"
                     visual_review_diagnostics["fallback_reason"] = (
@@ -4688,7 +4844,9 @@ def run_storyboard(
                     file=output,
                 )
         else:
-            storyboard = _trim_storyboard_to_limit(stage_one, target_max_scenes)
+            storyboard = _trim_storyboard_to_limit(
+                    stage_one, target_max_scenes, protected_photo_ids=set(active_pinned_ids) or None,
+                )
             visual_review_diagnostics["fallback"] = True
             visual_review_diagnostics["fallback_reason"] = visual_review_skip_reason
             visual_review_diagnostics["kept_count"] = sum(
@@ -4704,6 +4862,14 @@ def run_storyboard(
             ]
     else:
         storyboard = stage_one
+    if active_pinned_ids and visual_review_diagnostics is not None:
+        final_photo_ids = {scene.get("photo_id") for scene in storyboard.get("scenes", []) if isinstance(scene, dict)}
+        visual_review_diagnostics["pinned_in_pool_count"] = len(active_pinned_ids)
+        visual_review_diagnostics["pinned_missing_after_stage1"] = len(pinned_stage_one_missing)
+        visual_review_diagnostics["pinned_dropped_in_package"] = pinned_dropped_in_package_count
+        visual_review_diagnostics["pinned_protected_count"] = pinned_protected_count
+        visual_review_diagnostics["pinned_kept_count"] = sum(1 for photo_id in active_pinned_ids if photo_id in final_photo_ids)
+        visual_review_diagnostics["pinned_overflow"] = pinned_overflow_flag
     validation_messages = storyboard.pop("_validation_warnings", [])
     for warning in validation_messages:
         print(f"Ostrzeżenie: {warning}", file=output)
