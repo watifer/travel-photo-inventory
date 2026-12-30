@@ -16,11 +16,13 @@ from urllib.parse import urlparse
 
 from . import usage_log
 from ..locations import (
-    COMMERCIAL_PRIMARY_TYPES,
     GEO_PLACE_KEYWORDS,
+    NATURE_CULTURE_TYPES,
     _atomic_write_text,
+    is_commercial_primary_type,
     is_latin_name,
     is_technical_code,
+    normalize_bilingual_place_label,
     resolve_item_location,
 )
 
@@ -43,13 +45,6 @@ FACTS_MAX_RETRIES = 2
 FACTS_RETRY_DELAY_S = 2.0
 FACTS_RETRY_MAX_DELAY_S = 20.0
 
-# Attractions, nature, culture and heritage: the types that may carry a fact.
-NATURE_CULTURE_TYPES = frozenset({
-    "tourist_attraction", "natural_feature", "park", "national_park", "museum", "mosque", "church",
-    "synagogue", "hindu_temple", "buddhist_temple", "shrine", "place_of_worship", "historical_landmark",
-    "historical_place", "cultural_landmark", "monument", "castle", "beach", "mountain_peak", "hiking_area",
-    "scenic_spot", "garden", "observation_deck", "waterfall", "canyon", "ruins", "cave", "lake",
-})
 # Generic types: they need the higher review threshold.
 GRAY_ZONE_TYPES = frozenset({"point_of_interest", "establishment", ""})
 
@@ -97,7 +92,7 @@ def is_curiosity_candidate(place: Mapping[str, Any]) -> bool:
     if str(place.get("custom_label") or "").strip():
         return True
     primary = str(place.get("primary_type") or "")
-    if primary in COMMERCIAL_PRIMARY_TYPES:
+    if is_commercial_primary_type(primary):
         return False
     name = str(place.get("name") or "").strip()
     category = str(place.get("category") or "").strip()
@@ -156,6 +151,9 @@ def place_for_info(info: Mapping[str, Any], lat: Any, lon: Any) -> Place | None:
     if info.get("disabled") or not info.get("has_gps"):
         return None
     name = str(info.get("active_label") or "").strip()
+    if not str(info.get("custom_label") or "").strip():
+        # A saved bilingual or noisy label reads the same way as a fresh one; a typed custom label is kept as typed.
+        name = normalize_bilingual_place_label(name)
     if not name:
         return None
     return {
@@ -380,7 +378,7 @@ def _safe_text(value: Any, limit: int) -> str:
 
 def is_commercial_place(place: Mapping[str, Any]) -> bool:
     """A commercial place: a commercial Google type, or a commercial word in its name or category."""
-    if str(place.get("primary_type") or "") in COMMERCIAL_PRIMARY_TYPES:
+    if is_commercial_primary_type(place.get("primary_type")):
         return True
     return bool(COMMERCIAL_WORD_RE.search(str(place.get("name") or "")) or
                 COMMERCIAL_WORD_RE.search(str(place.get("category") or "")))

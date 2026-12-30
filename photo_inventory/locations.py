@@ -406,7 +406,8 @@ JUNK_PLACE_TYPES = frozenset({
     "travel_agency", "tour_agency", "local_government_office", "government_office", "real_estate_agency",
     "insurance_agency", "accounting", "lawyer", "atm", "bank", "car_dealer", "car_repair",
     "auto_parts_store", "moving_company", "storage", "corporate_office", "apartment_building",
-    "condominium_complex",
+    "condominium_complex", "manufacturer", "wholesaler", "warehouse", "parking_lot", "parking_garage",
+    "electrical_substation",
 })
 
 # Commercial and service types: never a photo's place fact and never gets a popularity bonus.
@@ -414,6 +415,7 @@ COMMERCIAL_PRIMARY_TYPES = frozenset({
     "lodging", "hotel", "resort_hotel", "motel", "bed_and_breakfast", "restaurant", "cafe", "bar", "bakery",
     "fast_food_restaurant", "store", "shopping_mall", "supermarket", "convenience_store", "gas_station",
     "parking", "bank", "atm", "pharmacy", "car_rental", "real_estate_agency", "gym", "spa", "night_club",
+    "fishing_charter", "coffee_shop", "parking_lot", "parking_garage", "manufacturer", "wholesaler", "warehouse",
 })
 
 # Main-label priority: travel-relevant places first, unknown types in the middle, shops and bars last.
@@ -429,6 +431,32 @@ _PRIORITY_LOW = frozenset({
     "pharmacy", "grocery_store", "liquor_store", "shoe_store", "electronics_store", "hardware_store",
 })
 PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW_RANK = 3, 2, 1
+
+# Attractions, nature, culture and heritage: the types that may carry a fact (place_facts re-exports it).
+NATURE_CULTURE_TYPES = frozenset({
+    "tourist_attraction", "natural_feature", "park", "national_park", "museum", "mosque", "church",
+    "synagogue", "hindu_temple", "buddhist_temple", "shrine", "place_of_worship", "historical_landmark",
+    "historical_place", "cultural_landmark", "monument", "castle", "beach", "mountain_peak", "hiking_area",
+    "scenic_spot", "garden", "botanical_garden", "observation_deck", "waterfall", "canyon", "ruins", "cave", "lake",
+})
+# Never commercial: nature and culture, plus every high-priority type except lodging (hotels stay commercial).
+_LODGING_TYPES = frozenset({"hotel", "resort_hotel", "lodging"})
+_NON_COMMERCIAL_TYPES = NATURE_CULTURE_TYPES | (_PRIORITY_HIGH - _LODGING_TYPES) | {"art_gallery"}
+# Narrow suffixes only: _office, _agency, _market, _repair and a bare 'service' also name travel-relevant places.
+_COMMERCIAL_SUFFIXES = ("_restaurant", "_shop", "_store", "_cafe", "_bar", "_charter")
+
+
+def is_commercial_primary_type(primary_type: Any) -> bool:
+    """One source of truth for 'commercial' by Google primary type (lodging counts as commercial too).
+
+    Exclusions come first: nature and culture types are never commercial, whatever their name says.
+    """
+    value = str(primary_type or "").strip().casefold()
+    if not value or value in _NON_COMMERCIAL_TYPES:
+        return False
+    if value in COMMERCIAL_PRIMARY_TYPES:
+        return True
+    return value.endswith(_COMMERCIAL_SUFFIXES)
 
 # Short Polish labels for the most common Google primaryType values.
 CATEGORY_PL = {
@@ -516,8 +544,12 @@ def polish_category(primary_type: str, display_name: str) -> str:
     return primary_type.replace("_", " ").strip().capitalize() if primary_type else ""
 
 
-def place_priority(types: Iterable[str]) -> int:
+def place_priority(types: Iterable[str], primary_type: str = "") -> int:
     values = set(types)
+    primary = str(primary_type or "").strip()
+    if primary and is_commercial_primary_type(primary) and primary not in _LODGING_TYPES:
+        # A shop, charter or restaurant keeps its own rank: a secondary 'tourist_attraction' does not lift it.
+        values = {primary}
     if values & _PRIORITY_HIGH:
         return PRIORITY_HIGH
     if values & _PRIORITY_LOW and not values & (_PRIORITY_HIGH | {"restaurant", "cafe"}):
@@ -583,7 +615,8 @@ def _google_candidate(place: Mapping[str, Any], lat: float, lon: float) -> dict[
     kind = place.get("primaryTypeDisplayName") if isinstance(place.get("primaryTypeDisplayName"), dict) else {}
     primary = str(place.get("primaryType") or "")
     types = {str(value) for value in (place.get("types") or []) if isinstance(value, str)} | ({primary} if primary else set())
-    name = clean_place_name(display.get("text"))
+    raw_name = clean_place_name(display.get("text"))
+    name = normalize_bilingual_place_label(raw_name)
     components = place.get("addressComponents") if isinstance(place.get("addressComponents"), list) else []
     region, country = region_country_from_components(components) if components else region_country_from_formatted(
         str(place.get("formattedAddress") or ""))
@@ -591,9 +624,9 @@ def _google_candidate(place: Mapping[str, Any], lat: float, lon: float) -> dict[
         "label": name,
         "category": polish_category(primary, str(kind.get("text") or "").strip()),
         "distance_m": round(haversine_m((lat, lon), coordinate)),
-        "priority": place_priority(types),
+        "priority": place_priority(types, primary),
         "latin": is_latin_name(name),
-        "junk": bool(not name or is_technical_code(name) or _is_junk_place(types)),
+        "junk": bool(not name or is_technical_code(name) or _is_junk_place(types) or _INFRA_NOISE_RE.search(raw_name)),
         "region": region,
         "country": country,
         **place_metadata({
@@ -620,7 +653,7 @@ def _candidate_score(candidate: Mapping[str, Any]) -> float:
     score = -candidate["distance_m"] / 50.0
     score += {PRIORITY_HIGH: 4.0, PRIORITY_LOW_RANK: -4.0}.get(candidate.get("priority", PRIORITY_NORMAL), 0.0)
     # A non-Latin name is never penalised for its alphabet: it is translated (or hidden) later.
-    commercial = candidate["priority"] == PRIORITY_LOW_RANK or candidate.get("primary_type") in COMMERCIAL_PRIMARY_TYPES
+    commercial = candidate["priority"] == PRIORITY_LOW_RANK or is_commercial_primary_type(candidate.get("primary_type") or "")
     count = candidate.get("user_rating_count")
     if count and not commercial:
         score += min(math.log1p(count), POPULARITY_LOG_CAP) * POPULARITY_WEIGHT
@@ -1142,7 +1175,7 @@ def clean_item_overrides(raw: Any) -> dict[str, dict[str, Any]]:
 
 _NAME_SEPARATOR_RE = re.compile(r"\s*[|•·]\s*")
 # Infrastructure and utility noise from Google listings: never a place the user should pick.
-_INFRA_NOISE_RE = re.compile(r"(?i)\b(?:pss|gsm|kva?|substation|sub-?station|transformer|switchyard|pylon)\b")
+_INFRA_NOISE_RE = re.compile(r"(?i)\b(?:pss|gsm|kva?|substation|sub[\s-]?station|transformer|switchyard|pylon)\b")
 
 
 def _latin_tokens(text: str) -> str:
@@ -1172,6 +1205,27 @@ def clean_candidate_name(raw: Any) -> str:
             continue
         return latin
     return ""
+
+
+def normalize_bilingual_place_label(raw: Any) -> str:
+    """The single rule for a place name, fresh from Google or read from a saved file (no network).
+
+    1. Infrastructure noise ('PSS', 'kV', 'substation', ...) gives '' for the whole label, never a Latin fragment.
+    2. Bilingual or mixed text gives its readable Latin part ('Iftalqoot Beach | شاطئ' -> 'Iftalqoot Beach');
+       Latin text that is only a code, a plus code or a voltage gives ''.
+    3. Purely non-Latin text is returned unchanged, so translate_stop_names can still translate it.
+    """
+    text = clean_place_name(raw)
+    if not text or _INFRA_NOISE_RE.search(text):
+        return ""
+    latin = clean_candidate_name(text)
+    if latin:
+        return latin
+    if any(char.isalpha() and unicodedata.name(char, "").startswith("LATIN") for char in text):
+        return ""
+    if re.search(r"\d\s*/\s*\d", text):
+        return ""  # a non-Latin label that is only a voltage or a code
+    return text
 
 
 def _stop_candidate_labels(stop: Mapping[str, Any]) -> list[str]:
@@ -1204,6 +1258,22 @@ def _locate(locations_data: Mapping[str, Any], filename: str) -> tuple[Mapping[s
         if isinstance(record, Mapping) and record.get("item") == filename and _valid_stop_point(record):
             return record, False
     return None, False
+
+
+def _repick_stored_main(record: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The saved stop's main place under today's ranking, chosen from its saved candidates only.
+
+    The stored place_label stays unless a saved candidate scores strictly higher. Never a request, never a write.
+    """
+    usable = [c for c in record.get("candidates") or [] if isinstance(c, Mapping) and is_usable_label(c.get("place_label"))]
+    if not usable:
+        return record
+    best = max(usable, key=lambda c: (_stored_candidate_score(c), -(c.get("distance_m") or 0)))
+    current_label = clean_candidate_name(record.get("place_label"))
+    current = [c for c in usable if clean_candidate_name(c.get("place_label")) == current_label]
+    if not current or _stored_candidate_score(current[0]) >= _stored_candidate_score(best):
+        return record
+    return {**record, "place_label": best.get("place_label") or "", "category": best.get("category") or ""}
 
 
 def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
@@ -1244,7 +1314,9 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
     else:
         custom_label, disabled = "", False
 
-    place_label = clean_candidate_name(record.get("place_label")) if is_stop else ""
+    # A saved stop without a manual edit may show a better saved candidate; a user's choice is never re-picked.
+    shown = _repick_stored_main(record) if is_stop and override is None and not custom_label and not disabled else record
+    place_label = clean_candidate_name(shown.get("place_label")) if is_stop else ""
     region = _latin_only(record.get("region"))
     altitude = record.get("altitude_m") if is_stop else None
     altitude_m = altitude if isinstance(altitude, (int, float)) and not isinstance(altitude, bool) and altitude >= ALTITUDE_LABEL_MIN_M else None
@@ -1270,7 +1342,7 @@ def resolve_item_location(locations_data: Any, filename: str) -> dict[str, Any]:
         "custom_label": custom_label,
         "disabled": disabled,
         "candidates": candidates,
-        "category": str(record.get("category") or "").strip() if is_stop else "",
+        "category": str(shown.get("category") or "").strip() if is_stop else "",
         "region": region,
         "country": str(record.get("country") or "").strip(),
         "altitude_m": altitude_m,
@@ -1365,7 +1437,7 @@ class PlaceNameCache:
 def _stored_candidate_score(candidate: Mapping[str, Any]) -> float:
     return _candidate_score({
         "distance_m": candidate.get("distance_m") or 0,
-        "priority": place_priority([str(candidate.get("primary_type") or "")]) if candidate.get("primary_type") else PRIORITY_NORMAL,
+        "priority": place_priority([str(candidate.get("primary_type") or "")], str(candidate.get("primary_type") or "")) if candidate.get("primary_type") else PRIORITY_NORMAL,
         "primary_type": candidate.get("primary_type") or "",
         "user_rating_count": candidate.get("user_rating_count"),
         "rating": candidate.get("rating"),
@@ -1593,6 +1665,8 @@ def build_ai_location_context(locations_data: Any, item_names: Iterable[str] | N
             place = clean_place_name(info["custom_label"])  # verified by the user: highest confidence
         else:
             candidate = clean_place_name(info["place_label"])
+            if _INFRA_NOISE_RE.search(candidate):
+                candidate = ""
             place = candidate if _confident_auto_place(candidate, category) else ""
         region = _latin_only(info["region"])
         country = _latin_only(info["country"])
