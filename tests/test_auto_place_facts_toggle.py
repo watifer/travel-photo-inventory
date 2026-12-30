@@ -207,6 +207,15 @@ class TemplateTests(unittest.TestCase):
         self.assertRegex(self.html, r's\.auto_place_facts\s*!==\s*false')
         self.assertRegex(self.html, r'project\.state\?\.auto_place_facts\s*!==\s*false')
 
+    def test_control_sits_inside_step2_not_step1(self):
+        step2 = self.html.index('<section id="step2">')
+        step3 = self.html.index('<section id="step3"')
+        field = self.html.index('id="autoPlaceFactsField"')
+        self.assertLess(step2, field)
+        self.assertLess(field, step3)
+        # next to the video option, which lives in step 2
+        self.assertLess(self.html.index('id="aiVideoOptionField"'), field)
+
     def test_control_is_hidden_outside_documentary_with_gps(self):
         self.assertIn('id="autoPlaceFactsField"', self.html)
         self.assertRegex(self.html, r'function refreshAutoPlaceFactsOption\(\)')

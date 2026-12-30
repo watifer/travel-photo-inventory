@@ -1259,12 +1259,6 @@
                 i dodaje jedną pewną ciekawostkę tam, gdzie miejsce jest wyraźne.
               </div>
             </div>
-            <div class="field hidden" id="autoPlaceFactsField">
-              <label class="video-option-label"><input id="autoPlaceFacts" type="checkbox" checked /> <span><b>Automatycznie wyszukuj ciekawostki o miejscach</b></span></label>
-              <div class="help">
-                W stylu dokumentalnym AI dociągnie zweryfikowane fakty z sieci dla głównych przystanków. Odznacz, aby pominąć automatyczne wyszukiwanie i dodawać ciekawostki ręcznie ikoną 🔍 na wybranych scenach.
-              </div>
-            </div>
             <div class="field hidden" id="focusWrap">
               <label for="focusPerson">Kto jest bohaterem?</label
               ><input
@@ -1454,6 +1448,12 @@
             <div id="aiVideoOptionField" class="field hidden">
               <label class="video-option-label"><input id="aiIncludeVideos" class="video-option-checkbox" type="checkbox" /> <span>Pozwól AI wstawiać klipy wideo do scenariusza</span></label>
               <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
+            </div>
+            <div class="field hidden" id="autoPlaceFactsField">
+              <label class="video-option-label"><input id="autoPlaceFacts" type="checkbox" checked /> <span><b>Automatycznie wyszukuj ciekawostki o miejscach</b></span></label>
+              <div class="help">
+                W stylu dokumentalnym AI dociągnie zweryfikowane fakty z sieci dla głównych przystanków. Odznacz, aby pominąć automatyczne wyszukiwanie i dodawać ciekawostki ręcznie ikoną 🔍 na wybranych scenach.
+              </div>
             </div>
             <div class="row">
               <button class="btn large" id="prepareBtn">
@@ -2950,6 +2950,7 @@
         $("aiIncludeVideos").checked = s.ai_include_videos === true;
         $("useGpsLocations").checked = s.use_gps_locations !== false;
         $("autoPlaceFacts").checked = s.auto_place_facts !== false;
+        locationItems = new Map();
         refreshAutoPlaceFactsOption();
         loadLocationsPanel().catch(() => {});
         $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
@@ -3233,6 +3234,8 @@
         clearProjectDraft(project?.project_id); project = null;
         allPhotos = [];
         $("aiVideoOptionField").classList.add("hidden");
+        locationItems = new Map();
+        refreshAutoPlaceFactsOption();
         clearTransientMessages();
         resetTransientProjectUi();
         $("createBtn").classList.remove("hidden");
