@@ -1635,12 +1635,16 @@ class CreatorApp:
                 selected_ids = old_moments.get("vision_photo_ids", [])
                 if not isinstance(selected_ids, list):
                     selected_ids = []
+                pinned_ids = old_moments.get("pinned_photo_ids", [])
+                if not isinstance(pinned_ids, list):
+                    pinned_ids = []
 
                 updated = scan_project(
                     source, slug, project_dir=folder,
                     moment_gap_minutes=gap,
                     burst_gap_seconds=burst_gap,
                     vision_photo_ids=selected_ids,
+                    pinned_photo_ids=pinned_ids,
                     progress_callback=update,
                     existing_manifest=manifest,
                     preserve_missing_ids=referenced_ids & old_ids,

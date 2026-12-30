@@ -347,6 +347,23 @@ def _read_manifest(project_id: str, project_dir: Path) -> tuple[dict[str, Any], 
     return manifest, photos
 
 
+MAX_PINNED_VISION_PHOTOS = 40
+
+
+def _validated_pinned_ids(value: Any, known: set[str]) -> list[str]:
+    """Missing key means no pins (older moments.json). Otherwise: list of unique known string ids."""
+    if value is None:
+        return []
+    if (
+        not isinstance(value, list)
+        or any(not isinstance(photo_id, str) for photo_id in value)
+        or len(value) != len(set(value))
+        or any(photo_id not in known for photo_id in value)
+    ):
+        raise AiError("moments.json zawiera nieprawidłowe przypięte photo_id; wykonaj ponownie scan.")
+    return list(value)
+
+
 def _load_moments(path: Path, photos: list[dict[str, Any]]) -> dict[str, Any]:
     if not path.exists():
         return build_moments(photos)
@@ -357,6 +374,7 @@ def _load_moments(path: Path, photos: list[dict[str, Any]]) -> dict[str, Any]:
     if not isinstance(data, dict) or data.get("schema_version") != MOMENTS_SCHEMA or not isinstance(data.get("episodes"), list):
         raise AiError("Nieobsługiwany lub nieprawidłowy moments.json; wykonaj ponownie scan.")
     known = {photo["photo_id"] for photo in photos}
+    _validated_pinned_ids(data.get("pinned_photo_ids"), known)
     for episode in data["episodes"]:
         if not isinstance(episode, dict) or not isinstance(episode.get("photo_ids"), list):
             raise AiError("Nieprawidłowa epizoda w moments.json.")
@@ -371,6 +389,30 @@ def _load_moments(path: Path, photos: list[dict[str, Any]]) -> dict[str, Any]:
             if any(not isinstance(photo_id, str) or photo_id not in known for photo_id in burst.get("photo_ids", [])):
                 raise AiError("Seria burstów w moments.json odwołuje się do nieznanego lub nieprawidłowego photo_id.")
     return data
+
+
+def get_pinned_photo_ids(project_dir: Path, photos: list[dict[str, Any]]) -> list[str]:
+    """Durable pins from moments.json (photos and clips). Missing key reads as []."""
+    return list(_load_moments(project_dir / "moments.json", photos).get("pinned_photo_ids") or [])
+
+
+def set_pinned_photo_ids(project_dir: Path, photos: list[dict[str, Any]], photo_ids: list[str]) -> list[str]:
+    """Replace the durable pin list. Touches only `pinned_photo_ids`, never `vision_photo_ids`."""
+    if not isinstance(photo_ids, list) or any(not isinstance(photo_id, str) for photo_id in photo_ids):
+        raise AiError("Lista przypiętych photo_id musi zawierać wyłącznie teksty.")
+    deduped = list(dict.fromkeys(photo_ids))
+    known = {photo["photo_id"] for photo in photos}
+    if any(photo_id not in known for photo_id in deduped):
+        raise AiError("Przypięte photo_id nie należy do manifestu projektu.")
+    if len(deduped) > MAX_PINNED_VISION_PHOTOS:
+        raise AiError(f"Można przypiąć najwyżej {MAX_PINNED_VISION_PHOTOS} zdjęć i klipów.")
+    path = project_dir / "moments.json"
+    if not path.is_file():
+        raise AiError("Brak moments.json; najpierw wykonaj scan projektu.")
+    moments = _load_moments(path, photos)
+    moments["pinned_photo_ids"] = deduped
+    _atomic_write_json(path, moments)
+    return deduped
 
 
 def _set_vision_selection(moments: dict[str, Any], selected: list[dict[str, Any]], project_dir: Path) -> None:
@@ -1122,6 +1164,9 @@ def run_describe(
     photos = [photo for photo in all_photos if photo.get("media_type", "photo") != "video"]
     videos = [photo for photo in all_photos if photo.get("media_type") == "video"] if include_videos else []
     by_all_id = {photo["photo_id"]: photo for photo in [*photos, *videos]}
+    # Pins survive every run; they sit outside the photo/video budgets and are never removed here.
+    pinned_set = set(_validated_pinned_ids(moments.get("pinned_photo_ids"), {photo["photo_id"] for photo in all_photos}))
+    pinned_video_ids = {video["photo_id"] for video in videos if video["photo_id"] in pinned_set}
     # Optional local ONNX vectors improve the preselection. The lexical selector
     # remains the exact fallback when packages/model/index are unavailable.
     embeddings = None
@@ -1174,12 +1219,12 @@ def run_describe(
             photo_budget = max_photos
         selected = select_vision_candidates(
             photos, moments, max_photos=photo_budget, preview_root=folder / "previews",
-            embeddings=embeddings, duplicate_threshold=duplicate_threshold,
+            embeddings=embeddings, duplicate_threshold=duplicate_threshold, pinned_ids=pinned_set,
         )
         selected_videos: list[dict[str, Any]] = []
         video_slot_count = video_budget
         if video_budget:
-            video_by_id = {photo["photo_id"]: photo for photo in videos}
+            video_by_id = {photo["photo_id"]: photo for photo in videos if photo["photo_id"] not in pinned_video_ids}
             ordered_videos: list[dict[str, Any]] = []
             seen_video_ids: set[str] = set()
             for episode in moments.get("episodes", []):
@@ -1190,7 +1235,7 @@ def run_describe(
                         ordered_videos.append(video)
                         seen_video_ids.add(video["photo_id"])
             ordered_videos.extend(sorted(
-                (video for video in videos if video["photo_id"] not in seen_video_ids),
+                (video for video in videos if video["photo_id"] not in seen_video_ids and video["photo_id"] not in pinned_video_ids),
                 key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]),
             ))
             count = min(video_budget, len(ordered_videos))
@@ -1198,7 +1243,7 @@ def run_describe(
             # reserve through the trip instead of clustering at its beginning.
             indexes = sorted({min(len(ordered_videos) - 1, int((index + 0.5) * len(ordered_videos) / count)) for index in range(count)})
             selected_videos = [ordered_videos[index] for index in indexes]
-        if not selected and not selected_videos:
+        if not selected and not selected_videos and not pinned_video_ids:
             raise AiError("Brak zdjęć lub klipów do analizy Vision AI.")
         selected = [*selected, *selected_videos]
         selection_photos = list(selected)
@@ -1216,7 +1261,10 @@ def run_describe(
     if not explicit_photo_ids and video_slot_count:
         selected_video_ids = {photo["photo_id"] for photo in selected if photo.get("media_type") == "video"}
         selected_video_count = len(selected_video_ids)
-        ordered_videos = sorted(videos, key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]))
+        ordered_videos = sorted(
+            (video for video in videos if video["photo_id"] not in pinned_video_ids),
+            key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]),
+        )
         for candidate in ordered_videos:
             if selected_video_count >= video_slot_count:
                 break
@@ -1228,6 +1276,21 @@ def run_describe(
         selection_photos = list(selected)
     else:
         selection_photos = [photo for photo in selection_photos if clip_available(photo)]
+    if not explicit_photo_ids and pinned_video_ids:
+        # Pinned clips join outside the video budget. An unavailable clip is skipped with a warning and stays pinned.
+        present_ids = {photo["photo_id"] for photo in selected}
+        for video in sorted(
+            (video for video in videos if video["photo_id"] in pinned_video_ids),
+            key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]),
+        ):
+            if video["photo_id"] in present_ids:
+                continue
+            if not clip_available(video):
+                print(f"Pominięto przypięty klip {video['photo_id']}: brak źródła i miniatury; pin pozostaje zapisany.", file=output)
+                continue
+            selected.append(video)
+            selection_photos.append(video)
+            present_ids.add(video["photo_id"])
     # Candidate selection balances moments; restore chronological context before
     # forming batches so each API request contains nearby dates together.
     selected.sort(key=lambda photo: (photo.get("taken_at") or "", photo.get("relative_path") or ""))
@@ -1261,9 +1324,15 @@ def run_describe(
             selection_photos = [photo for photo in selection_photos if photo["photo_id"] not in failed_video_ids]
             pending = [photo for photo in pending if photo["photo_id"] not in failed_video_ids]
             if not explicit_photo_ids and video_slot_count:
-                selected_video_ids = {photo["photo_id"] for photo in selected if photo.get("media_type") == "video"}
+                selected_video_ids = {
+                    photo["photo_id"] for photo in selected
+                    if photo.get("media_type") == "video" and photo["photo_id"] not in pinned_video_ids
+                }
                 selected_video_count = len(selected_video_ids)
-                ordered_videos = sorted(videos, key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]))
+                ordered_videos = sorted(
+                    (video for video in videos if video["photo_id"] not in pinned_video_ids),
+                    key=lambda item: (str(item.get("taken_at") or ""), str(item.get("relative_path") or ""), item["photo_id"]),
+                )
                 for candidate in ordered_videos:
                     if selected_video_count >= video_slot_count:
                         break

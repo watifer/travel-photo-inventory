@@ -381,16 +381,39 @@ def _technical_photo_score(path: Path) -> float:
         return float("-inf")
 
 
+def _pinned_set(photos: list[dict[str, Any]], pinned_ids: Any) -> frozenset[str]:
+    """Pinned ids that actually exist in `photos`; unknown ids are ignored."""
+    if not pinned_ids:
+        return frozenset()
+    known = {photo["photo_id"] for photo in photos}
+    return frozenset(photo_id for photo_id in pinned_ids if photo_id in known)
+
+
 def _legacy_select_vision_candidates(
     photos: list[dict[str, Any]],
     moments: dict[str, Any] | None,
     *,
     max_photos: int,
     preview_root: Path,
+    pinned_ids: Any = None,
 ) -> list[dict[str, Any]]:
-    """Legacy lexical/technical selector, intentionally unchanged for fallback."""
+    """Legacy lexical/technical selector, intentionally unchanged for fallback.
+
+    Pinned photos are removed from the pool before any queue is built, so they
+    never consume episode/burst turns and never appear twice.
+    """
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
         raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
+    pinned = _pinned_set(photos, pinned_ids)
+    if pinned:
+        if max_photos == 0:
+            return list(photos)
+        unpinned = [photo for photo in photos if photo["photo_id"] not in pinned]
+        rest = _legacy_select_vision_candidates(
+            unpinned, moments, max_photos=max_photos, preview_root=preview_root,
+        )
+        keep = pinned | {photo["photo_id"] for photo in rest}
+        return [photo for photo in photos if photo["photo_id"] in keep]
     if max_photos == 0 or max_photos >= len(photos):
         return list(photos)
     by_id = {photo["photo_id"]: photo for photo in photos}
@@ -473,19 +496,57 @@ def select_vision_candidates(
     preview_root: Path,
     embeddings: dict[str, Any] | None = None,
     duplicate_threshold: float = 0.94,
+    pinned_ids: Any = None,
 ) -> list[dict[str, Any]]:
-    """Select strong and visually diverse frames; absent vectors preserve legacy output."""
+    """Select strong and visually diverse frames; absent vectors preserve legacy output.
+
+    Pinned photos are always returned and sit outside the `max_photos` budget.
+    They seed the similarity array (so near-duplicates are suppressed) but do
+    not count toward episode or burst quotas. Without pins the output is unchanged.
+    """
     if isinstance(max_photos, bool) or not isinstance(max_photos, int) or max_photos < 0:
         raise ValueError("max_vision_photos musi być liczbą całkowitą nie mniejszą niż 0.")
     if isinstance(duplicate_threshold, bool) or not isinstance(duplicate_threshold, (int, float)) or not 0.0 <= duplicate_threshold <= 1.0:
         raise ValueError("duplicate_threshold musi być liczbą z zakresu 0–1.")
+    pinned = _pinned_set(photos, pinned_ids)
     if not embeddings:
         return _legacy_select_vision_candidates(
-            photos, moments, max_photos=max_photos, preview_root=preview_root
+            photos, moments, max_photos=max_photos, preview_root=preview_root, pinned_ids=pinned,
         )
-    if max_photos == 0 or max_photos >= len(photos):
+    if not pinned:
+        if max_photos == 0 or max_photos >= len(photos):
+            return list(photos)
+        return _mmr_select(
+            photos, photos, moments, max_photos=max_photos, preview_root=preview_root,
+            embeddings=embeddings, duplicate_threshold=duplicate_threshold,
+        )
+    if max_photos == 0 or max_photos >= len(photos) - len(pinned):
         return list(photos)
+    unpinned = [photo for photo in photos if photo["photo_id"] not in pinned]
+    rest = _mmr_select(
+        photos, unpinned, moments, max_photos=max_photos, preview_root=preview_root,
+        embeddings=embeddings, duplicate_threshold=duplicate_threshold, seed_ids=pinned,
+    )
+    keep = pinned | {photo["photo_id"] for photo in rest}
+    return [photo for photo in photos if photo["photo_id"] in keep]
 
+
+def _mmr_select(
+    photos: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+    moments: dict[str, Any] | None,
+    *,
+    max_photos: int,
+    preview_root: Path,
+    embeddings: dict[str, Any],
+    duplicate_threshold: float,
+    seed_ids: Any = (),
+) -> list[dict[str, Any]]:
+    """MMR over `candidates`. `photos` is the full pool used for vectors and episode mapping.
+
+    `seed_ids` (already in `photos`) only update the similarity array; they are not
+    returned and do not touch episode or burst counters.
+    """
     by_id = {photo["photo_id"]: photo for photo in photos}
     episode_for: dict[str, str] = {}
     burst_for: dict[str, str] = {}
@@ -561,16 +622,13 @@ def select_vision_candidates(
         vector_matrix = np.asarray([normalized_vectors[photo_id] for photo_id in vector_ids], dtype=np.float64)
         max_similarity_array = np.full(len(vector_ids), -1.0, dtype=np.float64)
 
-    pending = list(photos)
+    pending = list(candidates)
     chosen: list[dict[str, Any]] = []
     max_similarity = {photo["photo_id"]: -1.0 for photo in photos}
     episode_counts: dict[str, int] = {}
 
-    def add_selected(candidate: dict[str, Any]) -> None:
-        photo_id = candidate["photo_id"]
-        chosen.append(candidate)
-        episode_id = episode_for[photo_id]
-        episode_counts[episode_id] = episode_counts.get(episode_id, 0) + 1
+    def absorb(photo_id: str) -> None:
+        """Fold one frame's vector into the similarity array; no episode/burst bookkeeping."""
         new_vector = normalized_vectors.get(photo_id)
         if new_vector is None:
             return
@@ -592,6 +650,18 @@ def select_vision_candidates(
                 else -1.0
             )
             max_similarity[other_id] = max(max_similarity[other_id], similarity)
+
+    def add_selected(candidate: dict[str, Any]) -> None:
+        photo_id = candidate["photo_id"]
+        chosen.append(candidate)
+        episode_id = episode_for[photo_id]
+        episode_counts[episode_id] = episode_counts.get(episode_id, 0) + 1
+        absorb(photo_id)
+
+    seeds = set(seed_ids or ())
+    for photo in photos:
+        if photo["photo_id"] in seeds:
+            absorb(photo["photo_id"])
 
     while pending and len(chosen) < max_photos:
         unique_candidates: list[tuple[float, int, dict[str, Any], float]] = []
