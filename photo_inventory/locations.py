@@ -22,6 +22,7 @@ logs, warnings or exception messages.
 from __future__ import annotations
 
 import bisect
+import copy
 import json
 import math
 import os
@@ -760,11 +761,12 @@ class GeocodeCache:
                 self.corrupt = True
 
     def get(self, key: str) -> dict[str, Any] | None:
+        """A deep copy: callers may change candidates freely without touching what `save()` writes."""
         entry = self.entries.get(key)
-        return dict(entry) if entry is not None else None
+        return copy.deepcopy(entry) if entry is not None else None
 
     def put(self, key: str, entry: Mapping[str, Any]) -> None:
-        self.entries[key] = {**dict(entry), "cache_version": CACHE_VERSION}
+        self.entries[key] = {**copy.deepcopy(dict(entry)), "cache_version": CACHE_VERSION}
 
     def save(self) -> None:
         if self.path is None:
@@ -1114,7 +1116,7 @@ def build_project_locations(
                 stop[field] = str(place.get(field) or "")
             stop["source"] = str(place.get("source") or "")
             stop.update(place_metadata(place))
-            stop["candidates"] = list(place.get("candidates") or [])[:MAX_CANDIDATES]
+            stop["candidates"] = [dict(c) for c in (place.get("candidates") or []) if isinstance(c, dict)][:MAX_CANDIDATES]
         warnings.extend(resolver.warnings)
         if resolver.cache is not None and resolver.cache.corrupt:
             warnings.append("Plik geocode_cache.json był uszkodzony i został pominięty.")
@@ -1271,8 +1273,10 @@ def _repick_stored_main(record: Mapping[str, Any]) -> Mapping[str, Any]:
     best = max(usable, key=lambda c: (_stored_candidate_score(c), -(c.get("distance_m") or 0)))
     current_label = clean_candidate_name(record.get("place_label"))
     current = [c for c in usable if clean_candidate_name(c.get("place_label")) == current_label]
-    if not current or _stored_candidate_score(current[0]) >= _stored_candidate_score(best):
-        return record
+    if not current and current_label:
+        return record  # a clean stored label that no saved candidate matches: keep it as saved
+    if current and _stored_candidate_score(current[0]) >= _stored_candidate_score(best):
+        return record  # the stored label is already the best: nothing to re-pick
     return {**record, "place_label": best.get("place_label") or "", "category": best.get("category") or ""}
 
 
@@ -1464,18 +1468,38 @@ def apply_name_translations(stops: Sequence[Any], cache: PlaceNameCache) -> int:
                 candidate["original_name"] = raw
                 candidate["place_label"] = translated
                 touched = True
-        if not touched:
+        if not touched and not _stop_out_of_step(stop, candidates):
             continue
         order = sorted(candidates, key=lambda c: (-_stored_candidate_score(c), c.get("distance_m") or 0))
         stop["candidates"] = order[:MAX_CANDIDATES]
-        if order:
-            top = order[0]
-            stop["place_label"] = top.get("place_label", "")
-            stop["category"] = top.get("category", "")
-            for key in PLACE_META_KEYS:
-                stop[key] = top.get(key)
-        changed += 1
+        top = next((c for c in order if is_usable_label(c.get("place_label"))), None)
+        if top is None:
+            changed += 1 if touched else 0  # translated candidates were stored, but no usable main place yet
+            continue
+        before = {key: stop.get(key) for key in ("place_label", "category", *PLACE_META_KEYS)}
+        stop["place_label"] = top.get("place_label", "")
+        stop["category"] = top.get("category", "")
+        for key in PLACE_META_KEYS:
+            stop[key] = top.get(key)
+        if touched or {key: stop.get(key) for key in before} != before:
+            changed += 1
     return changed
+
+
+def _stop_out_of_step(stop: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> bool:
+    """A saved stop whose own label is unusable, or that differs from a translated candidate with its place_id.
+
+    Such a stop comes from an older, desynchronised cache entry: its candidates are already translated.
+    """
+    if not is_usable_label(stop.get("place_label")):
+        return bool(candidates)
+    pid = str(stop.get("place_id") or "").strip()
+    if not pid:
+        return False
+    return any(
+        str(c.get("place_id") or "").strip() == pid and c.get("place_label") != stop.get("place_label")
+        for c in candidates
+    )
 
 
 def _is_well_rated(candidate: Mapping[str, Any]) -> bool:
