@@ -20,7 +20,7 @@ SYSTEM_INSTRUCTION = (
     "Dostajesz numerowaną listę nazw miejsc zapisanych w alfabecie innym niż łaciński (arabskim, CJK, cyrylicą, "
     "tajskim itd.). Zwróć wyłącznie JSON {\"names\": [...]} z jedną pozycją na każdą nazwę, w tej samej kolejności. "
     "Każda pozycja to nazwa miejsca w alfabecie łacińskim (transliteracja lub angielskie tłumaczenie, np. "
-    "„عين حشير وأشجار التبلدي” -> „Ayn Hashir and Tblidi Trees”). Bez opisów, bez cudzysłowów, bez numeracji. "
+    "„عين حشير وأشجار التبلدي” -> „Ayn Hashir and Baobab Trees”). Bez opisów, bez cudzysłowów, bez numeracji. "
     "Jeśli nie wiesz, zwróć pusty ciąg."
 )
 _RESPONSE_SCHEMA = {

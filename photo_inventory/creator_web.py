@@ -2310,7 +2310,8 @@ class CreatorApp:
             from .ai import place_names
             from .ai.config import load_ai_config
 
-            translator = place_names.make_name_translator(load_api_key(self.repo_root / ".env"), load_ai_config().model)
+            translator = place_names.make_name_translator(load_api_key(self.repo_root / ".env"),
+                                                          load_ai_config(self.config_path).model)
         except Exception:  # no key or no model: names stay untranslated, so they stay hidden
             translator = None
         return cache, translator
@@ -2356,11 +2357,31 @@ class CreatorApp:
     def _place_facts_path(self) -> Path:
         return self.data_root / "place_facts_cache.json"
 
+    def _ensure_translated_place_names(self, folder: Path) -> bool:
+        """Translate the untranslated non-Latin place names of a saved project, whatever the curiosity setting.
+
+        Runs before the AI context is built. Only the translator (one batched request, and none when every name
+        is already cached) and the saved file change; custom labels and item overrides are never touched.
+        True when a stop changed. Never raises.
+        """
+        try:
+            if not self._gps_enabled(folder):
+                return False
+            document = _locations.load_project_locations(folder)
+            if not document:
+                return False
+            cache, translator = self._name_translation()
+            changed = _locations.translate_stop_names(document.get("stops") or [], cache, translator)
+            if changed:
+                _locations.save_project_locations(folder, document)
+            return bool(changed)
+        except Exception:  # a translation problem never blocks the AI job
+            return False
+
     def _prepare_place_facts(self, folder: Path, update: Callable[[int, int, str], None]) -> None:
         """Search verified curiosities for the project's places (network, cached). Never raises.
 
-        Before the search, well-rated places with a non-Latin name that is still untranslated get their Latin
-        name (one text request, only with a key), so they can take part in the curiosity search.
+        Names are translated beforehand by _ensure_translated_place_names, so no translation happens here.
         """
         from .ai import place_facts
         from .ai.config import load_ai_config
@@ -2369,11 +2390,6 @@ class CreatorApp:
             document = _locations.load_project_locations(folder)
             if not document:
                 return
-            cache, translator = self._name_translation()
-            if translator is not None and _locations.translate_stop_names(
-                document.get("stops") or [], cache, translator, high_rated_only=True,
-            ):
-                _locations.save_project_locations(folder, document)
             model = load_ai_config(self.config_path).model
             place_facts.prepare_place_facts(document, self._place_facts_path(), model=model, progress=update)
         except Exception:  # a failed search leaves the storyboard without facts, never without a storyboard
@@ -3082,6 +3098,7 @@ class CreatorApp:
                 import io
                 from .ai.pipeline import run_concepts, run_describe
                 output = io.StringIO()
+                self._ensure_translated_place_names(folder)
                 location_context = self._ai_location_context(folder)
                 set_phase = getattr(update, "set_phase", lambda _phase: None)
                 set_phase("describe")
@@ -3128,6 +3145,7 @@ class CreatorApp:
         if action == "concepts":
             def do_concepts(_update):
                 from .ai.pipeline import run_concepts
+                self._ensure_translated_place_names(folder)
                 result = run_concepts(
                     project_id, facts_path=self._facts_path(folder), config_path=self.config_path,
                     project_dir=folder, ordering_mode=payload.get("ordering_mode", state.get("ordering_mode", "auto")),
@@ -3234,6 +3252,7 @@ class CreatorApp:
                 from .ai.place_facts import facts_wanted
                 story_style_value = payload.get("story_style", state.get("story_style", DEFAULT_STORY_STYLE))
                 wants_facts = self._gps_enabled(folder) and facts_wanted(story_style_value, payload.get("feedback"))
+                self._ensure_translated_place_names(folder)
                 if wants_facts:
                     self._prepare_place_facts(folder, update)
                 location_context = self._ai_location_context(folder, facts=wants_facts)

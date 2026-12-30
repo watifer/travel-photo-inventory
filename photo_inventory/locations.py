@@ -1488,6 +1488,17 @@ MIN_FACT_RATING_FOR_NAMES = 4.0  # the same bar as the curiosity gate (place_fac
 MIN_FACT_REVIEWS_FOR_NAMES = 50  # place_facts.MIN_FACT_REVIEWS
 
 
+def _untranslatable_candidate(candidate: Mapping[str, Any], raw: str) -> bool:
+    """Never sent to the translator: a junk type, infrastructure noise, a technical code, or a bilingual name
+    whose Latin part is already readable (the read path uses that part, no request needed)."""
+    if str(candidate.get("primary_type") or "").strip().casefold() in JUNK_PLACE_TYPES:
+        return True
+    if _INFRA_NOISE_RE.search(raw):
+        return True
+    normalized = normalize_bilingual_place_label(raw)
+    return not normalized or is_usable_label(normalized)
+
+
 def translate_stop_names(
     stops: Sequence[Any],
     cache: PlaceNameCache,
@@ -1512,6 +1523,8 @@ def translate_stop_names(
                 continue
             raw = str(candidate.get("original_name") or candidate.get("place_label") or "")
             if not raw or is_usable_label(raw) or cache.get(candidate.get("place_id"), raw):
+                continue
+            if _untranslatable_candidate(candidate, raw):
                 continue
             if high_rated_only and not _is_well_rated(candidate):
                 continue
