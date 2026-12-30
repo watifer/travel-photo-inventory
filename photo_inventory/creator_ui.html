@@ -1036,6 +1036,7 @@
       .pin-chip.pending { background: #fde8c8; color: #7a4100; }
       .pin-filter[aria-pressed="true"] { font-weight: 700; }
       #pinBrowser .help { margin: 4px 0; }
+      #pinSearch { font: inherit; color: var(--ink); border: 1px solid #b9c6d2; border-radius: 9px; padding: 10px; background: white; flex: 1 1 240px; min-width: 220px; max-width: 360px; width: auto; }
 </style>
   </head>
   <body>
@@ -1454,7 +1455,7 @@
               ><button class="btn secondary hidden" id="resumeAnalysisBtn">
                 Wznów analizę
               </button><button class="btn secondary" id="pinBrowserToggle" type="button" aria-expanded="false" title="Przypięcie uwzględnia kadr w puli Vision przy analizie i chroni przed odrzuceniem w MMR. W istniejącym projekcie użyj «Dodaj przypięte do puli AI». Samo przypięcie nie uruchamia Gemini i nie gwarantuje sceny w gotowym filmie.">
-                Przypnij zdjęcia do puli AI (0/—)
+                Przypnij zdjęcia do puli AI
               </button>
             </div>
           </div>
@@ -2363,6 +2364,9 @@
         return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
       }
       function pinControlsLocked() { return !!project?.busy || pinSaveInFlight; }
+      // A project is usable only after GET /api/project/<id> succeeded (it always carries pinned_max).
+      // A temporary object from a failed first scan has no pinned_max and stays locked.
+      function projectIsReady() { return !!project?.project_id && Number.isInteger(project.pinned_max); }
       function applyPinSnapshot(snapshot) {
         project.pinned_photo_ids = snapshot.pinned_photo_ids;
         project.pinned_max = snapshot.pinned_max;
@@ -2377,7 +2381,14 @@
         const limitText = limit === null ? "—" : String(limit);
         const atLimit = limit !== null && pinned.length >= limit;
         const locked = pinControlsLocked();
-        $("pinBrowserToggle").textContent = `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})`;
+        const ready = projectIsReady();
+        const toggle = $("pinBrowserToggle");
+        toggle.textContent = ready ? `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})` : "Przypnij zdjęcia do puli AI";
+        toggle.disabled = !ready || locked;
+        if (!ready) {
+          $("pinBrowser").classList.add("hidden");
+          toggle.setAttribute("aria-expanded", "false");
+        }
         $("pinCounter").textContent = `Przypięte: ${pinned.length} / ${limitText}`;
         $("pinMaxInline").textContent = limitText;
         $("pinFilterPinnedCount").textContent = String(pinned.length);
@@ -2479,7 +2490,7 @@
         return card;
       }
       async function togglePin(photoId, pinned) {
-        if (!project || pinControlsLocked()) return;
+        if (!projectIsReady() || pinControlsLocked()) return;
         pinSaveInFlight = true;
         pinGridKey = "";
         renderPinControls();
@@ -2510,7 +2521,6 @@
       }
       function syncActions() {
         if (!project) return;
-        renderPinControls();
         const hasConcepts = !!(
           project.concepts &&
           Array.isArray(project.concepts.concepts) &&
@@ -2596,7 +2606,7 @@
           .forEach((el) => {
             el.disabled =
               busy ||
-              (["sourcePath", "pickSource"].includes(el.id) && !!project);
+              (["sourcePath", "pickSource"].includes(el.id) && projectIsReady());
           });
         document
           .querySelectorAll(
@@ -2608,8 +2618,9 @@
         $("makeStory").disabled =
           !(hasConcepts && analysisComplete && selectedConcept !== null) ||
           busy;
+        // Analysis cannot start for a project that is not loaded (e.g. after a failed first scan).
         ["prepareBtn", "resumeAnalysisBtn", "regenConcepts"].forEach(
-          (id) => ($(id).disabled = busy),
+          (id) => ($(id).disabled = busy || !projectIsReady()),
         );
         $("renderBtn").disabled = busy;
         $("renderTestBtn").disabled = busy;
@@ -2620,6 +2631,7 @@
         if (completed > 0 && pending > 0)
           $("taskStatus").textContent =
             `Zapisano bezpiecznie ${completed} z ${completed + pending} opisów zdjęć. Możesz wznowić analizę — gotowe opisy nie będą pobierane ponownie.`;
+        renderPinControls();
       }
       function formatProjectDate(projectData) {
         // Cards show the last modification (saved edits, renders, voice-over swaps), not the creation date.
@@ -3031,7 +3043,17 @@
           syncActions();
           if (project.busy && project.active_job_id) watchActiveProjectJob(project.active_job_id);
         } catch (e) {
+          if (project && !projectIsReady()) {
+            // Temporary project from a failed scan: release the busy lock and go back to Step 1.
+            project.busy = false;
+            project.busy_message = "";
+            project.active_job_id = null;
+            $("workspace").insertBefore($("newForm"), $("step2"));
+            setStep(1);
+            $("createStatus").textContent = "Nie udało się otworzyć projektu po skanie. Popraw folder albo wróć do „Ostatnie projekty”.";
+          }
           humanError(e);
+          if (project && !projectIsReady()) syncActions();
         }
       }
       async function pick(mode, inputId) {
@@ -3523,6 +3545,7 @@
         renderPinControls();
       };
       $("pinBrowserToggle").onclick = () => {
+        if (!projectIsReady()) return;
         const panel = $("pinBrowser");
         const opening = panel.classList.contains("hidden");
         panel.classList.toggle("hidden", !opening);
@@ -3540,7 +3563,7 @@
       });
       $("pinSearch").oninput = () => { pinGridKey = ""; renderPinControls(); };
       $("pinAddPendingBtn").onclick = async () => {
-        if (!project || pinControlsLocked()) return;
+        if (!projectIsReady() || pinControlsLocked()) return;
         const button = $("pinAddPendingBtn");
         const label = "Opisuję przypięte kadry…";
         try {
@@ -3567,6 +3590,35 @@
       $("saveProjectSettings").onclick = async () => {
         if (await persistProjectSettings()) setStep(2);
       };
+      // Clears what the previous project left behind in JS and DOM. Used before a new scan and when returning to the project list.
+      function resetProjectView() {
+        resetTransientProjectUi();
+        project = null;
+        allPhotos = [];
+        pinFilter = "all";
+        pinGridKey = "";
+        pinSaveInFlight = false;
+        $("pinSearch").value = "";
+        document.querySelectorAll("[data-pin-filter]").forEach((button) =>
+          button.setAttribute("aria-pressed", String(button.dataset.pinFilter === "all")),
+        );
+        $("pinBrowser").classList.add("hidden");
+        $("pinBrowserToggle").setAttribute("aria-expanded", "false");
+        $("pinGrid").replaceChildren();
+        for (const id of ["pinnedSelectionNote", "pinLimitNote", "pinVideoHint", "pinAddPendingBtn", "aiVideoOptionField", "aiUndoBar", "aiUndoCount", "editor", "selectionInfo"]) {
+          $(id).classList.add("hidden");
+        }
+        $("pinnedSelectionNote").textContent = "";
+        $("scanSummary").textContent = "";
+        $("selectionInfo").textContent = "";
+        $("projectHeading").textContent = "";
+        $("projectMeta").textContent = "";
+        $("storyboardTitle").value = "";
+        $("activeConceptLabel").textContent = "";
+        $("scenes").replaceChildren();
+        $("lightboxVideo").pause();
+        $("photoLightbox").classList.add("hidden");
+      }
       $("createBtn").onclick = async () => {
         await creatorDefaultsReady;
         const state = formState();
@@ -3585,6 +3637,7 @@
             "Podaj poprawny zakres scen (1–1000).";
           return;
         }
+        resetProjectView(); // before the scan bar starts: no leftovers from the previous project
         try {
           $("createBtn").disabled = true;
           $("createStatus").textContent = "Tworzę projekt i skanuję zdjęcia…";
@@ -3598,6 +3651,7 @@
           setProjectRoute(r.project_id);
           $("landing").classList.add("hidden");
           $("workspace").classList.remove("hidden");
+          $("workspace").insertBefore($("newForm"), $("step2")); // Step 1 stays reachable if the scan fails
           $("projectHeading").textContent = state.project_name;
           $("projectMeta").textContent =
             "Przygotowuję bezpieczny, lokalny skan zdjęć…";
@@ -3615,9 +3669,17 @@
               await refreshProjects();
             }
             if (j.status === "error") {
+              // No manifest was written, so this project is unusable: unlock the view, keep analysis and pins disabled, show Step 1.
+              if (project) {
+                project.busy = false;
+                project.busy_message = "";
+                project.active_job_id = null;
+              }
+              setStep(1); // clears transient notices, so the error text is set after it
               humanError({ message: j.message });
-              $("createStatus").textContent = j.message;
+              $("createStatus").textContent = `${j.message || "Skan nie powiódł się."} Popraw folder albo wróć do „Ostatnie projekty”.`;
               $("createBtn").disabled = false;
+              syncActions();
             }
           }, { unlockProjectOnFailure: true });
         } catch (e) {
@@ -6272,10 +6334,7 @@
         setProjectRoute(null);
         clearTransientMessages();
         clearProjectDraft(project?.project_id);
-        project = null;
-        allPhotos = [];
-        $("aiVideoOptionField").classList.add("hidden");
-        resetTransientProjectUi();
+        resetProjectView();
         $("landing").append($("newForm"));
         $("newForm").classList.add("hidden");
         $("workspace").classList.add("hidden");

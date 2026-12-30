@@ -6,6 +6,7 @@ No network and no threads beyond the local HTTP server; Gemini and run_describe 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -268,14 +269,113 @@ class PinsUiStructureTests(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
-        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
-            handle.write(self.script)
-            path = handle.name
-        try:
-            result = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=30)
-        finally:
-            Path(path).unlink(missing_ok=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", self.page, re.S)
+        self.assertTrue(scripts)
+        for index, source in enumerate(scripts):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as handle:
+                handle.write(source)
+                path = handle.name
+            try:
+                result = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=30)
+            finally:
+                Path(path).unlink(missing_ok=True)
+            self.assertEqual(result.returncode, 0, f"inline script {index}: {result.stderr}")
+
+
+
+def js_function(script: str, name: str) -> str:
+    start = script.index(f"function {name}(")
+    return script[start:script.index("\n      }\n", start)]
+
+
+def js_handler(script: str, marker: str) -> str:
+    start = script.index(marker)
+    return script[start:script.index("\n      };\n", start)]
+
+
+class PinsUiManualTestFixesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.page = UI_PATH.read_text(encoding="utf-8")
+        cls.script = cls.page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+    # 1. Clearing the previous project on a new scan and on return to the list.
+    def test_reset_project_view_clears_previous_project(self):
+        body = js_function(self.script, "resetProjectView")
+        for fragment in [
+            "resetTransientProjectUi();",
+            "project = null;",
+            "allPhotos = [];",
+            '$("scanSummary").textContent = "";',
+            '"editor"',
+            '$("storyboardTitle").value = "";',
+            '$("pinBrowser").classList.add("hidden");',
+            '$("pinSearch").value = "";',
+            '$("pinGrid").replaceChildren();',
+            '$("scenes").replaceChildren();',
+        ]:
+            self.assertIn(fragment, body)
+        self.assertNotIn("closePhotoLightbox", body, "must not flush location edits of the old project")
+
+    def test_new_project_resets_view_before_scan_starts(self):
+        handler = js_handler(self.script, '$("createBtn").onclick = async () => {')
+        self.assertIn("resetProjectView();", handler)
+        self.assertLess(handler.index("resetProjectView();"), handler.index('api("/api/projects"'))
+
+    def test_home_button_uses_the_same_reset(self):
+        handler = js_handler(self.script, '$("homeBtn").onclick = async () => {')
+        self.assertIn("resetProjectView();", handler)
+        self.assertNotIn("allPhotos = [];", handler)
+
+    # 2. Readiness: no analysis, no pin panel and no misleading 0/— for an unloaded project.
+    def test_ready_predicate_requires_loaded_summary(self):
+        self.assertIn("Number.isInteger(project.pinned_max)", js_function(self.script, "projectIsReady"))
+
+    def test_prepare_and_resume_locked_until_ready(self):
+        sync = js_function(self.script, "syncActions")
+        self.assertIn('["prepareBtn", "resumeAnalysisBtn", "regenConcepts"].forEach(', sync)
+        self.assertIn("(id) => ($(id).disabled = busy || !projectIsReady())", sync)
+        self.assertIn('["sourcePath", "pickSource"].includes(el.id) && projectIsReady()', sync)
+
+    def test_pin_toggle_label_and_state_follow_readiness(self):
+        body = js_function(self.script, "renderPinControls")
+        self.assertIn("toggle.disabled = !ready || locked;", body)
+        self.assertIn('ready ? `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})` : "Przypnij zdjęcia do puli AI";', body)
+        self.assertIn('$("pinBrowser").classList.add("hidden");', body)
+
+    def test_pin_controls_render_after_busy_lock_pass(self):
+        sync = js_function(self.script, "syncActions")
+        self.assertNotIn("renderPinControls();", sync[: sync.index("const hasConcepts")])
+        self.assertGreater(sync.index("renderPinControls();"), sync.index('$("busyNotice").classList.toggle'))
+
+    def test_pin_handlers_refuse_unloaded_project(self):
+        self.assertIn("if (!projectIsReady() || pinControlsLocked()) return;", js_function(self.script, "togglePin"))
+        self.assertIn("if (!projectIsReady()) return;", js_handler(self.script, '$("pinBrowserToggle").onclick = () => {'))
+
+    # 3. Failed first scan: readable error, Step 1 reachable, nothing unlocked for a missing project.
+    def test_failed_first_scan_returns_to_step_one(self):
+        handler = js_handler(self.script, '$("createBtn").onclick = async () => {')
+        error_branch = handler[handler.index('if (j.status === "error")'):]
+        for fragment in ["project.busy = false;", "setStep(1);", "syncActions();", "Popraw folder"]:
+            self.assertIn(fragment, error_branch)
+        self.assertIn('$("workspace").insertBefore($("newForm"), $("step2"));', handler)
+
+    def test_open_project_failure_for_temp_project_unlocks_and_returns(self):
+        body = js_function(self.script, "openProject")
+        self.assertIn("if (project && !projectIsReady()) {", body)
+        self.assertIn("setStep(1);", body)
+
+    # Search field: styled like .field inputs and wide enough for the placeholder.
+    def test_pin_search_style_is_wide_and_matches_fields(self):
+        style = self.page.split("<style>", 1)[1].split("</style>", 1)[0]
+        start = style.index("#pinSearch {")
+        rule = style[start:style.index("}", start)]
+        for fragment in ["font: inherit", "border: 1px solid #b9c6d2", "border-radius: 9px", "padding: 10px", "min-width: 220px", "max-width: 360px", "flex: 1 1 240px"]:
+            self.assertIn(fragment, rule)
+
+    def test_no_misleading_count_before_load(self):
+        self.assertNotIn("(0/—)", self.page)
+        self.assertIn('id="pinBrowserToggle"', self.page)
 
 
 if __name__ == "__main__":
