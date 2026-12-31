@@ -813,7 +813,7 @@ def _normalized_relative_path(value: Any) -> str | None:
 def _copies_phrase(count: int) -> str:
     """Polish count phrase for identical copies: 1 kopia, 2–4 kopie, 5+ kopii (12–14 are plural genitive)."""
     if count == 1:
-        return "1 identyczna kopia"
+        return "1 identyczną kopię"
     if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
         return f"{count} identyczne kopie"
     return f"{count} identycznych kopii"

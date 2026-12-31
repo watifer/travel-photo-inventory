@@ -75,7 +75,7 @@ class ScanDuplicateTests(_ScanBase):
         kept_id = next(p["photo_id"] for p in manifest["photos"] if p["relative_path"] == "day/IMG_A.jpg")
         self.assertEqual(pair, {"photo_id": kept_id, "kept_path": "day/IMG_A.jpg", "skipped_path": "IMG_B.jpg"})
         warning = next(text for text in manifest["warnings"] if text.startswith("Pominięto"))
-        self.assertIn("Pominięto 1 identyczna kopia (zachowano pierwszy plik)", warning)
+        self.assertIn("Pominięto 1 identyczną kopię (zachowano pierwszy plik)", warning)
         self.assertIn("IMG_B.jpg (duplikat day/IMG_A.jpg)", warning)
         # Written to disk too, and the skipped copy never gets a preview.
         on_disk = json.loads((self.project / "manifest.json").read_text(encoding="utf-8"))
@@ -137,7 +137,7 @@ class ScanDuplicateTests(_ScanBase):
 
     def test_plural_phrase_rules(self):
         phrase = project_scan._copies_phrase
-        self.assertEqual(phrase(1), "1 identyczna kopia")
+        self.assertEqual(phrase(1), "1 identyczną kopię")
         self.assertEqual(phrase(2), "2 identyczne kopie")
         self.assertEqual(phrase(4), "4 identyczne kopie")
         self.assertEqual(phrase(5), "5 identycznych kopii")
@@ -174,7 +174,7 @@ class CreatorIntegrationTests(unittest.TestCase):
         summary = self.app._summary(project_id, folder, include_tts_voices=False)
         self.assertEqual(summary["photo_count"], 2)
         self.assertEqual(summary["skipped_duplicate_count"], 1)
-        self.assertTrue(any("Pominięto 1 identyczna kopia" in text for text in summary["scan_warnings"]))
+        self.assertTrue(any("Pominięto 1 identyczną kopię" in text for text in summary["scan_warnings"]))
 
     def test_summary_of_a_project_without_duplicates_has_no_scan_warnings(self):
         (self.source / "sub" / "two.jpg").unlink()
