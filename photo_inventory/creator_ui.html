@@ -1170,7 +1170,7 @@
             </div>
           </div>
           <div class="field" id="gpsPrivacyField">
-            <label class="video-option-label"><input id="useGpsLocations" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
+            <label class="video-option-label"><input id="useGpsLocations" class="video-option-checkbox" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
             <div class="muted">Wysyła wyłącznie współrzędne przystanków do OpenStreetMap / Google Maps. Zdjęcia nigdy nie opuszczają komputera.</div>
           </div>
           <div class="grid">
@@ -2385,6 +2385,17 @@
       let pinGridKey = "";
       function pinnedIds() { return Array.isArray(project?.pinned_photo_ids) ? project.pinned_photo_ids : []; }
       function visionPoolIds() { return Array.isArray(project?.vision_photo_ids) ? project.vision_photo_ids : []; }
+      // True when some media could still be pinned: an item outside the AI pool. Before the media list loads,
+      // fall back to the counts (more images than the pool). Clips are pinnable too, so they count.
+      function hasMediaOutsidePool() {
+        if (!project) return false;
+        if (allPhotos.length === 0) {
+          const images = Math.max(0, (project.photo_count || 0) - (project.video_count || 0));
+          return images > (project.selected_count || 0);
+        }
+        const pool = new Set(visionPoolIds());
+        return allPhotos.some((media) => !pool.has(media.photo_id));
+      }
       function pendingPinIds() { return Array.isArray(project?.pending_pinned_ids) ? project.pending_pinned_ids : []; }
       function pinnedLimit() {
         const value = Number(project?.pinned_max);
@@ -2416,6 +2427,13 @@
         const toggle = $("pinBrowserToggle");
         toggle.textContent = ready ? `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})` : "Przypnij zdjęcia do puli AI";
         toggle.disabled = !ready || locked;
+        const editing = isStoryboardEditingView();
+        const pinnable = pinned.length > 0 || hasMediaOutsidePool();
+        toggle.classList.toggle("hidden", editing || !pinnable);
+        if (editing || !pinnable) {
+          $("pinBrowser").classList.add("hidden");
+          toggle.setAttribute("aria-expanded", "false");
+        }
         if (!ready) {
           $("pinBrowser").classList.add("hidden");
           toggle.setAttribute("aria-expanded", "false");
@@ -2433,7 +2451,7 @@
         $("pinVideoHint").classList.toggle("hidden", !(clipPinned && project.state?.ai_include_videos !== true));
         const note = $("pinnedSelectionNote");
         note.textContent = `+ ${pinned.length} przypiętych przez Ciebie`;
-        note.classList.toggle("hidden", pinned.length === 0);
+        note.classList.toggle("hidden", editing || pinned.length === 0);
         if (!$("pinBrowser").classList.contains("hidden")) renderPinGrid(byId, atLimit, locked);
       }
       function renderPinGrid(byId, atLimit, locked) {
@@ -3767,6 +3785,7 @@
         $("scanSummary").textContent = `Znaleziono ${project.photo_count - videos} zdjęć i ${videos} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
         refreshAiVideoOption();
         renderSelectionInfo();
+        renderPinControls();
         if (!aiVideoOptionTouched) $("aiIncludeVideos").checked = project.state?.ai_include_videos === true;
       }
       // Non-blocking notes from the last scan (e.g. identical copies that were skipped). Three lines at most.
@@ -3831,7 +3850,7 @@
       function renderSelectionInfo() {
         if (!project) return;
         const imageCount = Math.max(0, (project.photo_count || 0) - (project.video_count || 0));
-        if (imageCount > 150) {
+        if (imageCount > 150 && !isStoryboardEditingView()) {
           $("selectionInfo").textContent =
             `Znaleziono ${imageCount} zdjęć — automatycznie wybrano ${project.selected_count} najlepszych reprezentacji do analizy AI, pozostałe ${Math.max(0, imageCount - project.selected_count)} ujęć jest dostępne jako alternatywy.`;
           $("selectionInfo").classList.remove("hidden");
@@ -4149,6 +4168,8 @@
             ? `Aktywna koncepcja ${conceptId}`
             : "Gotowy scenariusz";
         refreshAiOptionFields();
+        renderPinControls();
+        renderSelectionInfo();
       }
       function esc(s) {
         const d = document.createElement("div");

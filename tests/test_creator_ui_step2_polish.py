@@ -108,7 +108,7 @@ class SelectionInfoStaticTests(unittest.TestCase):
     def test_selection_info_counts_photos_only(self):
         body = _function_source(_scripts(), "renderSelectionInfo")
         self.assertIn("const imageCount = Math.max(0, (project.photo_count || 0) - (project.video_count || 0));", body)
-        self.assertIn("if (imageCount > 150)", body)
+        self.assertIn("if (imageCount > 150 && !isStoryboardEditingView())", body)
         self.assertIn("Math.max(0, imageCount - project.selected_count)", body)
         self.assertNotIn("project.photo_count > 150", _scripts())
 
@@ -117,16 +117,18 @@ class SelectionInfoStaticTests(unittest.TestCase):
 
 
 _NODE_PRELUDE = r"""
-const els = {};
-function makeEl(id) {
+function makeNode(id = "") {
   const classes = new Set();
+  const attrs = {};
   return {
     id,
     value: "",
-    append() {},
-    replaceChildren() {},
     checked: false,
+    disabled: false,
     textContent: "",
+    className: "",
+    dataset: {},
+    style: {},
     classList: {
       add(c) { classes.add(c); },
       remove(c) { classes.delete(c); },
@@ -137,14 +139,26 @@ function makeEl(id) {
         return on;
       },
     },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return k in attrs ? attrs[k] : null; },
+    append() {},
+    replaceChildren() {},
+    addEventListener() {},
+    focus() {},
+    scrollIntoView() {},
   };
 }
-const $ = (id) => (els[id] ??= makeEl(id));
-const document = { createElement: () => ({ textContent: "" }) };
+const els = {};
+const $ = (id) => (els[id] ??= makeNode(id));
+const document = {
+  createElement: () => makeNode(),
+  createDocumentFragment: () => makeNode(),
+};
 let step2Mode = "concepts";
 let project = null;
 let allPhotos = [];
 let locationItems = new Map();
+let pinSaveInFlight = false;
 const storage = new Map();
 let storageBroken = false;
 const window = {
@@ -155,6 +169,7 @@ const window = {
 };
 $("storyStyle").value = "documentary";
 $("useGpsLocations").checked = true;
+$("pinBrowser").classList.add("hidden"); // the panel starts closed (class="card hidden")
 """
 
 
@@ -172,6 +187,15 @@ class NodeBehaviourTests(unittest.TestCase):
         "currentScanWarnings",
         "renderScanWarnings",
         "renderSelectionInfo",
+        "setStep2Mode",
+        "pinnedIds",
+        "visionPoolIds",
+        "pendingPinIds",
+        "pinnedLimit",
+        "pinControlsLocked",
+        "projectIsReady",
+        "hasMediaOutsidePool",
+        "renderPinControls",
     )
 
     def _run(self, scenario: str) -> dict:
@@ -301,6 +325,131 @@ class NodeBehaviourTests(unittest.TestCase):
           console.log(JSON.stringify({ shown: !$("scanWarnings").classList.contains("hidden") }));
         """)
         self.assertTrue(out["shown"])
+
+
+class PinBlockStaticTests(unittest.TestCase):
+    def test_gps_checkbox_uses_the_same_structure_as_the_other_option_checkboxes(self):
+        html = _ui()
+        self.assertIn('<label class="video-option-label"><input id="useGpsLocations" class="video-option-checkbox" type="checkbox" checked />', html)
+        self.assertIn("Rozpoznaj nazwy miejsc z GPS", html)
+        self.assertNotIn('<input id="useGpsLocations" type="checkbox"', html)
+
+    def test_step2_switch_and_media_refresh_update_the_pin_block(self):
+        body = _function_source(_scripts(), "setStep2Mode")
+        self.assertIn("renderPinControls();", body)
+        self.assertIn("renderSelectionInfo();", body)
+        self.assertIn("renderPinControls();", _function_source(_scripts(), "syncProjectMediaUi"))
+
+    def test_pin_visibility_helpers_never_write_pins(self):
+        script = _scripts()
+        for name in ("hasMediaOutsidePool", "renderPinControls"):
+            body = _function_source(script, name)
+            self.assertIsNone(re.search(r"\bpinned_photo_ids\s*=|\bpinned_max\s*=|applyPinSnapshot", body), name)
+
+    def test_pin_panel_is_the_existing_pinBrowser_element(self):
+        self.assertIn('id="pinBrowser"', _ui())
+        self.assertNotIn("pinBrowserPanel", _scripts())
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class PinBlockBehaviourTests(NodeBehaviourTests):
+    """Reuses the node runner of NodeBehaviourTests (same extracted functions and fake DOM)."""
+
+    def _project(self, **overrides):
+        base = {
+            "project_id": "p1", "storyboard": None, "pinned_max": 5, "selected_count": 5,
+            "photo_count": 5, "video_count": 0, "pinned_photo_ids": [], "vision_photo_ids": [],
+            "pending_pinned_ids": [], "state": {},
+        }
+        base.update(overrides)
+        return json.dumps(base)
+
+    def test_editor_view_hides_pin_toggle_panel_note_and_selection_info(self):
+        out = self._run(f"""
+          project = JSON.parse({json.dumps(self._project(
+              storyboard={"scenes": []}, pinned_photo_ids=["a"], vision_photo_ids=["a", "b"],
+              photo_count=180, selected_count=2))});
+          allPhotos = [{{ photo_id: "a", media_type: "photo" }}, {{ photo_id: "b", media_type: "photo" }}, {{ photo_id: "c", media_type: "photo" }}];
+          setStep2Mode("editor");
+          const editor = {{
+            toggle: $("pinBrowserToggle").classList.contains("hidden"),
+            panel: $("pinBrowser").classList.contains("hidden"),
+            expanded: $("pinBrowserToggle").getAttribute("aria-expanded"),
+            note: $("pinnedSelectionNote").classList.contains("hidden"),
+            selection: $("selectionInfo").classList.contains("hidden"),
+            pinned: project.pinned_photo_ids,
+          }};
+          setStep2Mode("concepts");
+          const concepts = {{
+            toggle: $("pinBrowserToggle").classList.contains("hidden"),
+            note: $("pinnedSelectionNote").classList.contains("hidden"),
+            selection: $("selectionInfo").classList.contains("hidden"),
+            selectionText: $("selectionInfo").textContent,
+            pinned: project.pinned_photo_ids,
+          }};
+          console.log(JSON.stringify({{ editor, concepts }}));
+        """)
+        self.assertEqual(out["editor"], {"toggle": True, "panel": True, "expanded": "false", "note": True,
+                                         "selection": True, "pinned": ["a"]})
+        self.assertFalse(out["concepts"]["toggle"], "a pinned frame keeps the toggle visible in the concept view")
+        self.assertFalse(out["concepts"]["note"])
+        self.assertFalse(out["concepts"]["selection"])
+        self.assertIn("Znaleziono 180 zdjęć", out["concepts"]["selectionText"])
+        self.assertEqual(out["concepts"]["pinned"], ["a"], "hiding must not touch the pins")
+
+    def test_small_project_with_everything_in_the_pool_hides_the_toggle_without_pins(self):
+        out = self._run(f"""
+          project = JSON.parse({json.dumps(self._project(vision_photo_ids=["a", "b", "c", "d", "e"]))});
+          allPhotos = ["a", "b", "c", "d", "e"].map((id) => ({{ photo_id: id, media_type: "photo" }}));
+          setStep2Mode("concepts");
+          console.log(JSON.stringify({{ hidden: $("pinBrowserToggle").classList.contains("hidden") }}));
+        """)
+        self.assertTrue(out["hidden"])
+
+    def test_toggle_stays_when_a_frame_outside_the_pool_exists_or_a_pin_exists(self):
+        out = self._run(f"""
+          project = JSON.parse({json.dumps(self._project(vision_photo_ids=["a", "b", "c", "d", "e"]))});
+          allPhotos = ["a", "b", "c", "d", "e", "f"].map((id) => ({{ photo_id: id, media_type: "photo" }}));
+          setStep2Mode("concepts");
+          const outside = !$("pinBrowserToggle").classList.contains("hidden");
+          project = JSON.parse({json.dumps(self._project(vision_photo_ids=["a", "b", "c", "d", "e"], pinned_photo_ids=["a"]))});
+          allPhotos = ["a", "b", "c", "d", "e"].map((id) => ({{ photo_id: id, media_type: "photo" }}));
+          setStep2Mode("concepts");
+          const pinned = !$("pinBrowserToggle").classList.contains("hidden");
+          console.log(JSON.stringify({{ outside, pinned }}));
+        """)
+        self.assertTrue(out["outside"])
+        self.assertTrue(out["pinned"])
+
+    def test_before_media_loads_the_counts_decide(self):
+        out = self._run(f"""
+          project = JSON.parse({json.dumps(self._project(photo_count=5, selected_count=5))});
+          allPhotos = [];
+          setStep2Mode("concepts");
+          const fiveOfFive = $("pinBrowserToggle").classList.contains("hidden");
+          project = JSON.parse({json.dumps(self._project(photo_count=8, selected_count=5))});
+          setStep2Mode("concepts");
+          const eightOfFive = !$("pinBrowserToggle").classList.contains("hidden");
+          console.log(JSON.stringify({{ fiveOfFive, eightOfFive }}));
+        """)
+        self.assertTrue(out["fiveOfFive"])
+        self.assertTrue(out["eightOfFive"])
+
+    def test_open_panel_is_closed_when_entering_the_editor(self):
+        out = self._run(f"""
+          project = JSON.parse({json.dumps(self._project(vision_photo_ids=["a"]))});
+          allPhotos = [];
+          $("pinBrowser").classList.remove("hidden");
+          $("pinBrowserToggle").setAttribute("aria-expanded", "true");
+          project.storyboard = {{ scenes: [] }};
+          setStep2Mode("editor");
+          console.log(JSON.stringify({{
+            panel: $("pinBrowser").classList.contains("hidden"),
+            expanded: $("pinBrowserToggle").getAttribute("aria-expanded"),
+          }}));
+        """)
+        self.assertTrue(out["panel"])
+        self.assertEqual(out["expanded"], "false")
 
 
 if __name__ == "__main__":
