@@ -76,7 +76,7 @@ class MapsKeyStatusTextRuntimeTests(unittest.TestCase):
             "for (const [key, raw] of Object.entries(cases)) out[key] = mapsKeyStatusText(JSON.parse(raw));\n"
             "process.stdout.write(JSON.stringify(out));\n"
         )
-        result = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["node", "-e", script], capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 

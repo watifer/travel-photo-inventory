@@ -342,6 +342,30 @@
       .notice-message {
         min-width: 0;
       }
+      #scanWarnings {
+        position: relative;
+        padding-right: 40px;
+      }
+      #scanWarningsClose {
+        position: absolute;
+        top: 6px;
+        right: 8px;
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        color: inherit;
+        background: transparent;
+        font-size: 1.25rem;
+        line-height: 28px;
+        text-align: center;
+        cursor: pointer;
+      }
+      #scanWarningsClose:hover,
+      #scanWarningsClose:focus-visible {
+        background: rgba(114, 83, 27, 0.12);
+      }
       .storyboard-warning {
         margin: 0 0 10px;
         padding: 8px 10px;
@@ -1146,7 +1170,7 @@
             </div>
           </div>
           <div class="field" id="gpsPrivacyField">
-            <label class="video-option-label"><input id="useGpsLocations" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
+            <label class="video-option-label"><input id="useGpsLocations" class="video-option-checkbox" type="checkbox" checked /> <span><b>Rozpoznaj nazwy miejsc z GPS</b></span></label>
             <div class="muted">Wysyła wyłącznie współrzędne przystanków do OpenStreetMap / Google Maps. Zdjęcia nigdy nie opuszczają komputera.</div>
           </div>
           <div class="grid">
@@ -1412,7 +1436,7 @@
           <div>
             <h2 id="projectHeading">Projekt</h2>
             <div class="muted" id="projectMeta"></div>
-            <div class="notice hidden" id="scanWarnings" role="status"></div>
+            <div class="notice hidden" id="scanWarnings" role="status"><div id="scanWarningsLines"></div></div>
           </div>
           <button class="btn secondary" id="homeBtn">
             ← Ostatnie projekty
@@ -1451,7 +1475,7 @@
               <div class="muted" title="AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.">AI dobierze wstępne fragmenty na podstawie 3 klatek — później dowolnie je przytniesz i włączysz dźwięk.</div>
             </div>
             <div class="field hidden" id="autoPlaceFactsField">
-              <label class="video-option-label"><input id="autoPlaceFacts" type="checkbox" checked /> <span><b>Automatycznie wyszukuj ciekawostki o miejscach</b></span></label>
+              <label class="video-option-label"><input id="autoPlaceFacts" class="video-option-checkbox" type="checkbox" checked /> <span><b>Automatycznie wyszukuj ciekawostki o miejscach</b></span></label>
               <div class="help">
                 W stylu dokumentalnym AI dociągnie zweryfikowane fakty z sieci dla głównych przystanków. Odznacz, aby pominąć automatyczne wyszukiwanie i dodawać ciekawostki ręcznie ikoną 🔍 na wybranych scenach.
               </div>
@@ -2361,6 +2385,17 @@
       let pinGridKey = "";
       function pinnedIds() { return Array.isArray(project?.pinned_photo_ids) ? project.pinned_photo_ids : []; }
       function visionPoolIds() { return Array.isArray(project?.vision_photo_ids) ? project.vision_photo_ids : []; }
+      // True when some media could still be pinned: an item outside the AI pool. Before the media list loads,
+      // fall back to the counts (more images than the pool). Clips are pinnable too, so they count.
+      function hasMediaOutsidePool() {
+        if (!project) return false;
+        if (allPhotos.length === 0) {
+          const images = Math.max(0, (project.photo_count || 0) - (project.video_count || 0));
+          return images > (project.selected_count || 0);
+        }
+        const pool = new Set(visionPoolIds());
+        return allPhotos.some((media) => !pool.has(media.photo_id));
+      }
       function pendingPinIds() { return Array.isArray(project?.pending_pinned_ids) ? project.pending_pinned_ids : []; }
       function pinnedLimit() {
         const value = Number(project?.pinned_max);
@@ -2392,6 +2427,13 @@
         const toggle = $("pinBrowserToggle");
         toggle.textContent = ready ? `Przypnij zdjęcia do puli AI (${pinned.length}/${limitText})` : "Przypnij zdjęcia do puli AI";
         toggle.disabled = !ready || locked;
+        const editing = isStoryboardEditingView();
+        const pinnable = pinned.length > 0 || hasMediaOutsidePool();
+        toggle.classList.toggle("hidden", editing || !pinnable);
+        if (editing || !pinnable) {
+          $("pinBrowser").classList.add("hidden");
+          toggle.setAttribute("aria-expanded", "false");
+        }
         if (!ready) {
           $("pinBrowser").classList.add("hidden");
           toggle.setAttribute("aria-expanded", "false");
@@ -2409,7 +2451,7 @@
         $("pinVideoHint").classList.toggle("hidden", !(clipPinned && project.state?.ai_include_videos !== true));
         const note = $("pinnedSelectionNote");
         note.textContent = `+ ${pinned.length} przypiętych przez Ciebie`;
-        note.classList.toggle("hidden", pinned.length === 0);
+        note.classList.toggle("hidden", editing || pinned.length === 0);
         if (!$("pinBrowser").classList.contains("hidden")) renderPinGrid(byId, atLimit, locked);
       }
       function renderPinGrid(byId, atLimit, locked) {
@@ -2954,7 +2996,7 @@
         locationItems = new Map();
         refreshAutoPlaceFactsOption();
         loadLocationsPanel().catch(() => {});
-        $("aiVideoOptionField").classList.toggle("hidden", !allPhotos.some((media) => media.media_type === "video"));
+        refreshAiVideoOption();
         aiVideoOptionTouched = false;
         $("creditsFields").classList.toggle(
           "hidden",
@@ -3033,11 +3075,7 @@
             `Znaleziono ${project.photo_count - (project.video_count || 0)} zdjęć i ${project.video_count || 0} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
           renderScanWarnings();
           syncActions();
-          if (project.photo_count > 150) {
-            $("selectionInfo").textContent =
-              `Znaleziono ${project.photo_count} zdjęć — automatycznie wybrano ${project.selected_count} najlepszych reprezentacji do analizy AI, pozostałe ${Math.max(0, project.photo_count - project.selected_count)} ujęć jest dostępne jako alternatywy.`;
-            $("selectionInfo").classList.remove("hidden");
-          } else $("selectionInfo").classList.add("hidden");
+          renderSelectionInfo();
           if (project.concepts) renderConcepts(project.concepts);
           syncActions();
           if (project.storyboard) renderEditor(project.storyboard);
@@ -3542,10 +3580,23 @@
       );
       $("backToSettings").onclick = () => setStep(1);
       $("backToEditor").onclick = () => setStep(2);
+      // True while the ready-made storyboard editor is the visible part of Step 2.
+      function isStoryboardEditingView() {
+        return step2Mode === "editor" && !!project?.storyboard;
+      }
+      function refreshAiVideoOption() {
+        const hasVideos = allPhotos.some((media) => media.media_type === "video");
+        $("aiVideoOptionField").classList.toggle("hidden", !hasVideos || isStoryboardEditingView());
+      }
       function refreshAutoPlaceFactsOption() {
         const documentary = $("storyStyle").value === "documentary";
         const gpsActive = $("useGpsLocations").checked && locationItems.size > 0;
-        $("autoPlaceFactsField").classList.toggle("hidden", !(documentary && gpsActive));
+        $("autoPlaceFactsField").classList.toggle("hidden", !(documentary && gpsActive) || isStoryboardEditingView());
+      }
+      // Only hides/shows; never touches the checkbox values.
+      function refreshAiOptionFields() {
+        refreshAiVideoOption();
+        refreshAutoPlaceFactsOption();
       }
       $("storyStyle").addEventListener("change", refreshAutoPlaceFactsOption);
       $("useGpsLocations").addEventListener("change", refreshAutoPlaceFactsOption);
@@ -3645,7 +3696,7 @@
         }
         $("pinnedSelectionNote").textContent = "";
         $("scanSummary").textContent = "";
-        $("scanWarnings").replaceChildren();
+        $("scanWarningsLines").replaceChildren();
         $("scanWarnings").classList.add("hidden");
         $("selectionInfo").textContent = "";
         $("projectHeading").textContent = "";
@@ -3732,25 +3783,78 @@
         project.photo_count = allPhotos.length;
         $("projectMeta").textContent = `${project.photo_count - videos} zdjęć · ${videos} wideo · ${project.episode_count} ${episodeLabel(project.episode_count)}`;
         $("scanSummary").textContent = `Znaleziono ${project.photo_count - videos} zdjęć i ${videos} klipów wideo; wybrano ${project.selected_count} reprezentacji zdjęć do analizy AI.`;
-        $("aiVideoOptionField").classList.toggle("hidden", videos === 0);
+        refreshAiVideoOption();
+        renderSelectionInfo();
+        renderPinControls();
         if (!aiVideoOptionTouched) $("aiIncludeVideos").checked = project.state?.ai_include_videos === true;
       }
       // Non-blocking notes from the last scan (e.g. identical copies that were skipped). Three lines at most.
+      const scanWarningsMemory = new Map(); // fallback when localStorage is unavailable
+      function scanWarningsStorageKey(projectId) {
+        return "travelPhoto.scanWarningsClosed." + projectId;
+      }
+      function scanWarningsSignature(warnings) {
+        return JSON.stringify(warnings);
+      }
+      function readScanWarningsClosed(key) {
+        try {
+          const stored = window.localStorage.getItem(key);
+          if (stored !== null) return stored;
+        } catch (_) {
+          // Storage blocked: the in-memory copy below still applies for this session.
+        }
+        return scanWarningsMemory.get(key) ?? null;
+      }
+      function rememberScanWarningsClosed(key, signature) {
+        scanWarningsMemory.set(key, signature);
+        try {
+          window.localStorage.setItem(key, signature);
+        } catch (_) {
+          // Memory fallback above keeps the bar closed for this session.
+        }
+      }
+      function currentScanWarnings() {
+        return project && Array.isArray(project.scan_warnings) ? project.scan_warnings.map(String) : [];
+      }
+      const scanWarningsClose = document.createElement("button");
+      scanWarningsClose.type = "button";
+      scanWarningsClose.id = "scanWarningsClose";
+      scanWarningsClose.textContent = "×";
+      scanWarningsClose.setAttribute("aria-label", "Ukryj ostrzeżenia skanu");
+      scanWarningsClose.onclick = () => {
+        const warnings = currentScanWarnings();
+        if (!project || warnings.length === 0) return;
+        rememberScanWarningsClosed(scanWarningsStorageKey(project.project_id), scanWarningsSignature(warnings));
+        $("scanWarnings").classList.add("hidden");
+      };
+      $("scanWarnings").append(scanWarningsClose);
       function renderScanWarnings() {
         const box = $("scanWarnings");
-        const warnings = project && Array.isArray(project.scan_warnings) ? project.scan_warnings : [];
-        box.replaceChildren();
+        const lines = $("scanWarningsLines");
+        const warnings = currentScanWarnings();
+        lines.replaceChildren();
         for (const text of warnings.slice(0, 3)) {
           const line = document.createElement("div");
           line.textContent = "⚠ " + text;
-          box.append(line);
+          lines.append(line);
         }
         if (warnings.length > 3) {
           const more = document.createElement("div");
           more.textContent = `⚠ i jeszcze ${warnings.length - 3} uwag.`;
-          box.append(more);
+          lines.append(more);
         }
-        box.classList.toggle("hidden", warnings.length === 0);
+        const closed = Boolean(project) && warnings.length > 0 &&
+          readScanWarningsClosed(scanWarningsStorageKey(project.project_id)) === scanWarningsSignature(warnings);
+        box.classList.toggle("hidden", warnings.length === 0 || closed);
+      }
+      function renderSelectionInfo() {
+        if (!project) return;
+        const imageCount = Math.max(0, (project.photo_count || 0) - (project.video_count || 0));
+        if (imageCount > 150 && !isStoryboardEditingView()) {
+          $("selectionInfo").textContent =
+            `Znaleziono ${imageCount} zdjęć — automatycznie wybrano ${project.selected_count} najlepszych reprezentacji do analizy AI, pozostałe ${Math.max(0, imageCount - project.selected_count)} ujęć jest dostępne jako alternatywy.`;
+          $("selectionInfo").classList.remove("hidden");
+        } else $("selectionInfo").classList.add("hidden");
       }
       async function refreshProject() {
         if (project) {
@@ -4063,6 +4167,9 @@
           : conceptId
             ? `Aktywna koncepcja ${conceptId}`
             : "Gotowy scenariusz";
+        refreshAiOptionFields();
+        renderPinControls();
+        renderSelectionInfo();
       }
       function esc(s) {
         const d = document.createElement("div");
