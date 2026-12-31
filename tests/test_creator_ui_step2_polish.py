@@ -183,7 +183,7 @@ class NodeBehaviourTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "scenario.js"
             path.write_text(source, encoding="utf-8")
-            result = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=30)
+            result = subprocess.run(["node", str(path)], capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
